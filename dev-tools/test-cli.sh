@@ -34,7 +34,7 @@ mkdir -p "$HOME" "$XDG_STATE_HOME/system-health" "$XDG_CONFIG_HOME/syspilot" "$X
 unset SYSPILOT_SYS_HEALTH SYSPILOT_MAX_STATUS_AGE SYSPILOT_TERMINAL SYSPILOT_COPILOT_CMD SYSPILOT_GOOSE_RECIPE
 
 tests_passed=0
-total_tests=18
+total_tests=19
 current_test=""
 
 fail() {
@@ -281,6 +281,7 @@ if command -v shellcheck >/dev/null 2>&1; then
     shellcheck -s bash "$project_root/bin/syspilot" >/dev/null 2>&1 || fail "shellcheck failed on bin/syspilot"
     shellcheck -s bash "$project_root/dev-tools/build-and-install.sh" >/dev/null 2>&1 || fail "shellcheck failed on build-and-install.sh"
     shellcheck -s bash "$project_root/dev-tools/verify-rust.sh" >/dev/null 2>&1 || fail "shellcheck failed on verify-rust.sh"
+    shellcheck -s bash "$project_root/dev-tools/bench-footprint.sh" >/dev/null 2>&1 || fail "shellcheck failed on bench-footprint.sh"
     shellcheck -s bash "$project_root/dev-tools/smoke-gui.sh" >/dev/null 2>&1 || fail "shellcheck failed on smoke-gui.sh"
     shellcheck -s bash "$project_root/dev-tools/test-cli.sh" >/dev/null 2>&1 || fail "shellcheck failed on test-cli.sh"
 else
@@ -329,10 +330,18 @@ if [[ "\$1" == "test" ]]; then
 elif [[ "\$1" == "mutants" ]]; then
     echo "MUTANTS:\$*" >> "$mut_td/calls.log"
     if [[ "\${STUB_MUTANTS_FAIL:-0}" == "1" ]]; then
-        echo "1 mutants tested in 1s: 1 missed"
+        if [[ " \$* " == *" --list "* ]]; then
+            echo "stub mutants list error" >&2
+        else
+            echo "1 mutants tested in 1s: 1 missed"
+        fi
         exit 2
     fi
-    echo "1 mutants tested in 1s: 1 caught"
+    if [[ " \$* " == *" --list "* ]]; then
+        echo "crates/syspilot-core/src/lib.rs:1: pub fn ok()"
+    else
+        echo "1 mutants tested in 1s: 1 caught"
+    fi
     exit 0
 fi
 exit 0
@@ -359,6 +368,66 @@ if PATH="$mut_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$mut_td" STUB_MUTANTS_FAIL=1 
     fail "verify-rust.sh should fail when untracked file has surviving mutants"
 fi
 grep -q "MUTANTS: FAIL" "$mut_td/fail.out" || { rm -rf "$mut_td"; fail "expected MUTANTS: FAIL on surviving mutant"; }
+
+# Sub-cases for --mutants-list and fail-closed --mutants <target>
+rm -f "$mut_td/crates/syspilot-core/src/untracked_probe.rs"
+mkdir -p "$mut_td/tmp"
+
+# 1) --mutants-list on clean repo -> 0 mutant(s), exit 0
+out_list_clean=$(TMPDIR="$mut_td/tmp" PATH="$mut_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$mut_td" "$mut_td/dev-tools/verify-rust.sh" --mutants-list 2>&1) || { rm -rf "$mut_td"; fail "verify-rust.sh --mutants-list on clean repo failed"; }
+[[ "$out_list_clean" == *"MUTANTS_LIST: 0 mutant(s)"* ]] || { rm -rf "$mut_td"; fail "expected MUTANTS_LIST: 0 mutant(s), got: $out_list_clean"; }
+[[ -z "$(ls -A "$mut_td/tmp")" ]] || { rm -rf "$mut_td"; fail "leaked temp files after clean --mutants-list"; }
+
+# 2) --mutants <existing> --mutants-list -> >0, exit 0
+out_list_file=$(TMPDIR="$mut_td/tmp" PATH="$mut_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$mut_td" "$mut_td/dev-tools/verify-rust.sh" --mutants crates/syspilot-core/src/lib.rs --mutants-list 2>&1) || { rm -rf "$mut_td"; fail "verify-rust.sh --mutants <existing> --mutants-list failed"; }
+[[ "$out_list_file" =~ MUTANTS_LIST:\ [1-9][0-9]*\ mutant\(s\) ]] || { rm -rf "$mut_td"; fail "expected >0 mutants in MUTANTS_LIST, got: $out_list_file"; }
+[[ -z "$(ls -A "$mut_td/tmp")" ]] || { rm -rf "$mut_td"; fail "leaked temp files after file --mutants-list"; }
+
+# 3) --mutants <nonexistent> --mutants-list -> fail-closed exit != 0, no cargo mutants call
+: > "$mut_td/calls.log"
+if TMPDIR="$mut_td/tmp" PATH="$mut_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$mut_td" "$mut_td/dev-tools/verify-rust.sh" --mutants crates/syspilot-core/src/nonexistent_xyz.rs --mutants-list >"$mut_td/miss_list.out" 2>&1; then
+    rm -rf "$mut_td"
+    fail "verify-rust.sh --mutants <nonexistent> --mutants-list should fail"
+fi
+grep -q "MUTANTS_LIST_ERROR" "$mut_td/miss_list.out" || { rm -rf "$mut_td"; fail "expected MUTANTS_LIST_ERROR for missing target"; }
+[[ ! -s "$mut_td/calls.log" ]] || { rm -rf "$mut_td"; fail "cargo mutants should not be called for nonexistent file"; }
+[[ -z "$(ls -A "$mut_td/tmp")" ]] || { rm -rf "$mut_td"; fail "leaked temp files after missing file --mutants-list"; }
+
+# 4) --mutants <nonexistent> (with -q and normal) -> fail-closed exit != 0, MUTANTS: FAIL, no cargo mutants call
+if TMPDIR="$mut_td/tmp" PATH="$mut_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$mut_td" "$mut_td/dev-tools/verify-rust.sh" --mutants crates/syspilot-core/src/nonexistent_xyz.rs -q >"$mut_td/miss_q.out" 2>&1; then
+    rm -rf "$mut_td"
+    fail "verify-rust.sh --mutants <nonexistent> -q should fail"
+fi
+grep -q "MUTANTS: FAIL" "$mut_td/miss_q.out" || { rm -rf "$mut_td"; fail "expected MUTANTS: FAIL for missing target (-q)"; }
+if TMPDIR="$mut_td/tmp" PATH="$mut_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$mut_td" "$mut_td/dev-tools/verify-rust.sh" --mutants crates/syspilot-core/src/nonexistent_xyz.rs >"$mut_td/miss_v.out" 2>&1; then
+    rm -rf "$mut_td"
+    fail "verify-rust.sh --mutants <nonexistent> should fail"
+fi
+grep -q "target file not found" "$mut_td/miss_v.out" || { rm -rf "$mut_td"; fail "expected target file not found in normal stderr"; }
+[[ ! -s "$mut_td/calls.log" ]] || { rm -rf "$mut_td"; fail "cargo mutants should not be called for nonexistent file (non-list)"; }
+[[ -z "$(ls -A "$mut_td/tmp")" ]] || { rm -rf "$mut_td"; fail "leaked temp files after missing file non-list"; }
+
+# 5) --mutants <existing> --mutants-list with STUB_MUTANTS_FAIL=1 -> rc != 0 and clean tmp
+if TMPDIR="$mut_td/tmp" PATH="$mut_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$mut_td" STUB_MUTANTS_FAIL=1 "$mut_td/dev-tools/verify-rust.sh" --mutants crates/syspilot-core/src/lib.rs --mutants-list >"$mut_td/list_err.out" 2>&1; then
+    rm -rf "$mut_td"
+    fail "verify-rust.sh --mutants-list should fail when cargo mutants --list fails"
+fi
+grep -q "MUTANTS_LIST_ERROR" "$mut_td/list_err.out" || { rm -rf "$mut_td"; fail "expected MUTANTS_LIST_ERROR when cargo mutants --list fails"; }
+[[ -z "$(ls -A "$mut_td/tmp")" ]] || { rm -rf "$mut_td"; fail "leaked temp files after --mutants-list error"; }
+
+# 6) --mutants <existing> -q (non-list) with STUB_MUTANTS_FAIL=1 -> rc != 0, MUTANTS: FAIL, zero --in-place calls, clean tmp
+: > "$mut_td/calls.log"
+if TMPDIR="$mut_td/tmp" PATH="$mut_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$mut_td" STUB_MUTANTS_FAIL=1 "$mut_td/dev-tools/verify-rust.sh" --mutants crates/syspilot-core/src/lib.rs -q >"$mut_td/nonlist_err.out" 2>&1; then
+    rm -rf "$mut_td"
+    fail "verify-rust.sh --mutants -q should fail when cargo mutants --list fails"
+fi
+grep -q "MUTANTS: FAIL" "$mut_td/nonlist_err.out" || { rm -rf "$mut_td"; fail "expected MUTANTS: FAIL when cargo mutants --list fails"; }
+if grep -q -- "--in-place" "$mut_td/calls.log"; then
+    rm -rf "$mut_td"
+    fail "cargo mutants --in-place must not run when --list fails"
+fi
+[[ -z "$(ls -A "$mut_td/tmp")" ]] || { rm -rf "$mut_td"; fail "leaked temp files after non-list --list error"; }
+
 rm -rf "$mut_td"
 pass_step
 
@@ -568,6 +637,60 @@ set -e
 grep -q -- "-p syspilot-cli" "$project_root/dev-tools/build-and-install.sh" || fail "build-and-install.sh missing -p syspilot-cli"
 grep -q -- "-p syspilot-cli" "$pkgbuild" || fail "PKGBUILD missing -p syspilot-cli"
 grep -q -- "/usr/lib/syspilot/bin/syspilot" "$pkgbuild" || fail "PKGBUILD missing /usr/lib/syspilot/bin/syspilot"
+pass_step
+
+# -----------------------------------------------------------------------------
+# Test 19: bench-footprint.sh --smoke isolation (never attaches to live daemon)
+# -----------------------------------------------------------------------------
+current_test="bench_footprint_smoke_isolation"
+bp_td=$(mktemp -d "/tmp/syspilot-test-bench.XXXXXX")
+mkdir -p "$bp_td/bin" "$bp_td/dev-tools" "$bp_td/target/release" "$bp_td/home/.local/bin"
+cp "$project_root/dev-tools/bench-footprint.sh" "$bp_td/dev-tools/bench-footprint.sh"
+chmod +x "$bp_td/dev-tools/bench-footprint.sh"
+cat > "$bp_td/bin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "-P" ]]; then
+    parent_pid="$2"
+    exec /usr/bin/pgrep -P "$parent_pid" 2>/dev/null || true
+fi
+echo "999999"
+EOF
+cat > "$bp_td/bin/dbus-run-session" <<EOF
+#!/usr/bin/env bash
+echo "DBUS_RUN:\$1" >> "$bp_td/calls.log"
+"\$@" &
+wait \$!
+EOF
+cat > "$bp_td/target/release/syspilot-tray" <<'EOF'
+#!/usr/bin/env bash
+exec -a syspilot-tray sleep 5
+EOF
+cat > "$bp_td/home/.local/bin/syspilot-tray" <<EOF
+#!/usr/bin/env bash
+echo "LOCAL_BIN_CALLED" >> "$bp_td/calls.log"
+sleep 5
+EOF
+chmod +x "$bp_td/bin/pgrep" "$bp_td/bin/dbus-run-session" "$bp_td/target/release/syspilot-tray" "$bp_td/home/.local/bin/syspilot-tray"
+
+bp_out=$(PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke failed: $bp_out"; }
+[[ "$bp_out" == *"FOOTPRINT: PASS"* ]] || { rm -rf "$bp_td"; fail "expected FOOTPRINT: PASS, got: $bp_out"; }
+grep -q "DBUS_RUN:$bp_td/target/release/syspilot-tray" "$bp_td/calls.log" || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke did not launch target/release/syspilot-tray via dbus-run-session"; }
+if grep -q "LOCAL_BIN_CALLED" "$bp_td/calls.log"; then
+    rm -rf "$bp_td"
+    fail "bench-footprint.sh --smoke must not fall back to ~/.local/bin/syspilot-tray"
+fi
+
+rm -f "$bp_td/target/release/syspilot-tray"
+: > "$bp_td/calls.log"
+if PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q >"$bp_td/miss.out" 2>&1; then
+    rm -rf "$bp_td"
+    fail "bench-footprint.sh --smoke should fail when target/ binary is missing"
+fi
+if grep -q "LOCAL_BIN_CALLED" "$bp_td/calls.log"; then
+    rm -rf "$bp_td"
+    fail "bench-footprint.sh --smoke fell back to ~/.local/bin/syspilot-tray when target/ was missing"
+fi
+rm -rf "$bp_td"
 pass_step
 
 # -----------------------------------------------------------------------------

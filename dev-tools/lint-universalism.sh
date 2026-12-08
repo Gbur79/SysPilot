@@ -164,9 +164,10 @@ if check_roots_guards:
             changelog_path = os.path.join(project_root, "CHANGELOG.md")
             if os.path.exists(changelog_path):
                 with open(changelog_path, "r", encoding="utf-8") as fh:
-                    cm = re.search(r'^## \[([^\]]+)\]', fh.read(), re.M)
-                if not cm or cm.group(1) != cargo_ver:
-                    violations.append(f"CHANGELOG.md: top release header '{cm.group(1) if cm else 'NONE'}' does not match Cargo.toml version '{cargo_ver}'")
+                    headers = re.findall(r'^## \[([^\]]+)\]', fh.read(), re.M)
+                top_release = headers[1] if (len(headers) >= 2 and headers[0] == "Unreleased") else (headers[0] if headers else None)
+                if top_release != cargo_ver:
+                    violations.append(f"CHANGELOG.md: top release header '{top_release or 'NONE'}' does not match Cargo.toml version '{cargo_ver}'")
             cli_path = os.path.join(project_root, "bin/syspilot")
             if os.path.exists(cli_path):
                 with open(cli_path, "r", encoding="utf-8") as fh:

@@ -412,7 +412,7 @@ if [[ -n "$mutants_target" ]] || (( mutants_diff )) || (( mutants_list )); then
                 ;;
             crates/syspilot-gui/*|*syspilot-gui*)
                 mut_pkg="syspilot-gui"
-                mut_test_args=(--bin syspilot-gui)
+                mut_test_args=(--tests)
                 ;;
         esac
     }

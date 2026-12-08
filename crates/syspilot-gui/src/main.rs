@@ -1,4 +1,4 @@
-slint::include_modules!();
+use syspilot_gui::{AnomalyRow, AppWindow, apply_ui_action_error, report_ui_action_error};
 
 use slint::{ComponentHandle, Model};
 use std::sync::Arc;
@@ -1127,26 +1127,6 @@ impl Drop for RefreshFlightGuard {
     }
 }
 
-fn apply_ui_action_error(ui: &AppWindow, msg: &str) {
-    ui.set_has_error(true);
-    ui.set_error_message(msg.into());
-}
-
-fn report_ui_action_error(ui_weak: &slint::Weak<AppWindow>, action_label: &str, err: &str) {
-    let msg = format!("{action_label} failed: {err}");
-    eprintln!("[syspilot-gui] {msg}");
-    let fallback_msg = msg.clone();
-    if let Err(slint::EventLoopError::NoEventLoopProvider) =
-        ui_weak.upgrade_in_event_loop(move |ui_inst| {
-            apply_ui_action_error(&ui_inst, &msg);
-        })
-    {
-        if let Some(ui_inst) = ui_weak.upgrade() {
-            apply_ui_action_error(&ui_inst, &fallback_msg);
-        }
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     static TEST_CAN_SPAWN_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -1198,7 +1178,10 @@ fn spawn_post_triage_worker(ui_thread: slint::Weak<AppWindow>) -> std::thread::J
             }
         };
         rt.block_on(async {
-            let _triage = syspilot_core::run_triage(true, false).await;
+            if let Err(err) = syspilot_core::run_triage(true, false).await {
+                report_ui_action_error(&ui_thread, "Post-task triage", &err);
+                return;
+            }
             let status_path = syspilot_core::get_status_path();
             let snapshot_res = syspilot_core::read_system_snapshot(&status_path);
             let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| match snapshot_res {
@@ -1491,22 +1474,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rt.block_on(async {
-                let _triage = syspilot_core::run_triage(true, false).await;
+                let triage_res = syspilot_core::run_triage(true, false).await;
                 let status_path = syspilot_core::get_status_path();
-                let snapshot_res = syspilot_core::read_system_snapshot(&status_path);
+                let snapshot_res = match &triage_res {
+                    Ok(_) => Some(syspilot_core::read_system_snapshot(&status_path)),
+                    Err(_) => None,
+                };
 
                 // Small tactile pacing delay so the user feels the telemetry scan
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
                 let copy_timer = copy.clone();
                 let _ = copy.upgrade_in_event_loop(move |ui_inst| {
-                    match snapshot_res {
-                        Ok(snapshot) => update_ui_from_snapshot(&ui_inst, &snapshot),
-                        Err(err) => update_ui_from_error(&ui_inst, &err),
+                    match (triage_res, snapshot_res) {
+                        (Err(err), _) => {
+                            let msg = format!("Telemetry refresh failed: {err}");
+                            eprintln!("[syspilot-gui] {msg}");
+                            apply_ui_action_error(&ui_inst, &msg);
+                            ui_inst.set_refresh_label("04  SCAN FAILED".into());
+                        }
+                        (Ok(_), Some(Ok(snapshot))) => {
+                            update_ui_from_snapshot(&ui_inst, &snapshot);
+                            update_playbook_telemetry(&ui_inst);
+                            ui_inst.set_refresh_label("04  SCAN COMPLETE".into());
+                        }
+                        (Ok(_), Some(Err(err))) => {
+                            update_ui_from_error(&ui_inst, &err);
+                            update_playbook_telemetry(&ui_inst);
+                            ui_inst.set_refresh_label("04  SCAN COMPLETE".into());
+                        }
+                        (Ok(_), None) => {}
                     }
-                    update_playbook_telemetry(&ui_inst);
                     ui_inst.set_is_refreshing(false);
-                    ui_inst.set_refresh_label("04  SCAN COMPLETE".into());
 
                     // Revert label after 1.2s
                     slint::Timer::single_shot(std::time::Duration::from_millis(1200), move || {
@@ -2854,32 +2853,6 @@ mod tests {
         let _ = slint::platform::set_platform(Box::new(HeadlessTestPlatform {
             start: std::time::Instant::now(),
         }));
-    }
-
-    #[test]
-    fn test_report_ui_action_error_live_and_dropped() {
-        init_headless_platform();
-
-        // 1. Live AppWindow: updates error banner without wiping existing dashboard state
-        let ui = AppWindow::new().unwrap();
-        ui.set_overall_status("ALL_CLEAR".into());
-        assert!(!ui.get_has_error());
-
-        report_ui_action_error(&ui.as_weak(), "Telemetry refresh", "spawn failed");
-
-        assert!(ui.get_has_error());
-        assert_eq!(
-            ui.get_error_message().as_str(),
-            "Telemetry refresh failed: spawn failed"
-        );
-        assert_eq!(ui.get_overall_status().as_str(), "ALL_CLEAR");
-
-        // 2. Dropped Weak<AppWindow>: must not panic
-        let dropped_weak = {
-            let temp = AppWindow::new().unwrap();
-            temp.as_weak()
-        };
-        report_ui_action_error(&dropped_weak, "Post-task triage", "window closed");
     }
 
     #[test]

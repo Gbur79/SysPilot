@@ -806,7 +806,7 @@ pub async fn resolve_sys_health_with_previous_boot_at(state_dir: &Path, root: &P
     sys_health
 }
 
-pub async fn run_triage(check_pkgs: bool, gamemode_active: bool) -> StatusJson {
+pub async fn run_triage(check_pkgs: bool, gamemode_active: bool) -> Result<StatusJson, String> {
     let status_path = get_status_path();
     let cached = if status_path.is_file() {
         read_system_snapshot(&status_path).ok()
@@ -953,7 +953,14 @@ pub async fn run_triage(check_pkgs: bool, gamemode_active: bool) -> StatusJson {
         mirrors: Some(mirrors),
     };
 
-    let _ = write_status_json_atomic(&status_path, &payload);
+    if let Err(err) = write_status_json_atomic(&status_path, &payload) {
+        let msg = format!(
+            "failed to persist status snapshot to {}: {err}",
+            status_path.display()
+        );
+        eprintln!("[syspilot-core::triage] {msg}");
+        return Err(msg);
+    }
 
-    payload
+    Ok(payload)
 }

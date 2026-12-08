@@ -222,9 +222,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             check_pkgs,
             gm,
             move |pkgs, gm_flag| async move {
-                let _ = syspilot_core::run_triage(pkgs, gm_flag).await;
-                trim_heap();
-                let _ = tx.try_send(FsSignal::Dirty);
+                match syspilot_core::run_triage(pkgs, gm_flag).await {
+                    Ok(_) => {
+                        trim_heap();
+                        let _ = tx.try_send(FsSignal::Dirty);
+                    }
+                    Err(err) => {
+                        eprintln!("[syspilot-tray] background triage failed: {err}");
+                        trim_heap();
+                    }
+                }
             },
         )
     });

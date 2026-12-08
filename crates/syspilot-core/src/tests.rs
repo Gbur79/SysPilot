@@ -7066,7 +7066,7 @@ fn test_previous_boot_async_cache_timeout_and_resolve_matrix() {
         std::fs::create_dir_all(root.join("var/lib/pacman/local")).unwrap();
         crate::release::set_test_release_overrides(Some(rel_cache), None);
 
-        let triage_res = run_triage(false, true).await;
+        let triage_res = run_triage(false, true).await.unwrap();
 
         crate::release::set_test_release_overrides(None, None);
         drop(_triage_dbus_guard);
@@ -7082,6 +7082,55 @@ fn test_previous_boot_async_cache_timeout_and_resolve_matrix() {
         let snap = read_system_snapshot(&status_out).unwrap();
         assert!(snap.actionable_remediations.is_empty());
         assert_eq!(snap.warnings, 0);
+    });
+}
+
+#[test]
+fn test_run_triage_propagates_status_write_error() {
+    use crate::triage::run_triage;
+
+    let _guard = TERMINAL_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut env = EnvGuard::new();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(root.join("var/lib/pacman/local")).unwrap();
+
+        let blocker_file = root.join("not_a_dir");
+        std::fs::write(&blocker_file, b"blocker").unwrap();
+        let bad_status_out = blocker_file.join("status.json");
+        env.set("SYSPILOT_STATUS_PATH", &bad_status_out);
+
+        crate::triage::set_test_triage_overrides(Some(root.to_path_buf()), Some(state_dir.clone()));
+        crate::sentinels::set_test_sentinels_overrides(Some(root.to_path_buf()), Some(state_dir));
+        let _triage_dbus_guard = TestDbusAddressesGuard;
+        crate::services::set_test_dbus_addresses(
+            Some("unix:path=/nonexistent/sys.sock".into()),
+            Some("unix:path=/nonexistent/usr.sock".into()),
+        );
+
+        let err = run_triage(false, true)
+            .await
+            .expect_err("run_triage must return Err when status.json cannot be persisted");
+
+        drop(_triage_dbus_guard);
+        crate::sentinels::set_test_sentinels_overrides(None, None);
+        crate::triage::set_test_triage_overrides(None, None);
+
+        assert!(
+            err.contains("failed to persist status snapshot"),
+            "unexpected error: {err}"
+        );
+        assert!(!bad_status_out.exists());
     });
 }
 

@@ -1082,36 +1082,37 @@ fn handle_playbook_click<FT, FS, FC, FG>(
     }
 }
 
-fn monotonic_now_ms() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let ret = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    if ret == 0 {
-        (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
-    } else {
-        0
-    }
+static PROCESS_START_INSTANT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn process_elapsed_ms() -> u64 {
+    let start = PROCESS_START_INSTANT.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn can_spawn_task_with_window(window_ms: u64) -> bool {
-    let now = monotonic_now_ms();
-    let mut last = LAST_SPAWN_MONO_MS.load(Ordering::Acquire);
+fn try_claim_spawn_slot_at(state: &AtomicU64, now_offset_ms: u64, cooldown_ms: u64) -> bool {
+    let next_encoded = now_offset_ms.saturating_add(1);
+    let mut last_encoded = state.load(Ordering::Acquire);
     loop {
-        if now.saturating_sub(last) < window_ms {
-            return false;
+        if last_encoded != 0 {
+            let last_ms = last_encoded - 1;
+            if now_offset_ms.saturating_sub(last_ms) < cooldown_ms {
+                return false;
+            }
         }
-        match LAST_SPAWN_MONO_MS.compare_exchange_weak(
-            last,
-            now,
+        match state.compare_exchange_weak(
+            last_encoded,
+            next_encoded,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
             Ok(_) => return true,
-            Err(actual) => last = actual,
+            Err(actual) => last_encoded = actual,
         }
     }
+}
+
+fn can_spawn_task_with_window(window_ms: u64) -> bool {
+    try_claim_spawn_slot_at(&LAST_SPAWN_MONO_MS, process_elapsed_ms(), window_ms)
 }
 
 fn can_spawn_task() -> bool {
@@ -1233,21 +1234,35 @@ fn trigger_terminal_task(args: &[&str], title: &str) {
     let _ = syspilot_core::spawn_syspilot_task(args, title);
 }
 
+fn format_stardate_from_tm(tm: &libc::tm) -> String {
+    let year = tm.tm_year + 1900;
+    let day_of_year = tm.tm_yday + 1; // 1-366
+    let sec_of_day = (tm.tm_hour as u32) * 3600 + (tm.tm_min as u32) * 60 + (tm.tm_sec as u32);
+    let fraction = (sec_of_day * 100) / 86400;
+    format!("STARDATE {year}.{day_of_year:03}.{fraction:02}")
+}
+
+fn format_stardate_from_epoch(epoch_secs: i64) -> String {
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: `epoch_secs` and `tm` are valid pointers for `localtime_r`;
+    // null return is checked before reading `tm`.
+    let ptr = unsafe { libc::localtime_r(&epoch_secs, tm.as_mut_ptr()) };
+    if ptr.is_null() {
+        return "STARDATE 0000.000.00".to_string();
+    }
+    // SAFETY: `localtime_r` returned non-null, so `tm` is fully initialized.
+    let tm = unsafe { tm.assume_init() };
+    format_stardate_from_tm(&tm)
+}
+
 fn compute_stardate() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now();
-    let epoch_secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-
-    unsafe {
-        let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
-        libc::localtime_r(&epoch_secs, tm.as_mut_ptr());
-        let tm = tm.assume_init();
-        let year = tm.tm_year + 1900;
-        let day_of_year = tm.tm_yday + 1; // 1-366
-        let sec_of_day = (tm.tm_hour as u32) * 3600 + (tm.tm_min as u32) * 60 + (tm.tm_sec as u32);
-        let fraction = (sec_of_day * 100) / 86400;
-        format!("STARDATE {year}.{day_of_year:03}.{fraction:02}")
-    }
+    let epoch_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64;
+    format_stardate_from_epoch(epoch_secs)
 }
 
 fn compute_maintenance_window_height(count: usize) -> f32 {
@@ -1319,6 +1334,7 @@ fn resolve_initial_skin(override_skin: Option<SkinOverride>, persisted_is_lcars:
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: POSIX `getuid()` is infallible and has no memory preconditions.
     if unsafe { libc::getuid() == 0 } {
         eprintln!("FATAL: SysPilot GUI must not be executed as root (UID 0).");
         std::process::exit(1);
@@ -1781,6 +1797,53 @@ mod tests {
     fn test_spawn_debounce_window_rejection() {
         assert!(can_spawn_task_with_window(0));
         assert!(!can_spawn_task_with_window(5000));
+    }
+
+    #[test]
+    fn test_try_claim_spawn_slot_at_boundaries() {
+        let state = AtomicU64::new(0);
+        // First click at t=0 must succeed even with a non-zero cooldown (0-sentinel check).
+        assert!(try_claim_spawn_slot_at(&state, 0, 750));
+        // Concurrent/same-ms retry and cooldown - 1 must be rejected.
+        assert!(!try_claim_spawn_slot_at(&state, 0, 750));
+        assert!(!try_claim_spawn_slot_at(&state, 749, 750));
+        // Exact cooldown boundary must succeed (< vs <= mutant killer).
+        assert!(try_claim_spawn_slot_at(&state, 750, 750));
+        // Subsequent retry inside new cooldown must be rejected.
+        assert!(!try_claim_spawn_slot_at(&state, 1499, 750));
+        assert!(try_claim_spawn_slot_at(&state, 1500, 750));
+    }
+
+    #[test]
+    fn test_process_elapsed_ms_advances() {
+        let t0 = process_elapsed_ms();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let t1 = process_elapsed_ms();
+        assert!(t1 > t0, "expected elapsed ms to advance: t0={t0}, t1={t1}");
+    }
+
+    #[test]
+    fn test_format_stardate_from_epoch_valid_and_overflow() {
+        let epoch_zero = format_stardate_from_epoch(0);
+        assert!(
+            epoch_zero.starts_with("STARDATE 19"),
+            "unexpected epoch 0 stardate: {epoch_zero}"
+        );
+        assert_ne!(epoch_zero, "STARDATE 0000.000.00");
+        assert_eq!(format_stardate_from_epoch(i64::MAX), "STARDATE 0000.000.00");
+        assert_eq!(format_stardate_from_epoch(i64::MIN), "STARDATE 0000.000.00");
+
+        let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+        tm.tm_year = 126;
+        tm.tm_yday = 10;
+        tm.tm_hour = 12;
+        tm.tm_min = 28;
+        tm.tm_sec = 50;
+        assert_eq!(format_stardate_from_tm(&tm), "STARDATE 2026.011.52");
+
+        let live = compute_stardate();
+        assert!(live.starts_with("STARDATE "));
+        assert_eq!(live.len(), "STARDATE 2026.001.00".len());
     }
 
     #[test]

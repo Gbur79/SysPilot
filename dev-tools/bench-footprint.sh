@@ -42,6 +42,7 @@ cleanup() {
 trap cleanup EXIT
 
 pid=""
+stale_release=0
 if (( ! smoke )); then
     pid=$(pgrep -x syspilot-tray | head -n 1 || true)
 fi
@@ -67,6 +68,25 @@ if [[ -z "$pid" ]]; then
             break
         fi
     done
+
+    if [[ "$tray_bin" == "$project_root/target/release/syspilot-tray" ]]; then
+        watch_paths=()
+        for p in \
+            "$project_root/crates/syspilot-tray" \
+            "$project_root/crates/syspilot-core" \
+            "$project_root/Cargo.toml" \
+            "$project_root/Cargo.lock"; do
+            if [[ -e "$p" ]]; then
+                watch_paths+=("$p")
+            fi
+        done
+        if (( ${#watch_paths[@]} > 0 )); then
+            stale_hit=$(find "${watch_paths[@]}" -type f -newer "$tray_bin" -print -quit 2>/dev/null || true)
+            if [[ -n "$stale_hit" ]]; then
+                stale_release=1
+            fi
+        fi
+    fi
 
     if [[ -z "$tray_bin" ]]; then
         if (( quiet )); then
@@ -194,9 +214,14 @@ if (( fds > 22 )); then
     failures+=("FDs: ${fds} > 22")
 fi
 
+stale_tag=""
+if (( stale_release )); then
+    stale_tag=" | STALE_RELEASE: YES"
+fi
+
 if (( budget_pass )); then
     if (( quiet )); then
-        echo "FOOTPRINT: PASS | PRIVATE_DIRTY: ${private_dirty}KB | PSS: ${pss}KB | THREADS: ${threads} | FDS: ${fds}"
+        echo "FOOTPRINT: PASS | PRIVATE_DIRTY: ${private_dirty}KB | PSS: ${pss}KB | THREADS: ${threads} | FDS: ${fds}${stale_tag}"
     else
         echo "✔ SysPilot Tray Footprint Benchmark Passed:"
         echo "  - Private_Dirty: ${private_dirty} kB (budget: <= 2048 kB)"
@@ -204,11 +229,14 @@ if (( budget_pass )); then
         echo "  - Threads:       ${threads} (budget: <= 8)"
         echo "  - Open FDs:      ${fds} (budget: <= 22)"
         echo "  - Context Sw.:   ${voluntary_switches}"
+        if (( stale_release )); then
+            echo "Warning: target/release/syspilot-tray is older than source files (run 'cargo build --release --bin syspilot-tray' to refresh)." >&2
+        fi
     fi
     exit 0
 else
     if (( quiet )); then
-        echo "FOOTPRINT: FAIL | PRIVATE_DIRTY: ${private_dirty}KB | PSS: ${pss}KB | THREADS: ${threads} | FDS: ${fds}"
+        echo "FOOTPRINT: FAIL | PRIVATE_DIRTY: ${private_dirty}KB | PSS: ${pss}KB | THREADS: ${threads} | FDS: ${fds}${stale_tag}"
         echo "DIAG_1: STEP=bench;EXIT=1;TARGET=syspilot-tray"
         echo "DIAG_2: SUMMARY=${failures[*]}"
     else
@@ -216,6 +244,9 @@ else
         for fail in "${failures[@]}"; do
             echo "  ✖ $fail" >&2
         done
+        if (( stale_release )); then
+            echo "Warning: target/release/syspilot-tray is older than source files (run 'cargo build --release --bin syspilot-tray' to refresh)." >&2
+        fi
     fi
     exit 1
 fi

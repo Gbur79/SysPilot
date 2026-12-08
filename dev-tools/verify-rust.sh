@@ -187,6 +187,7 @@ fi
 
 # 4. Footprint Benchmark
 footprint_out=""
+footprint_tag=""
 if ! footprint_out=$("$script_dir/bench-footprint.sh" --smoke -q 2>&1); then
     echo "$footprint_out" > "$err_log"
     if (( quiet )); then
@@ -200,6 +201,9 @@ if ! footprint_out=$("$script_dir/bench-footprint.sh" --smoke -q 2>&1); then
         echo "$footprint_out" >&2
     fi
     exit 1
+fi
+if [[ "$footprint_out" == *"STALE_RELEASE: YES"* ]]; then
+    footprint_tag=" | FOOTPRINT: STALE_RELEASE"
 fi
 
 # 4a. GUI Dual-Skin Smoke Test (--gui-smoke)
@@ -605,8 +609,11 @@ if [[ -n "$mutants_target" ]] || (( mutants_diff )) || (( mutants_list )); then
 fi
 
 if (( quiet )); then
-    echo "RUST_VERIFY: PASS | TESTS: core: ${core_count} | cli: ${cli_count} | tray: ${tray_count} | gui: ${gui_count} | Total: ${total_tests}/${total_tests} | CLIPPY: CLEAN | FMT: CLEAN | LINT: CLEAN${gui_smoke_tag}${cov_tag}${mutants_tag} | TARGET: syspilot-workspace"
+    echo "RUST_VERIFY: PASS | TESTS: core: ${core_count} | cli: ${cli_count} | tray: ${tray_count} | gui: ${gui_count} | Total: ${total_tests}/${total_tests} | CLIPPY: CLEAN | FMT: CLEAN | LINT: CLEAN${gui_smoke_tag}${footprint_tag}${cov_tag}${mutants_tag} | TARGET: syspilot-workspace"
 else
     echo "✔ All Rust checks passed: fmt, clippy, universalism lint, ${total_tests} tests (core: ${core_count}, cli: ${cli_count}, tray: ${tray_count}, gui: ${gui_count}), and footprint benchmark${gui_smoke_tag}${cov_tag}${mutants_tag}."
+    if [[ -n "$footprint_tag" ]]; then
+        echo "Warning: target/release/syspilot-tray is older than source files (run 'cargo build --release --bin syspilot-tray' to refresh)." >&2
+    fi
 fi
 exit 0

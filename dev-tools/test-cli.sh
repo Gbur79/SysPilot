@@ -690,6 +690,20 @@ if grep -q "LOCAL_BIN_CALLED" "$bp_td/calls.log"; then
     rm -rf "$bp_td"
     fail "bench-footprint.sh --smoke fell back to ~/.local/bin/syspilot-tray when target/ was missing"
 fi
+
+mkdir -p "$bp_td/crates/syspilot-tray/src" "$bp_td/target/release"
+cat > "$bp_td/target/release/syspilot-tray" <<'EOF'
+#!/usr/bin/env bash
+exec -a syspilot-tray sleep 10
+EOF
+chmod +x "$bp_td/target/release/syspilot-tray"
+touch -d "2025-01-01 00:00:00" "$bp_td/target/release/syspilot-tray"
+touch -d "2026-01-01 00:00:00" "$bp_td/crates/syspilot-tray/src/main.rs"
+bp_stale_out=$(PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke failed on stale release: $bp_stale_out"; }
+[[ "$bp_stale_out" == *"STALE_RELEASE: YES"* ]] || { rm -rf "$bp_td"; fail "expected STALE_RELEASE: YES, got: $bp_stale_out"; }
+touch -d "2026-02-01 00:00:00" "$bp_td/target/release/syspilot-tray"
+bp_fresh_out=$(PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke failed on fresh release: $bp_fresh_out"; }
+[[ "$bp_fresh_out" != *"STALE_RELEASE: YES"* ]] || { rm -rf "$bp_td"; fail "unexpected STALE_RELEASE: YES on fresh release: $bp_fresh_out"; }
 rm -rf "$bp_td"
 pass_step
 

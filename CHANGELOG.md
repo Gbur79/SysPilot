@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed / Dependency Maintenance (`PATCH-051`)
+- **Tray & GUI Dependency Updates (`crates/syspilot-tray/Cargo.toml`, `crates/syspilot-tray/ARCHITECTURE.md`, `Cargo.lock`):** Upgraded `ksni` from `0.3.7` to `0.3.8` (raising manifest floor from `0.3.6` to `0.3.8`) and updated `slint` / `slint-build` (`i-slint-*` workspace tree) from `1.19.0` to `1.19.1` (upstream `ListView`, `FemtoVG`, and `Software` renderer fixes). Kept `zbus` pinned at `5.19.0` (`^5`) to avoid duplicate `5.x`/`6.x` dependency trees while `ksni` and `slint`/`accesskit_unix` remain on `zbus ^5`.
+
 ## [2.1.10] - 2026-11-28
 
 ### Added / Copilot "GPU & Crash Triage" Playbook & Sanitized Support Bundle Export (`PATCH-050`)

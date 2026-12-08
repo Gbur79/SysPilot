@@ -11,8 +11,8 @@
 Kompilacja i konfiguracja w głównym `Cargo.toml` opiera się na profilu `[profile.release]` z `opt-level = 3`, `lto = true`, `codegen-units = 1`, `panic = "abort"` oraz `strip = true`.
 
 ### 1.1. Zewnętrzne Crate'y
-* **`ksni = "0.3.7"`** (`async-io`, `default-features = false`): Implementacja specyfikacji freedesktop / KDE StatusNotifierItem (SNI) przez D-Bus. Wymaga `zbus ^5`.
-* **`zbus = "5.19"`**: Natywna komunikacja D-Bus dla `ksni` oraz bezforkowego monitoringu `GameModeWatcher` (przypięta do linii `5.x` ze względu na `ksni 0.3.7` i `slint 1.19.0` / `accesskit_unix`).
+* **`ksni = "0.3.8"`** (`async-io`, `default-features = false`): Implementacja specyfikacji freedesktop / KDE StatusNotifierItem (SNI) przez D-Bus. Wymaga `zbus ^5`.
+* **`zbus = "5.19"`**: Natywna komunikacja D-Bus dla `ksni` oraz bezforkowego monitoringu `GameModeWatcher` (przypięta do linii `5.x` ze względu na `ksni 0.3.8` i `slint 1.19.1` / `accesskit_unix`).
 * **`notify = "9.0.0"`**: Zdarzeniowy nasłuch inotify na katalogu stanu z filtrowaniem jądra `EventKindMask::CORE` (eliminuje wybudzenia przy `IN_OPEN` / `IN_CLOSE_WRITE`).
 * **`tokio = "1.53.3"`**: Jednowątkowy runtime asynchroniczny (`flavor = "current_thread"` z flagami `macros`, `rt`, `signal`, `sync`, `time`).
 * **`serde = "1.0.229"` & `serde_json = "1.0.154"`**: Deserializacja i rygorystyczna walidacja schematu telemetrii JSON.

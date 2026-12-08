@@ -3,6 +3,7 @@ use syspilot_gui::{AnomalyRow, AppWindow, apply_ui_action_error, report_ui_actio
 use slint::{ComponentHandle, Model};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 
 fn acquire_single_instance_lock() -> bool {
     syspilot_core::acquire_single_instance_lock(".gui.lock")
@@ -1236,36 +1237,229 @@ fn maybe_record_test_task(payload: &str, title: &str) -> bool {
     }
 }
 
-fn spawn_post_triage_worker(ui_thread: slint::Weak<AppWindow>) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+const MALLOC_TRIM_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct HeapTrimThrottle {
+    last_trim: Option<std::time::Instant>,
+    cooldown: std::time::Duration,
+}
+
+impl HeapTrimThrottle {
+    fn new(cooldown: std::time::Duration) -> Self {
+        Self {
+            last_trim: None,
+            cooldown,
+        }
+    }
+
+    fn should_trim(&mut self, now: std::time::Instant) -> bool {
+        let ready = match self.last_trim {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.cooldown,
+        };
+        if ready {
+            self.last_trim = Some(now);
+        }
+        ready
+    }
+}
+
+#[inline]
+fn trim_heap_if_due(throttle: &mut HeapTrimThrottle, now: std::time::Instant) -> bool {
+    if throttle.should_trim(now) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            let _ = libc::malloc_trim(0);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+enum WorkerCmd {
+    PostTaskTriage(slint::Weak<AppWindow>),
+    RefreshTelemetry(slint::Weak<AppWindow>, RefreshFlightGuard),
+    Shutdown,
+}
+
+struct GuiWorkerGuard {
+    tx: Option<mpsc::Sender<WorkerCmd>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GuiWorkerGuard {
+    fn sender(&self) -> mpsc::Sender<WorkerCmd> {
+        self.tx
+            .as_ref()
+            .expect("GuiWorkerGuard sender accessed after shutdown")
+            .clone()
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(WorkerCmd::Shutdown);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for GuiWorkerGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_worker_loop<F>(rx: mpsc::Receiver<WorkerCmd>, throttle: &mut HeapTrimThrottle, mut on_cmd: F)
+where
+    F: FnMut(WorkerCmd),
+{
+    while let Ok(cmd) = rx.recv() {
+        if matches!(cmd, WorkerCmd::Shutdown) {
+            break;
+        }
+        on_cmd(cmd);
+        trim_heap_if_due(throttle, std::time::Instant::now());
+    }
+}
+
+async fn execute_post_task_triage_with<F, Fut>(
+    ui_thread: &slint::Weak<AppWindow>,
+    status_path: &std::path::Path,
+    triage_fn: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if let Err(err) = triage_fn().await {
+        report_ui_action_error(ui_thread, "Post-task triage", &err);
+        return false;
+    }
+    let vm_res = syspilot_core::read_system_snapshot(status_path)
+        .map(|snapshot| build_dashboard_view_model(&snapshot));
+    let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| match vm_res {
+        Ok(vm) => apply_dashboard_view_model(&ui_inst, &vm),
+        Err(err) => update_ui_from_error(&ui_inst, &err),
+    });
+    true
+}
+
+async fn execute_refresh_telemetry_with<F, Fut>(
+    ui_thread: &slint::Weak<AppWindow>,
+    status_path: &std::path::Path,
+    pace_delay: std::time::Duration,
+    triage_fn: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let triage_res = triage_fn().await;
+    let succeeded = triage_res.is_ok();
+    let vm_res = match &triage_res {
+        Ok(_) => Some(
+            syspilot_core::read_system_snapshot(status_path)
+                .map(|snapshot| build_dashboard_view_model(&snapshot)),
+        ),
+        Err(_) => None,
+    };
+
+    // Small tactile pacing delay so the user feels the telemetry scan
+    tokio::time::sleep(pace_delay).await;
+
+    let copy_timer = ui_thread.clone();
+    let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| {
+        match (triage_res, vm_res) {
+            (Err(err), _) => {
+                let msg = format!("Telemetry refresh failed: {err}");
+                eprintln!("[syspilot-gui] {msg}");
+                apply_ui_action_error(&ui_inst, &msg);
+                ui_inst.set_refresh_label("04  SCAN FAILED".into());
+            }
+            (Ok(_), Some(Ok(vm))) => {
+                apply_dashboard_view_model(&ui_inst, &vm);
+                update_playbook_telemetry(&ui_inst);
+                ui_inst.set_refresh_label("04  SCAN COMPLETE".into());
+            }
+            (Ok(_), Some(Err(err))) => {
+                update_ui_from_error(&ui_inst, &err);
+                update_playbook_telemetry(&ui_inst);
+                ui_inst.set_refresh_label("04  SCAN COMPLETE".into());
+            }
+            (Ok(_), None) => {}
+        }
+        ui_inst.set_is_refreshing(false);
+
+        // Revert label after 1.2s
+        slint::Timer::single_shot(std::time::Duration::from_millis(1200), move || {
+            if let Some(ui) = copy_timer.upgrade() {
+                ui.set_refresh_label("04  REFRESH DATA".into());
+            }
+        });
+    });
+    succeeded
+}
+
+fn spawn_gui_worker(ui_startup_weak: slint::Weak<AppWindow>) -> GuiWorkerGuard {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
             Ok(rt) => rt,
             Err(err) => {
-                report_ui_action_error(&ui_thread, "Post-task triage runtime", &err.to_string());
+                report_ui_action_error(
+                    &ui_startup_weak,
+                    "Background worker runtime",
+                    &err.to_string(),
+                );
                 return;
             }
         };
-        rt.block_on(async {
-            if let Err(err) = syspilot_core::run_triage(true, false).await {
-                report_ui_action_error(&ui_thread, "Post-task triage", &err);
-                return;
+        let mut throttle = HeapTrimThrottle::new(MALLOC_TRIM_COOLDOWN);
+        let status_path = syspilot_core::get_status_path();
+        run_worker_loop(rx, &mut throttle, |cmd| match cmd {
+            WorkerCmd::PostTaskTriage(ui_thread) => {
+                let _ = rt.block_on(execute_post_task_triage_with(
+                    &ui_thread,
+                    &status_path,
+                    || async { syspilot_core::run_triage(true, false).await.map(|_| ()) },
+                ));
             }
-            let status_path = syspilot_core::get_status_path();
-            let vm_res = syspilot_core::read_system_snapshot(&status_path)
-                .map(|snapshot| build_dashboard_view_model(&snapshot));
-            let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| match vm_res {
-                Ok(vm) => apply_dashboard_view_model(&ui_inst, &vm),
-                Err(err) => update_ui_from_error(&ui_inst, &err),
-            });
+            WorkerCmd::RefreshTelemetry(ui_thread, _guard) => {
+                let _ = rt.block_on(execute_refresh_telemetry_with(
+                    &ui_thread,
+                    &status_path,
+                    std::time::Duration::from_millis(400),
+                    || async { syspilot_core::run_triage(true, false).await.map(|_| ()) },
+                ));
+            }
+            WorkerCmd::Shutdown => {}
         });
-    })
+    });
+    GuiWorkerGuard {
+        tx: Some(tx),
+        handle: Some(handle),
+    }
+}
+
+fn enqueue_post_triage(worker_tx: &mpsc::Sender<WorkerCmd>, ui_weak: &slint::Weak<AppWindow>) {
+    if let Err(err) = worker_tx.send(WorkerCmd::PostTaskTriage(ui_weak.clone())) {
+        report_ui_action_error(
+            ui_weak,
+            "Post-task triage worker",
+            &format!("worker channel closed: {err}"),
+        );
+    }
 }
 
 fn trigger_task_with_post_triage(
     ui_weak: slint::Weak<AppWindow>,
+    worker_tx: &mpsc::Sender<WorkerCmd>,
     args: &[&str],
     title: &str,
 ) -> bool {
@@ -1277,8 +1471,9 @@ fn trigger_task_with_post_triage(
     }
 
     let ui_callback = ui_weak.clone();
+    let tx_callback = worker_tx.clone();
     if let Err(err) = syspilot_core::spawn_syspilot_task_with_callback(args, title, move || {
-        spawn_post_triage_worker(ui_callback.clone());
+        enqueue_post_triage(&tx_callback, &ui_callback);
     }) {
         report_ui_action_error(&ui_weak, title, &err);
         return false;
@@ -1288,6 +1483,7 @@ fn trigger_task_with_post_triage(
 
 fn trigger_shell_task_with_post_triage(
     ui_weak: slint::Weak<AppWindow>,
+    worker_tx: &mpsc::Sender<WorkerCmd>,
     command: &str,
     title: &str,
 ) -> bool {
@@ -1299,8 +1495,9 @@ fn trigger_shell_task_with_post_triage(
     }
 
     let ui_callback = ui_weak.clone();
+    let tx_callback = worker_tx.clone();
     if let Err(err) = syspilot_core::spawn_shell_task_with_callback(command, title, move || {
-        spawn_post_triage_worker(ui_callback.clone());
+        enqueue_post_triage(&tx_callback, &ui_callback);
     }) {
         report_ui_action_error(&ui_weak, title, &err);
         return false;
@@ -1520,8 +1717,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_copilot_status_text(copilot_info.status_line().into());
     update_playbook_telemetry(&ui);
 
+    let mut worker = spawn_gui_worker(ui.as_weak());
+    let worker_tx = worker.sender();
+
     // Connect Callbacks - Dashboard & General
     let ui_weak = ui.as_weak();
+    let refresh_tx = worker_tx.clone();
     ui.on_refresh_clicked(move || {
         if REFRESH_IN_FLIGHT
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1535,72 +1736,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui_inst.set_refresh_label("04  SCANNING...".into());
         }
 
-        let copy = ui_weak.clone();
-        std::thread::spawn(move || {
-            let _guard = RefreshFlightGuard;
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    report_ui_action_error(&copy, "Telemetry refresh runtime", &err.to_string());
-                    let _ = copy.upgrade_in_event_loop(|ui_inst| {
-                        ui_inst.set_is_refreshing(false);
-                        ui_inst.set_refresh_label("04  REFRESH DATA".into());
-                    });
-                    return;
-                }
-            };
-            rt.block_on(async {
-                let triage_res = syspilot_core::run_triage(true, false).await;
-                let status_path = syspilot_core::get_status_path();
-                let vm_res = match &triage_res {
-                    Ok(_) => Some(
-                        syspilot_core::read_system_snapshot(&status_path)
-                            .map(|snapshot| build_dashboard_view_model(&snapshot)),
-                    ),
-                    Err(_) => None,
-                };
-
-                // Small tactile pacing delay so the user feels the telemetry scan
-                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-
-                let copy_timer = copy.clone();
-                let _ = copy.upgrade_in_event_loop(move |ui_inst| {
-                    match (triage_res, vm_res) {
-                        (Err(err), _) => {
-                            let msg = format!("Telemetry refresh failed: {err}");
-                            eprintln!("[syspilot-gui] {msg}");
-                            apply_ui_action_error(&ui_inst, &msg);
-                            ui_inst.set_refresh_label("04  SCAN FAILED".into());
-                        }
-                        (Ok(_), Some(Ok(vm))) => {
-                            apply_dashboard_view_model(&ui_inst, &vm);
-                            update_playbook_telemetry(&ui_inst);
-                            ui_inst.set_refresh_label("04  SCAN COMPLETE".into());
-                        }
-                        (Ok(_), Some(Err(err))) => {
-                            update_ui_from_error(&ui_inst, &err);
-                            update_playbook_telemetry(&ui_inst);
-                            ui_inst.set_refresh_label("04  SCAN COMPLETE".into());
-                        }
-                        (Ok(_), None) => {}
-                    }
-                    ui_inst.set_is_refreshing(false);
-
-                    // Revert label after 1.2s
-                    slint::Timer::single_shot(std::time::Duration::from_millis(1200), move || {
-                        if let Some(ui) = copy_timer.upgrade() {
-                            ui.set_refresh_label("04  REFRESH DATA".into());
-                        }
-                    });
-                });
-            });
-        });
+        if let Err(err) = refresh_tx.send(WorkerCmd::RefreshTelemetry(
+            ui_weak.clone(),
+            RefreshFlightGuard,
+        )) {
+            report_ui_action_error(
+                &ui_weak,
+                "Telemetry refresh worker",
+                &format!("worker channel closed: {err}"),
+            );
+            if let Some(ui_inst) = ui_weak.upgrade() {
+                ui_inst.set_is_refreshing(false);
+                ui_inst.set_refresh_label("04  REFRESH DATA".into());
+            }
+        }
     });
 
     let ui_weak_upgrade = ui.as_weak();
+    let worker_tx_upgrade = worker_tx.clone();
     ui.on_upgrade_clicked(move || {
         let Some(ui_inst) = ui_weak_upgrade.upgrade() else {
             return;
@@ -1617,6 +1770,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             UpgradeClickAction::LaunchDirectSystemUpgrade => {
                 trigger_task_with_post_triage(
                     ui_weak_upgrade.clone(),
+                    &worker_tx_upgrade,
                     &["--upgrade"],
                     "SysPilot Guarded Upgrade",
                 );
@@ -1625,6 +1779,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let ui_weak_confirm_upgrade = ui.as_weak();
+    let worker_tx_confirm_upgrade = worker_tx.clone();
     ui.on_confirm_upgrade_anyway_clicked(move || {
         let Some(ui_inst) = ui_weak_confirm_upgrade.upgrade() else {
             return;
@@ -1638,6 +1793,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             | UpgradeClickAction::ShowMirrorWarning => {
                 trigger_task_with_post_triage(
                     ui_weak_confirm_upgrade.clone(),
+                    &worker_tx_confirm_upgrade,
                     &["--upgrade"],
                     "SysPilot Guarded Upgrade",
                 );
@@ -1646,57 +1802,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let ui_weak_upgrade_with_software = ui.as_weak();
+    let worker_tx_upgrade_with_software = worker_tx.clone();
     ui.on_confirm_upgrade_with_software_clicked(move || {
         let syspilot_bin = syspilot_core::resolve_syspilot()
             .unwrap_or_else(|| std::path::PathBuf::from("syspilot"));
         let chained_cmd = build_chained_upgrade_software_cmd(&syspilot_bin);
         let _ = trigger_shell_task_with_post_triage(
             ui_weak_upgrade_with_software.clone(),
+            &worker_tx_upgrade_with_software,
             &chained_cmd,
             "SysPilot Full Upgrade (System + Tools)",
         );
     });
 
     let ui_weak_upgrade_system_only = ui.as_weak();
+    let worker_tx_upgrade_system_only = worker_tx.clone();
     ui.on_confirm_upgrade_system_only_clicked(move || {
         trigger_task_with_post_triage(
             ui_weak_upgrade_system_only.clone(),
+            &worker_tx_upgrade_system_only,
             &["--upgrade"],
             "SysPilot Guarded Upgrade (System Only)",
         );
     });
 
     let ui_weak_run_software = ui.as_weak();
+    let worker_tx_run_software = worker_tx.clone();
     ui.on_run_software_clicked(move || {
         trigger_task_with_post_triage(
             ui_weak_run_software.clone(),
+            &worker_tx_run_software,
             &["--software"],
             "SysPilot Standalone Software Updates",
         );
     });
 
     let ui_weak_refresh_mirrors = ui.as_weak();
+    let worker_tx_refresh_mirrors = worker_tx.clone();
     ui.on_refresh_mirrors_from_warning_clicked(move || {
         trigger_task_with_post_triage(
             ui_weak_refresh_mirrors.clone(),
+            &worker_tx_refresh_mirrors,
             &["--mirrors"],
             "SysPilot Mirror Ranking",
         );
     });
 
     let ui_weak_audit = ui.as_weak();
+    let worker_tx_audit = worker_tx.clone();
     ui.on_audit_clicked(move || {
         trigger_task_with_post_triage(
             ui_weak_audit.clone(),
+            &worker_tx_audit,
             &["--audit"],
             "SysPilot Diagnostic Audit",
         );
     });
 
     let ui_weak_prune = ui.as_weak();
+    let worker_tx_prune = worker_tx.clone();
     ui.on_prune_clicked(move || {
         trigger_task_with_post_triage(
             ui_weak_prune.clone(),
+            &worker_tx_prune,
             &["--orphans"],
             "SysPilot Orphan Package Triage",
         );
@@ -1704,36 +1872,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Connect Callbacks - Maintenance Suite
     let ui_weak_orphans = ui.as_weak();
+    let worker_tx_orphans = worker_tx.clone();
     ui.on_run_orphans_clicked(move || {
         trigger_task_with_post_triage(
             ui_weak_orphans.clone(),
+            &worker_tx_orphans,
             &["--orphans"],
             "SysPilot Orphan Package Triage",
         );
     });
 
     let ui_weak_mirrors = ui.as_weak();
+    let worker_tx_mirrors = worker_tx.clone();
     ui.on_run_mirrors_clicked(move || {
         trigger_task_with_post_triage(
             ui_weak_mirrors.clone(),
+            &worker_tx_mirrors,
             &["--mirrors"],
             "SysPilot Mirror Ranking",
         );
     });
 
     let ui_weak_maint = ui.as_weak();
+    let worker_tx_maint = worker_tx.clone();
     ui.on_run_maintenance_clicked(move || {
         trigger_task_with_post_triage(
             ui_weak_maint.clone(),
+            &worker_tx_maint,
             &["--maintenance"],
             "SysPilot Safe Maintenance",
         );
     });
 
     let ui_weak_clean = ui.as_weak();
+    let worker_tx_clean = worker_tx.clone();
     ui.on_run_deep_clean_clicked(move || {
         trigger_task_with_post_triage(
             ui_weak_clean.clone(),
+            &worker_tx_clean,
             &["--deep-clean"],
             "SysPilot Deep Clean",
         );
@@ -1767,9 +1943,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let ui_weak_update = ui.as_weak();
+    let worker_tx_update = worker_tx.clone();
     ui.on_run_self_update_clicked(move || {
         trigger_task_with_post_triage(
             ui_weak_update.clone(),
+            &worker_tx_update,
             &["--self-update"],
             "SysPilot Suite Self-Update",
         );
@@ -1801,13 +1979,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let ui_weak_pb = ui.as_weak();
+    let worker_tx_pb = worker_tx.clone();
     ui.on_copilot_playbook_clicked(move |playbook_id| {
         let ui_for_pb = ui_weak_pb.clone();
+        let tx_for_pb = worker_tx_pb.clone();
         handle_playbook_click(
             playbook_id.as_str(),
             |args, title, post_triage| {
                 if post_triage {
-                    trigger_task_with_post_triage(ui_for_pb.clone(), args, title);
+                    trigger_task_with_post_triage(ui_for_pb.clone(), &tx_for_pb, args, title);
                 } else {
                     trigger_terminal_task(&ui_for_pb, args, title);
                 }
@@ -1878,6 +2058,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = slint::quit_event_loop();
         });
         ui.run()?;
+        worker.shutdown();
         return Ok(());
     }
 
@@ -1922,6 +2103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run_res = ui.run();
     gui_running.store(false, Ordering::Relaxed);
     let _ = watcher_handle.join();
+    worker.shutdown();
     run_res?;
     Ok(())
 }
@@ -3605,6 +3787,7 @@ mod tests {
     #[test]
     fn test_trigger_shell_task_with_post_triage_thread_local() {
         let ui_weak = slint::Weak::<AppWindow>::default();
+        let (worker_tx, _worker_rx) = mpsc::channel();
         let cmd = "'/usr/bin/syspilot' --upgrade && '/usr/bin/syspilot' --software";
         let title = "SysPilot Full Upgrade";
 
@@ -3613,16 +3796,17 @@ mod tests {
 
         // Case 1: TEST_CAN_SPAWN_OVERRIDE = Some(false) -> returns false and records nothing
         TEST_CAN_SPAWN_OVERRIDE.with(|cell| cell.set(Some(false)));
-        let spawned = trigger_shell_task_with_post_triage(ui_weak.clone(), cmd, title);
+        let spawned = trigger_shell_task_with_post_triage(ui_weak.clone(), &worker_tx, cmd, title);
         assert!(!spawned);
         let recorded = TEST_SHELL_TASK_RECORDER.with(|rec| rec.borrow().clone().unwrap());
         assert!(recorded.is_empty());
 
         // Case 2: TEST_CAN_SPAWN_OVERRIDE = Some(true) -> returns true and records command/title
         TEST_CAN_SPAWN_OVERRIDE.with(|cell| cell.set(Some(true)));
-        let spawned2 = trigger_shell_task_with_post_triage(ui_weak.clone(), cmd, title);
+        let spawned2 = trigger_shell_task_with_post_triage(ui_weak.clone(), &worker_tx, cmd, title);
         assert!(spawned2);
-        let spawned3 = trigger_task_with_post_triage(ui_weak.clone(), &["--upgrade"], "Upgrade");
+        let spawned3 =
+            trigger_task_with_post_triage(ui_weak.clone(), &worker_tx, &["--upgrade"], "Upgrade");
         assert!(spawned3);
         let spawned4 = trigger_shell_task(&ui_weak, "echo ok", "Shell");
         assert!(spawned4);
@@ -3643,6 +3827,7 @@ mod tests {
         TEST_CAN_SPAWN_OVERRIDE.with(|cell| cell.set(Some(false)));
         assert!(!trigger_task_with_post_triage(
             ui_weak.clone(),
+            &worker_tx,
             &["--upgrade"],
             "Upgrade"
         ));
@@ -4291,5 +4476,141 @@ mod tests {
         assert_eq!(ui.get_kernel_status().as_str(), "PASS");
         assert_eq!(ui.get_firewall_status().as_str(), "PASS");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_heap_trim_throttle_boundaries() {
+        let cooldown = std::time::Duration::from_secs(30);
+        let mut throttle = HeapTrimThrottle::new(cooldown);
+        let t0 = std::time::Instant::now();
+
+        // First call always trims
+        assert!(trim_heap_if_due(&mut throttle, t0));
+        // Before cooldown expires -> skipped
+        assert!(!trim_heap_if_due(
+            &mut throttle,
+            t0 + cooldown - std::time::Duration::from_millis(1)
+        ));
+        // Exact cooldown boundary -> trims (>=)
+        let t1 = t0 + cooldown;
+        assert!(trim_heap_if_due(&mut throttle, t1));
+        // Immediately after t1 -> skipped
+        assert!(!trim_heap_if_due(
+            &mut throttle,
+            t1 + std::time::Duration::from_millis(1)
+        ));
+        // Strictly greater than cooldown -> trims
+        assert!(trim_heap_if_due(
+            &mut throttle,
+            t1 + cooldown + std::time::Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn test_worker_loop_fifo_and_shutdown_stops_remaining() {
+        let (tx, rx) = mpsc::channel();
+        REFRESH_IN_FLIGHT.store(true, Ordering::SeqCst);
+        tx.send(WorkerCmd::PostTaskTriage(slint::Weak::default()))
+            .unwrap();
+        tx.send(WorkerCmd::RefreshTelemetry(
+            slint::Weak::default(),
+            RefreshFlightGuard,
+        ))
+        .unwrap();
+        tx.send(WorkerCmd::Shutdown).unwrap();
+        tx.send(WorkerCmd::PostTaskTriage(slint::Weak::default()))
+            .unwrap();
+
+        let mut throttle = HeapTrimThrottle::new(std::time::Duration::from_secs(30));
+        let mut executed = Vec::new();
+        run_worker_loop(rx, &mut throttle, |cmd| match cmd {
+            WorkerCmd::PostTaskTriage(_) => executed.push("post_triage"),
+            WorkerCmd::RefreshTelemetry(_, _guard) => executed.push("refresh"),
+            WorkerCmd::Shutdown => executed.push("shutdown"),
+        });
+
+        assert_eq!(executed, vec!["post_triage", "refresh"]);
+        assert!(!REFRESH_IN_FLIGHT.load(Ordering::SeqCst));
+        assert!(throttle.last_trim.is_some());
+    }
+
+    #[test]
+    fn test_worker_loop_exits_on_channel_disconnect() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(WorkerCmd::PostTaskTriage(slint::Weak::default()))
+            .unwrap();
+        drop(tx);
+
+        let mut throttle = HeapTrimThrottle::new(std::time::Duration::from_secs(30));
+        let mut count = 0usize;
+        run_worker_loop(rx, &mut throttle, |_| count += 1);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn test_spawn_gui_worker_shutdown_joins_cleanly() {
+        let mut worker = spawn_gui_worker(slint::Weak::default());
+        let tx = worker.sender();
+        worker.shutdown();
+        assert!(worker.handle.is_none());
+        assert!(
+            tx.send(WorkerCmd::PostTaskTriage(slint::Weak::default()))
+                .is_err()
+        );
+
+        // Also verify Drop triggers shutdown automatically
+        let worker2 = spawn_gui_worker(slint::Weak::default());
+        let tx2 = worker2.sender();
+        drop(worker2);
+        assert!(
+            tx2.send(WorkerCmd::PostTaskTriage(slint::Weak::default()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_enqueue_post_triage_and_async_executors() {
+        let (tx, rx) = mpsc::channel();
+        enqueue_post_triage(&tx, &slint::Weak::default());
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::PostTaskTriage(_))));
+        drop(rx);
+        // Disconnected channel must not panic
+        enqueue_post_triage(&tx, &slint::Weak::default());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let status_path = std::env::temp_dir().join("syspilot_gui_worker_test_missing.json");
+
+        let post_err = rt.block_on(execute_post_task_triage_with(
+            &slint::Weak::default(),
+            &status_path,
+            || async { Err("triage err".to_string()) },
+        ));
+        assert!(!post_err);
+
+        let post_ok = rt.block_on(execute_post_task_triage_with(
+            &slint::Weak::default(),
+            &status_path,
+            || async { Ok(()) },
+        ));
+        assert!(post_ok);
+
+        let ref_err = rt.block_on(execute_refresh_telemetry_with(
+            &slint::Weak::default(),
+            &status_path,
+            std::time::Duration::ZERO,
+            || async { Err("refresh err".to_string()) },
+        ));
+        assert!(!ref_err);
+
+        let ref_ok = rt.block_on(execute_refresh_telemetry_with(
+            &slint::Weak::default(),
+            &status_path,
+            std::time::Duration::ZERO,
+            || async { Ok(()) },
+        ));
+        assert!(ref_ok);
     }
 }

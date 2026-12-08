@@ -1127,34 +1127,24 @@ impl Drop for RefreshFlightGuard {
     }
 }
 
-fn trigger_task_with_post_triage(ui_weak: slint::Weak<AppWindow>, args: &[&str], title: &str) {
-    if !can_spawn_task() {
-        return;
-    }
+fn apply_ui_action_error(ui: &AppWindow, msg: &str) {
+    ui.set_has_error(true);
+    ui.set_error_message(msg.into());
+}
 
-    let _ = syspilot_core::spawn_syspilot_task_with_callback(args, title, move || {
-        std::thread::spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    eprintln!("SysPilot: failed to build runtime for post-triage: {err}");
-                    return;
-                }
-            };
-            rt.block_on(async {
-                let _ = syspilot_core::run_triage(true, false).await;
-                let status_path = syspilot_core::get_status_path();
-                let snapshot_res = syspilot_core::read_system_snapshot(&status_path);
-                let _ = ui_weak.upgrade_in_event_loop(move |ui_inst| match snapshot_res {
-                    Ok(snapshot) => update_ui_from_snapshot(&ui_inst, &snapshot),
-                    Err(err) => update_ui_from_error(&ui_inst, &err),
-                });
-            });
-        });
-    });
+fn report_ui_action_error(ui_weak: &slint::Weak<AppWindow>, action_label: &str, err: &str) {
+    let msg = format!("{action_label} failed: {err}");
+    eprintln!("[syspilot-gui] {msg}");
+    let fallback_msg = msg.clone();
+    if let Err(slint::EventLoopError::NoEventLoopProvider) =
+        ui_weak.upgrade_in_event_loop(move |ui_inst| {
+            apply_ui_action_error(&ui_inst, &msg);
+        })
+    {
+        if let Some(ui_inst) = ui_weak.upgrade() {
+            apply_ui_action_error(&ui_inst, &fallback_msg);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1163,75 +1153,132 @@ thread_local! {
     static TEST_SHELL_TASK_RECORDER: std::cell::RefCell<Option<Vec<(String, String)>>> = const { std::cell::RefCell::new(None) };
 }
 
+fn can_spawn_ui_task() -> bool {
+    #[cfg(test)]
+    {
+        TEST_CAN_SPAWN_OVERRIDE
+            .with(|cell| cell.get())
+            .unwrap_or_else(can_spawn_task)
+    }
+    #[cfg(not(test))]
+    {
+        can_spawn_task()
+    }
+}
+
+fn maybe_record_test_task(payload: &str, title: &str) -> bool {
+    #[cfg(test)]
+    {
+        TEST_SHELL_TASK_RECORDER.with(|rec| {
+            if let Some(list) = rec.borrow_mut().as_mut() {
+                list.push((payload.to_string(), title.to_string()));
+                true
+            } else {
+                false
+            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (payload, title);
+        false
+    }
+}
+
+fn spawn_post_triage_worker(ui_thread: slint::Weak<AppWindow>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                report_ui_action_error(&ui_thread, "Post-task triage runtime", &err.to_string());
+                return;
+            }
+        };
+        rt.block_on(async {
+            let _triage = syspilot_core::run_triage(true, false).await;
+            let status_path = syspilot_core::get_status_path();
+            let snapshot_res = syspilot_core::read_system_snapshot(&status_path);
+            let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| match snapshot_res {
+                Ok(snapshot) => update_ui_from_snapshot(&ui_inst, &snapshot),
+                Err(err) => update_ui_from_error(&ui_inst, &err),
+            });
+        });
+    })
+}
+
+fn trigger_task_with_post_triage(
+    ui_weak: slint::Weak<AppWindow>,
+    args: &[&str],
+    title: &str,
+) -> bool {
+    if !can_spawn_ui_task() {
+        return false;
+    }
+    if maybe_record_test_task(&args.join(" "), title) {
+        return true;
+    }
+
+    let ui_callback = ui_weak.clone();
+    if let Err(err) = syspilot_core::spawn_syspilot_task_with_callback(args, title, move || {
+        spawn_post_triage_worker(ui_callback.clone());
+    }) {
+        report_ui_action_error(&ui_weak, title, &err);
+        return false;
+    }
+    true
+}
+
 fn trigger_shell_task_with_post_triage(
     ui_weak: slint::Weak<AppWindow>,
     command: &str,
     title: &str,
 ) -> bool {
-    #[cfg(test)]
-    let can_spawn = TEST_CAN_SPAWN_OVERRIDE
-        .with(|cell| cell.get())
-        .unwrap_or_else(can_spawn_task);
-    #[cfg(not(test))]
-    let can_spawn = can_spawn_task();
-
-    if !can_spawn {
+    if !can_spawn_ui_task() {
         return false;
     }
-
-    #[cfg(test)]
-    {
-        let recorded = TEST_SHELL_TASK_RECORDER.with(|rec| {
-            if let Some(list) = rec.borrow_mut().as_mut() {
-                list.push((command.to_string(), title.to_string()));
-                true
-            } else {
-                false
-            }
-        });
-        if recorded {
-            return true;
-        }
+    if maybe_record_test_task(command, title) {
+        return true;
     }
 
-    syspilot_core::spawn_shell_task_with_callback(command, title, move || {
-        std::thread::spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    eprintln!("SysPilot: failed to build runtime for post-triage: {err}");
-                    return;
-                }
-            };
-            rt.block_on(async {
-                let _ = syspilot_core::run_triage(true, false).await;
-                let status_path = syspilot_core::get_status_path();
-                let snapshot_res = syspilot_core::read_system_snapshot(&status_path);
-                let _ = ui_weak.upgrade_in_event_loop(move |ui_inst| match snapshot_res {
-                    Ok(snapshot) => update_ui_from_snapshot(&ui_inst, &snapshot),
-                    Err(err) => update_ui_from_error(&ui_inst, &err),
-                });
-            });
-        });
-    })
-    .is_ok()
+    let ui_callback = ui_weak.clone();
+    if let Err(err) = syspilot_core::spawn_shell_task_with_callback(command, title, move || {
+        spawn_post_triage_worker(ui_callback.clone());
+    }) {
+        report_ui_action_error(&ui_weak, title, &err);
+        return false;
+    }
+    true
 }
 
-fn trigger_shell_task(command: &str, title: &str) {
-    if !can_spawn_task() {
-        return;
+fn trigger_shell_task(ui_weak: &slint::Weak<AppWindow>, command: &str, title: &str) -> bool {
+    if !can_spawn_ui_task() {
+        return false;
     }
-    let _ = syspilot_core::spawn_shell_task(command, title);
+    if maybe_record_test_task(command, title) {
+        return true;
+    }
+    if let Err(err) = syspilot_core::spawn_shell_task(command, title) {
+        report_ui_action_error(ui_weak, title, &err);
+        return false;
+    }
+    true
 }
 
-fn trigger_terminal_task(args: &[&str], title: &str) {
-    if !can_spawn_task() {
-        return;
+fn trigger_terminal_task(ui_weak: &slint::Weak<AppWindow>, args: &[&str], title: &str) -> bool {
+    if !can_spawn_ui_task() {
+        return false;
     }
-    let _ = syspilot_core::spawn_syspilot_task(args, title);
+    if maybe_record_test_task(&args.join(" "), title) {
+        return true;
+    }
+    if let Err(err) = syspilot_core::spawn_syspilot_task(args, title) {
+        report_ui_action_error(ui_weak, title, &err);
+        return false;
+    }
+    true
 }
 
 fn format_stardate_from_tm(tm: &libc::tm) -> String {
@@ -1435,7 +1482,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 Ok(rt) => rt,
                 Err(err) => {
-                    eprintln!("SysPilot: failed to build runtime for refresh: {err}");
+                    report_ui_action_error(&copy, "Telemetry refresh runtime", &err.to_string());
                     let _ = copy.upgrade_in_event_loop(|ui_inst| {
                         ui_inst.set_is_refreshing(false);
                         ui_inst.set_refresh_label("04  REFRESH DATA".into());
@@ -1444,7 +1491,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rt.block_on(async {
-                let _ = syspilot_core::run_triage(true, false).await;
+                let _triage = syspilot_core::run_triage(true, false).await;
                 let status_path = syspilot_core::get_status_path();
                 let snapshot_res = syspilot_core::read_system_snapshot(&status_path);
 
@@ -1611,22 +1658,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     });
 
-    ui.on_run_cve_clicked(|| {
+    let ui_weak_cve = ui.as_weak();
+    ui.on_run_cve_clicked(move || {
         trigger_shell_task(
+            &ui_weak_cve,
             "echo '🔍 Arch Linux Security Advisories (CVE Triage)...'; if type -P arch-audit &>/dev/null; then arch-audit -u; else echo 'arch-audit is not installed. Install via: sudo pacman -S arch-audit'; fi",
             "SysPilot Security CVE Inspection",
         );
     });
 
-    ui.on_run_firmware_clicked(|| {
+    let ui_weak_fw = ui.as_weak();
+    ui.on_run_firmware_clicked(move || {
         trigger_shell_task(
+            &ui_weak_fw,
             "echo '⚡ Hardware Firmware Upgrade (fwupd / LVFS)...'; if type -P fwupdmgr &>/dev/null; then fwupdmgr update; else echo 'fwupd is not installed. Install via: sudo pacman -S fwupd'; fi",
             "SysPilot Hardware Firmware Upgrade",
         );
     });
 
-    ui.on_run_precache_clicked(|| {
+    let ui_weak_precache = ui.as_weak();
+    ui.on_run_precache_clicked(move || {
         trigger_shell_task(
+            &ui_weak_precache,
             "echo '⚡ Pre-caching pending package updates into pacman cache...'; if type -P checkupdates &>/dev/null; then checkupdates -d || sudo pacman -Sw --noconfirm; else sudo pacman -Sw --noconfirm; fi",
             "SysPilot Package Pre-Caching",
         );
@@ -1642,8 +1695,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // Connect Callbacks - AI Copilot & SRE Tactical Playbooks
-    ui.on_copilot_terminal_clicked(|| {
-        trigger_terminal_task(&["--copilot-shell"], "SysPilot AI Copilot Interactive");
+    let ui_weak_copilot_term = ui.as_weak();
+    ui.on_copilot_terminal_clicked(move || {
+        trigger_terminal_task(
+            &ui_weak_copilot_term,
+            &["--copilot-shell"],
+            "SysPilot AI Copilot Interactive",
+        );
     });
 
     let ui_weak_copy = ui.as_weak();
@@ -1670,18 +1728,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if post_triage {
                     trigger_task_with_post_triage(ui_for_pb.clone(), args, title);
                 } else {
-                    trigger_terminal_task(args, title);
+                    trigger_terminal_task(&ui_for_pb, args, title);
                 }
             },
             |cmd, title| {
-                trigger_shell_task(cmd, title);
+                trigger_shell_task(&ui_for_pb, cmd, title);
             },
             || {
                 let playbooks = syspilot_core::discover_user_playbooks();
                 if let Some(first) = playbooks.first() {
-                    let _ = syspilot_core::spawn_terminal_command(&first.path, &[], &first.name);
+                    if let Err(err) =
+                        syspilot_core::spawn_terminal_command(&first.path, &[], &first.name)
+                    {
+                        report_ui_action_error(&ui_for_pb, &first.name, &err);
+                    }
                 } else {
                     trigger_shell_task(
+                        &ui_for_pb,
                         "echo 'No executable *.sh playbooks in ~/.config/syspilot/playbooks/'",
                         "SysPilot Custom Playbooks",
                     );
@@ -2794,6 +2857,32 @@ mod tests {
     }
 
     #[test]
+    fn test_report_ui_action_error_live_and_dropped() {
+        init_headless_platform();
+
+        // 1. Live AppWindow: updates error banner without wiping existing dashboard state
+        let ui = AppWindow::new().unwrap();
+        ui.set_overall_status("ALL_CLEAR".into());
+        assert!(!ui.get_has_error());
+
+        report_ui_action_error(&ui.as_weak(), "Telemetry refresh", "spawn failed");
+
+        assert!(ui.get_has_error());
+        assert_eq!(
+            ui.get_error_message().as_str(),
+            "Telemetry refresh failed: spawn failed"
+        );
+        assert_eq!(ui.get_overall_status().as_str(), "ALL_CLEAR");
+
+        // 2. Dropped Weak<AppWindow>: must not panic
+        let dropped_weak = {
+            let temp = AppWindow::new().unwrap();
+            temp.as_weak()
+        };
+        report_ui_action_error(&dropped_weak, "Post-task triage", "window closed");
+    }
+
+    #[test]
     fn test_antonio_font_autohint_ready() {
         let data = include_bytes!("../ui/fonts/Antonio.ttf");
         assert!(data.len() >= 12);
@@ -3483,10 +3572,38 @@ mod tests {
 
         // Case 2: TEST_CAN_SPAWN_OVERRIDE = Some(true) -> returns true and records command/title
         TEST_CAN_SPAWN_OVERRIDE.with(|cell| cell.set(Some(true)));
-        let spawned2 = trigger_shell_task_with_post_triage(ui_weak, cmd, title);
+        let spawned2 = trigger_shell_task_with_post_triage(ui_weak.clone(), cmd, title);
         assert!(spawned2);
+        let spawned3 = trigger_task_with_post_triage(ui_weak.clone(), &["--upgrade"], "Upgrade");
+        assert!(spawned3);
+        let spawned4 = trigger_shell_task(&ui_weak, "echo ok", "Shell");
+        assert!(spawned4);
+        let spawned5 = trigger_terminal_task(&ui_weak, &["--copilot-shell"], "Copilot");
+        assert!(spawned5);
         let recorded2 = TEST_SHELL_TASK_RECORDER.with(|rec| rec.borrow().clone().unwrap());
-        assert_eq!(recorded2, vec![(cmd.to_string(), title.to_string())]);
+        assert_eq!(
+            recorded2,
+            vec![
+                (cmd.to_string(), title.to_string()),
+                ("--upgrade".to_string(), "Upgrade".to_string()),
+                ("echo ok".to_string(), "Shell".to_string()),
+                ("--copilot-shell".to_string(), "Copilot".to_string()),
+            ]
+        );
+
+        // Case 3: TEST_CAN_SPAWN_OVERRIDE = Some(false) -> all helpers return false
+        TEST_CAN_SPAWN_OVERRIDE.with(|cell| cell.set(Some(false)));
+        assert!(!trigger_task_with_post_triage(
+            ui_weak.clone(),
+            &["--upgrade"],
+            "Upgrade"
+        ));
+        assert!(!trigger_shell_task(&ui_weak, "echo ok", "Shell"));
+        assert!(!trigger_terminal_task(
+            &ui_weak,
+            &["--copilot-shell"],
+            "Copilot"
+        ));
 
         // Reset both thread-locals to None before finishing
         TEST_CAN_SPAWN_OVERRIDE.with(|cell| cell.set(None));

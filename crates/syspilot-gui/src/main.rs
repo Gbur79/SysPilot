@@ -887,20 +887,91 @@ fn apply_dashboard_view_model(ui: &AppWindow, vm: &DashboardViewModel) {
     }
 }
 
-fn update_ui_from_snapshot(ui: &AppWindow, snapshot: &syspilot_core::SystemSnapshot) {
+static CACHED_GPU_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn cached_detect_gpu() -> &'static str {
+    CACHED_GPU_NAME.get_or_init(syspilot_core::detect_gpu)
+}
+
+fn build_dashboard_view_model(snapshot: &syspilot_core::SystemSnapshot) -> DashboardViewModel {
     let reboot_safety = syspilot_core::check_reboot_safety();
     let sentinels = syspilot_core::collect_sentinels();
     let gaming = syspilot_core::check_gaming_readiness();
-    let gpu_name = syspilot_core::detect_gpu();
-    let vm = DashboardViewModel::from_snapshot_inputs(
+    let gpu_name = cached_detect_gpu();
+    DashboardViewModel::from_snapshot_inputs(
         snapshot,
         &reboot_safety,
         &sentinels,
         &gaming,
-        &gpu_name,
+        gpu_name,
         env!("CARGO_PKG_VERSION"),
-    );
-    apply_dashboard_view_model(ui, &vm);
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some(FileStamp {
+        modified,
+        len: meta.len(),
+    })
+}
+
+fn should_reload_watcher(
+    last_status_stamp: Option<FileStamp>,
+    current_status_stamp: Option<FileStamp>,
+    last_summary_stamp: Option<FileStamp>,
+    current_summary_stamp: Option<FileStamp>,
+) -> bool {
+    current_status_stamp != last_status_stamp || current_summary_stamp != last_summary_stamp
+}
+
+enum WatcherUpdate {
+    Apply(Box<DashboardViewModel>),
+    PreserveWithError(String),
+    ReplaceWithError(String),
+}
+
+fn evaluate_watcher_reload(
+    status_path: &std::path::Path,
+    has_loaded_snapshot: &mut bool,
+) -> WatcherUpdate {
+    match syspilot_core::read_system_snapshot(status_path) {
+        Ok(snapshot) => {
+            *has_loaded_snapshot = true;
+            WatcherUpdate::Apply(Box::new(build_dashboard_view_model(&snapshot)))
+        }
+        Err(err) => {
+            if *has_loaded_snapshot {
+                WatcherUpdate::PreserveWithError(format!("Telemetry reload error: {err}"))
+            } else {
+                WatcherUpdate::ReplaceWithError(err)
+            }
+        }
+    }
+}
+
+fn apply_watcher_update(ui: &AppWindow, update: WatcherUpdate) {
+    match update {
+        WatcherUpdate::Apply(vm) => {
+            apply_dashboard_view_model(ui, &vm);
+            update_playbook_telemetry(ui);
+        }
+        WatcherUpdate::PreserveWithError(msg) => {
+            eprintln!("[syspilot-gui] {msg}");
+            apply_ui_action_error(ui, &msg);
+        }
+        WatcherUpdate::ReplaceWithError(err) => {
+            update_ui_from_error(ui, &err);
+            update_playbook_telemetry(ui);
+        }
+    }
 }
 
 fn update_ui_from_error(ui: &AppWindow, err: &str) {
@@ -1183,9 +1254,10 @@ fn spawn_post_triage_worker(ui_thread: slint::Weak<AppWindow>) -> std::thread::J
                 return;
             }
             let status_path = syspilot_core::get_status_path();
-            let snapshot_res = syspilot_core::read_system_snapshot(&status_path);
-            let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| match snapshot_res {
-                Ok(snapshot) => update_ui_from_snapshot(&ui_inst, &snapshot),
+            let vm_res = syspilot_core::read_system_snapshot(&status_path)
+                .map(|snapshot| build_dashboard_view_model(&snapshot));
+            let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| match vm_res {
+                Ok(vm) => apply_dashboard_view_model(&ui_inst, &vm),
                 Err(err) => update_ui_from_error(&ui_inst, &err),
             });
         });
@@ -1425,10 +1497,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Initial population from cached status.json
     let status_path = syspilot_core::get_status_path();
-    match syspilot_core::read_system_snapshot(&status_path) {
-        Ok(snapshot) => update_ui_from_snapshot(&ui, &snapshot),
-        Err(error) => update_ui_from_error(&ui, &error),
-    }
+    let initial_snapshot_loaded = match syspilot_core::read_system_snapshot(&status_path) {
+        Ok(snapshot) => {
+            let vm = build_dashboard_view_model(&snapshot);
+            apply_dashboard_view_model(&ui, &vm);
+            true
+        }
+        Err(error) => {
+            update_ui_from_error(&ui, &error);
+            false
+        }
+    };
     apply_tab_selection_to_window(&ui, initial_tab);
 
     // Populate Copilot Metadata & SRE Telemetry
@@ -1476,8 +1555,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rt.block_on(async {
                 let triage_res = syspilot_core::run_triage(true, false).await;
                 let status_path = syspilot_core::get_status_path();
-                let snapshot_res = match &triage_res {
-                    Ok(_) => Some(syspilot_core::read_system_snapshot(&status_path)),
+                let vm_res = match &triage_res {
+                    Ok(_) => Some(
+                        syspilot_core::read_system_snapshot(&status_path)
+                            .map(|snapshot| build_dashboard_view_model(&snapshot)),
+                    ),
                     Err(_) => None,
                 };
 
@@ -1486,15 +1568,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let copy_timer = copy.clone();
                 let _ = copy.upgrade_in_event_loop(move |ui_inst| {
-                    match (triage_res, snapshot_res) {
+                    match (triage_res, vm_res) {
                         (Err(err), _) => {
                             let msg = format!("Telemetry refresh failed: {err}");
                             eprintln!("[syspilot-gui] {msg}");
                             apply_ui_action_error(&ui_inst, &msg);
                             ui_inst.set_refresh_label("04  SCAN FAILED".into());
                         }
-                        (Ok(_), Some(Ok(snapshot))) => {
-                            update_ui_from_snapshot(&ui_inst, &snapshot);
+                        (Ok(_), Some(Ok(vm))) => {
+                            apply_dashboard_view_model(&ui_inst, &vm);
                             update_playbook_telemetry(&ui_inst);
                             ui_inst.set_refresh_label("04  SCAN COMPLETE".into());
                         }
@@ -1799,44 +1881,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Live telemetry file watcher: poll status.json and summary.json mtime every 1s
+    // Live telemetry file watcher: poll status.json and summary.json (modified_time, len) every 1s
     let ui_weak_watcher = ui.as_weak();
     let gui_running = Arc::new(AtomicBool::new(true));
     let gui_running_watcher = Arc::clone(&gui_running);
 
-    std::thread::spawn(move || {
+    let watcher_handle = std::thread::spawn(move || {
         let status_path = syspilot_core::get_status_path();
         let summary_path = syspilot_core::state_base().join("system-health/summary.json");
-        let mut last_status_mtime = std::fs::metadata(&status_path)
-            .and_then(|m| m.modified())
-            .ok();
-        let mut last_summary_mtime = std::fs::metadata(&summary_path)
-            .and_then(|m| m.modified())
-            .ok();
+        let mut last_status_stamp = file_stamp(&status_path);
+        let mut last_summary_stamp = file_stamp(&summary_path);
+        let mut has_loaded_snapshot = initial_snapshot_loaded;
         while gui_running_watcher.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_secs(1));
             if !gui_running_watcher.load(Ordering::Relaxed) {
                 break;
             }
 
-            let current_status_mtime = std::fs::metadata(&status_path)
-                .and_then(|m| m.modified())
-                .ok();
-            let current_summary_mtime = std::fs::metadata(&summary_path)
-                .and_then(|m| m.modified())
-                .ok();
-            if current_status_mtime != last_status_mtime
-                || current_summary_mtime != last_summary_mtime
-            {
-                last_status_mtime = current_status_mtime;
-                last_summary_mtime = current_summary_mtime;
-                let snapshot_res = syspilot_core::read_system_snapshot(&status_path);
+            let current_status_stamp = file_stamp(&status_path);
+            let current_summary_stamp = file_stamp(&summary_path);
+            if should_reload_watcher(
+                last_status_stamp,
+                current_status_stamp,
+                last_summary_stamp,
+                current_summary_stamp,
+            ) {
+                last_status_stamp = current_status_stamp;
+                last_summary_stamp = current_summary_stamp;
+                let update = evaluate_watcher_reload(&status_path, &mut has_loaded_snapshot);
                 let dispatch_res = ui_weak_watcher.upgrade_in_event_loop(move |ui_inst| {
-                    match snapshot_res {
-                        Ok(snapshot) => update_ui_from_snapshot(&ui_inst, &snapshot),
-                        Err(err) => update_ui_from_error(&ui_inst, &err),
-                    }
-                    update_playbook_telemetry(&ui_inst);
+                    apply_watcher_update(&ui_inst, update);
                 });
                 if dispatch_res.is_err() {
                     break;
@@ -1847,6 +1921,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let run_res = ui.run();
     gui_running.store(false, Ordering::Relaxed);
+    let _ = watcher_handle.join();
     run_res?;
     Ok(())
 }
@@ -2927,7 +3002,7 @@ mod tests {
             ..Default::default()
         };
 
-        update_ui_from_snapshot(&ui, &snap);
+        apply_dashboard_view_model(&ui, &build_dashboard_view_model(&snap));
         headless_window.set_size(slint::PhysicalSize::new(920, 620));
         ui.set_is_lcars_skin(true);
         ui.set_hardware_info("ENDEAVOUROS // 7.3.5-ZEN1-1-ZEN".into());
@@ -3008,7 +3083,7 @@ mod tests {
             updates_check_state: syspilot_core::UpdateCheckState::Ok,
             ..Default::default()
         };
-        update_ui_from_snapshot(&ui, &attention_snap);
+        apply_dashboard_view_model(&ui, &build_dashboard_view_model(&attention_snap));
         assert!(!ui.get_has_error());
         assert!(ui.get_has_attention());
         assert_eq!(ui.get_attention_badge().as_str(), "RED ALERT");
@@ -3040,7 +3115,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        update_ui_from_snapshot(&ui, &dead_snap);
+        apply_dashboard_view_model(&ui, &build_dashboard_view_model(&dead_snap));
         assert_eq!(ui.get_mirrors_status().as_str(), "WARN");
         assert!(ui.get_mirror_primary_dead());
         assert!(!ui.get_mirror_upgrade_warning().as_str().is_empty());
@@ -3880,7 +3955,7 @@ mod tests {
             updates_check_state: syspilot_core::UpdateCheckState::Ok,
             ..Default::default()
         };
-        update_ui_from_snapshot(&ui, &snap);
+        apply_dashboard_view_model(&ui, &build_dashboard_view_model(&snap));
         ui.set_anomalies(slint::ModelRc::new(slint::VecModel::from(vec![
             AnomalyRow {
                 label: "TEST KERNEL".into(),
@@ -4104,5 +4179,117 @@ mod tests {
         assert_eq!(vm_nom.gpu.status, "PASS");
         assert!(vm_nom.gpu.details.contains("PCIE X16"));
         assert!(!vm_nom.has_attention);
+    }
+
+    #[test]
+    fn test_file_stamp_tracks_mtime_and_len() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("syspilot-gui-stamp-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("status.json");
+        assert_eq!(file_stamp(&file_path), None);
+
+        std::fs::write(&file_path, "{}").unwrap();
+        let stamp_short = file_stamp(&file_path).expect("stamp after initial write");
+        assert_eq!(stamp_short.len, 2);
+
+        std::fs::write(&file_path, "{\"ok\":true}").unwrap();
+        let stamp_long = file_stamp(&file_path).expect("stamp after length change");
+        assert_eq!(stamp_long.len, 11);
+        assert_ne!(stamp_short, stamp_long);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cached_detect_gpu_returns_consistent_non_empty_value() {
+        let first = cached_detect_gpu();
+        let second = cached_detect_gpu();
+        assert!(!first.is_empty());
+        assert_eq!(first, second);
+        assert_eq!(first, syspilot_core::detect_gpu());
+    }
+
+    #[test]
+    fn test_should_reload_watcher_gates_on_either_stamp_change() {
+        let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let t2 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(101);
+        let s1 = Some(FileStamp {
+            modified: t1,
+            len: 10,
+        });
+        let s2 = Some(FileStamp {
+            modified: t2,
+            len: 10,
+        });
+        let s1_diff_len = Some(FileStamp {
+            modified: t1,
+            len: 12,
+        });
+
+        assert!(!should_reload_watcher(s1, s1, s2, s2));
+        assert!(should_reload_watcher(s1, s1_diff_len, s2, s2));
+        assert!(should_reload_watcher(s1, s1, s2, None));
+        assert!(should_reload_watcher(None, s1, None, s2));
+    }
+
+    #[test]
+    fn test_headless_watcher_preserves_state_on_transient_read_error() {
+        init_headless_platform();
+        let ui = AppWindow::new().unwrap();
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "syspilot-gui-watcher-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status_path = dir.join("status.json");
+
+        // 1. Initial error before any valid snapshot -> ReplaceWithError
+        std::fs::write(&status_path, "{truncated").unwrap();
+        let mut has_loaded_snapshot = false;
+        let initial_err = evaluate_watcher_reload(&status_path, &mut has_loaded_snapshot);
+        assert!(!has_loaded_snapshot);
+        apply_watcher_update(&ui, initial_err);
+        assert!(ui.get_has_error());
+        assert_eq!(ui.get_overall_status().as_str(), "DATA_UNAVAILABLE");
+
+        // 2. Valid snapshot loads -> Apply and sets has_loaded_snapshot = true
+        let valid_json = r#"{
+            "schema_version": "1.0",
+            "status": "ALL_CLEAR",
+            "firewall": { "active": true }
+        }"#;
+        std::fs::write(&status_path, valid_json).unwrap();
+        let valid_update = evaluate_watcher_reload(&status_path, &mut has_loaded_snapshot);
+        assert!(has_loaded_snapshot);
+        apply_watcher_update(&ui, valid_update);
+        assert!(!ui.get_has_error());
+        assert_eq!(ui.get_overall_status().as_str(), "ALL_CLEAR");
+        assert_eq!(ui.get_kernel_status().as_str(), "PASS");
+        assert_eq!(ui.get_firewall_status().as_str(), "PASS");
+
+        // 3. Transient read error after valid snapshot -> PreserveWithError keeps last-known-good metrics
+        std::fs::write(&status_path, "{corrupt_mid_write").unwrap();
+        let transient_err = evaluate_watcher_reload(&status_path, &mut has_loaded_snapshot);
+        assert!(has_loaded_snapshot);
+        apply_watcher_update(&ui, transient_err);
+        assert!(ui.get_has_error());
+        assert!(
+            ui.get_error_message()
+                .as_str()
+                .contains("Telemetry reload error")
+        );
+        assert_eq!(ui.get_overall_status().as_str(), "ALL_CLEAR");
+        assert_eq!(ui.get_kernel_status().as_str(), "PASS");
+        assert_eq!(ui.get_firewall_status().as_str(), "PASS");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

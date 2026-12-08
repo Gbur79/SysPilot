@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [2.1.11] - 2026-12-08
+
+### Fixed & Hardened / `syspilot-gui` Concurrency, Error-Surfacing & FFI Hardening (`PATCH-052`)
+- **FFI, Monotonic Debounce & `build.rs` Hygiene (`PATCH-052a`, `crates/syspilot-gui/{src/main.rs,build.rs}`):** Handled `libc::localtime_r` null return in `compute_stardate()` with deterministic fallback; replaced `unsafe { libc::clock_gettime }` in `monotonic_now_ms()` / `can_spawn_task_with_window()` with `OnceLock<Instant>` (`+ 1` encoding); replaced `.unwrap()` in `build.rs` with `.expect(...)` and added `cargo:rerun-if-changed=ui`.
+- **Unified Action & Triage Error Surfacing (`PATCH-052b`, `crates/syspilot-gui/src/{lib.rs,main.rs}`, `crates/syspilot-core/src/triage.rs`, `crates/syspilot-tray/src/main.rs`):** Added `report_ui_action_error` / `apply_ui_action_error` non-destructive UI banner via `upgrade_in_event_loop` (with process-isolated `tests/ui_event_loop.rs` coverage) and updated `syspilot_core::run_triage` to return `Result<StatusJson, String>` so persistence errors propagate instead of being silently ignored.
+- **Off-Thread `DashboardViewModel`, GPU Cache & Watcher State Preservation (`PATCH-052c`, `crates/syspilot-gui/src/main.rs`):** Moved `build_dashboard_view_model` off the Wayland UI thread, cached `detect_gpu()` in `OnceLock<String>`, gated 1s file-watcher reloads on `(modified_time, len)`, preserved last-known-good metrics on transient read errors, and joined the watcher thread on shutdown.
+- **Single Persistent Tokio Worker & Throttled `malloc_trim(0)` (`PATCH-052d`, `crates/syspilot-gui/src/main.rs`):** Replaced per-callback `std::thread::spawn` + `tokio::runtime::Builder::new_current_thread()` in `spawn_post_triage_worker` and `on_refresh_clicked` with a single persistent `mpsc::Sender<WorkerCmd>` worker owning one reusable `current_thread` Tokio runtime, `HeapTrimThrottle` (`libc::malloc_trim(0)` with 30s cooldown), and clean `GuiWorkerGuard` shutdown/join.
 
 ### Changed / Dependency Maintenance (`PATCH-051`)
 - **Tray & GUI Dependency Updates (`crates/syspilot-tray/Cargo.toml`, `crates/syspilot-tray/ARCHITECTURE.md`, `Cargo.lock`):** Upgraded `ksni` from `0.3.7` to `0.3.8` (raising manifest floor from `0.3.6` to `0.3.8`) and updated `slint` / `slint-build` (`i-slint-*` workspace tree) from `1.19.0` to `1.19.1` (upstream `ListView`, `FemtoVG`, and `Software` renderer fixes). Kept `zbus` pinned at `5.19.0` (`^5`) to avoid duplicate `5.x`/`6.x` dependency trees while `ksni` and `slint`/`accesskit_unix` remain on `zbus ^5`.

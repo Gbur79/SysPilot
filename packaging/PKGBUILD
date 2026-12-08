@@ -1,6 +1,6 @@
 # Maintainer: Karol Gbur
 pkgname=syspilot
-pkgver=2.1.10
+pkgver=2.1.11
 pkgrel=1
 pkgdesc="Ultra-lean Native Rust SRE Desktop Cockpit & Health Sentinel for Arch Linux"
 arch=('x86_64')

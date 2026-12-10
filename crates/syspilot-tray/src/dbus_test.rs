@@ -56,12 +56,17 @@ impl Drop for IsolatedTestDir {
 
 struct MockGameMode {
     client_count: Arc<AtomicI32>,
+    delay_ms: Arc<AtomicU64>,
 }
 
 #[zbus::interface(name = "com.feralinteractive.GameMode")]
 impl MockGameMode {
     #[zbus(property)]
     async fn client_count(&self) -> i32 {
+        let delay = self.delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         self.client_count.load(Ordering::Acquire)
     }
 }
@@ -150,12 +155,14 @@ async fn run_isolated_dbus_suite() {
     assert!(!is_gamemode_active(Some(&observer_conn)).await);
 
     let count_1 = Arc::new(AtomicI32::new(0));
+    let delay_1 = Arc::new(AtomicU64::new(0));
     let gm_conn_1 = zbus::connection::Builder::session()
         .expect("session builder")
         .serve_at(
             "/com/feralinteractive/GameMode",
             MockGameMode {
                 client_count: Arc::clone(&count_1),
+                delay_ms: Arc::clone(&delay_1),
             },
         )
         .expect("serve_at GameMode")
@@ -172,6 +179,17 @@ async fn run_isolated_dbus_suite() {
     assert!(watcher.is_active().await);
     assert!(is_gamemode_active(Some(&observer_conn)).await);
 
+    // Stalled GameMode property read times out cleanly and recovers once unstalled
+    count_1.store(1, Ordering::Release);
+    delay_1.store(120, Ordering::Release);
+    assert!(
+        !watcher
+            .is_active_with_timeout(Duration::from_millis(30))
+            .await
+    );
+    delay_1.store(0, Ordering::Release);
+    assert!(watcher.is_active().await);
+
     count_1.store(0, Ordering::Release);
     assert!(!watcher.is_active().await);
     assert!(!is_gamemode_active(Some(&observer_conn)).await);
@@ -187,6 +205,7 @@ async fn run_isolated_dbus_suite() {
             "/com/feralinteractive/GameMode",
             MockGameMode {
                 client_count: Arc::clone(&count_2),
+                delay_ms: Arc::new(AtomicU64::new(0)),
             },
         )
         .expect("serve_at GameMode #2")
@@ -422,6 +441,7 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
             "/com/feralinteractive/GameMode",
             MockGameMode {
                 client_count: Arc::clone(&gm_count),
+                delay_ms: Arc::new(AtomicU64::new(0)),
             },
         )
         .expect("serve_at GameMode for loop")

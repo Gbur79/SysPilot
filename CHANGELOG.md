@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.12] - 2026-12-10
+
+### Fixed & Hardened / `syspilot-tray` 24/7 Resilience, D-Bus Timeouts & Inotify Recovery (`PATCH-053`)
+- **Bounded D-Bus `GameModeWatcher` Timeouts (`crates/syspilot-tray/src/gamemode.rs`):** Added `is_active_with_timeout()` (default `500ms` in `is_active()`) and bounded `check_connection()` with `500ms` `tokio::time::timeout` around `ClientCount` property reads, invalidating `proxy`/`conn` on timeout so a stalled `gamemoded` cannot freeze the `current_thread` Tokio event loop.
+- **Inotify `(dev, ino)` Replacement Detection & Fault Latch (`crates/syspilot-tray/src/main.rs`):** Tracked `(dev, ino)` (`dir_identity` / `watched_dir_id`) in `StatusWatcher::ensure_watching()` so deleting or replacing `~/.local/state/syspilot` between 30s polls triggers `handle_fault()` and re-arms inotify on the new inode; added `fault_pending: Arc<AtomicBool>` fallback when `fs_tx` (`mpsc::channel(8)`) is saturated by `Dirty` events.
+- **Non-Blocking Sentinels & Heap Hygiene (`crates/syspilot-tray/src/main.rs`, `Cargo.toml`):** Offloaded `collect_sentinels` to a single in-flight `pending_sentinels` `JoinHandle` in `tokio::select!`, called `trim_heap()` (`libc::malloc_trim(0)`) on snapshot refresh updates, and removed unused `tempfile` dev-dependency from `crates/syspilot-tray/Cargo.toml`.
+
 ## [2.1.11] - 2026-12-08
 
 ### Fixed & Hardened / `syspilot-gui` Concurrency, Error-Surfacing & FFI Hardening (`PATCH-052`)

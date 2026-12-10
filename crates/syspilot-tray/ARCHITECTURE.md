@@ -1,6 +1,6 @@
 # SysPilot Rust Tray (`syspilot-tray`) — Dokumentacja Architektury i Stanu Obecnego
 
-**Wersja:** 2.1.11 (Rust Edition 2024, workspace `syspilot-tray`)  
+**Wersja:** 2.1.12 (Rust Edition 2024, workspace `syspilot-tray`)  
 **Środowisko:** Arch Linux / EndeavourOS / KDE Plasma Wayland & X11  
 **Cel komponentu:** Ultralekki daemon rezydentny (StatusNotifierItem) monitorujący zdrowie stacji roboczej 24/7 z minimalnym narzutem CPU i pamięci RAM, z bezblokującym startem SNI oraz natywnym D-Bus.
 
@@ -59,8 +59,9 @@ flowchart TD
 
 ### 2.1. Mechanizm Odczytu, Odporności i Kontroli Pamięci (`main.rs`)
 1. **Natychmiastowa rejestracja SNI:** `spawn_tray_service(tray)` rejestruje ikonę przed uruchomieniem pierwszego triage'u w tle (`trigger_startup_triage`), dzięki czemu ikona pojawia się od razu nawet przy braku sieci.
-2. **Pasywny nasłuch zdarzeń (`StatusWatcher`):** `notify 9.0` z `EventKindMask::CORE` nasłuchuje wyłącznie na katalogu nadrzędnym (`CREATE`, `MODIFY`, `MOVE`, `REMOVE`), ignorując odczyty `Access`; w razie błędu inotify `handle_fault()` rozbraja watcher i przełącza na polling fallback, a `ensure_watching()` podejmuje automatyczną odbudowę.
-3. **Debounce i izolacja zadań:** `FsSignal::Dirty` używa okna debounce `100 ms` i drenuje kanał z zachowaniem ewentualnego `FsSignal::Fault`; `TriageGuard` (`Arc<AtomicBool>`) zapobiega nakładaniu się zadań triage'u, a po każdej rundzie `trim_heap()` wywołuje `libc::malloc_trim(0)`.
+2. **Pasywny nasłuch zdarzeń (`StatusWatcher`):** `notify 9.0` z `EventKindMask::CORE` nasłuchuje wyłącznie na katalogu nadrzędnym (`CREATE`, `MODIFY`, `MOVE`, `REMOVE`), ignorując odczyty `Access`; w razie błędu inotify `handle_fault()` rozbraja watcher i przełącza na polling fallback, a `ensure_watching()` wykrywa zarówno nasycenie kanału (`fault_pending`), jak i usunięcie/podmianę katalogu po tożsamości `(dev, ino)` (`watched_dir_id`), podejmując automatyczną odbudowę.
+3. **Debounce, izolacja zadań i higiena sterty:** `FsSignal::Dirty` używa okna debounce `100 ms` i drenuje kanał z zachowaniem ewentualnego `FsSignal::Fault`; `TriageGuard` (`Arc<AtomicBool>`) zapobiega nakładaniu się zadań triage'u, `sentinels` działają przez pojedynczy nieblokujący `JoinHandle` (`spawn_blocking`), a po każdej rundzie triage'u oraz aktualizacji snapshotu w `refresh()` `trim_heap()` wywołuje `libc::malloc_trim(0)`.
+4. **Ograniczony czasowo `GameModeWatcher` (`gamemode.rs`):** Zarówno `Connection::session()`, jak i odczyt `ClientCount` (`is_active_with_timeout`, `check_connection`) są ograniczone timeoutem `500 ms`, a przekroczenie limitu resetuje proxy/połączenie bez blokowania pętli `current_thread`.
 4. **Potrójny ponowny odczyt (`read_with_retry`) i limit rozmiaru:** Odczyty w odstępach `0 ms`, `40 ms`, `120 ms` z twardym limitem `MAX_STATUS_BYTES` w `syspilot-core` chronią przed częściowymi zapisami i awarią schematu.
 
 ---

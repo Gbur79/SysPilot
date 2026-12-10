@@ -1577,6 +1577,30 @@ fn test_status_watcher_late_dir_inotify_and_fault_recovery() {
         assert!(sw.is_watching());
         while rx.try_recv().is_ok() {}
 
+        // Queued fault_pending forces watcher reset and re-arm
+        sw.fault_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(sw.ensure_watching());
+        assert!(!sw.fault_pending.load(std::sync::atomic::Ordering::Acquire));
+
+        // Deleting watched parent dir invalidates watching and re-arms upon recreation
+        fs::remove_dir_all(&late_dir).unwrap();
+        assert!(!sw.ensure_watching());
+        assert!(!sw.is_watching());
+        fs::create_dir_all(&late_dir).unwrap();
+        assert!(sw.ensure_watching());
+        assert!(sw.is_watching());
+        while rx.try_recv().is_ok() {}
+
+        // Replacing watched parent dir between ticks (new inode, same path) re-arms inotify
+        let moved_dir = late_dir.with_file_name("late-moved");
+        fs::rename(&late_dir, &moved_dir).unwrap();
+        fs::create_dir_all(&late_dir).unwrap();
+        assert!(sw.ensure_watching());
+        assert!(sw.is_watching());
+        let _ = fs::remove_dir_all(&moved_dir);
+        while rx.try_recv().is_ok() {}
+
         fs::write(&target, "{\"v\":3}").unwrap();
         let recovered_sig = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -1591,36 +1615,47 @@ fn test_status_watcher_late_dir_inotify_and_fault_recovery() {
 fn test_dispatch_notify_result_dirty_ignore_and_fault() {
     use notify::event::CreateKind;
     use notify::{Event, EventKind};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let target = std::path::PathBuf::from("/tmp/syspilot-dispatch/status.json");
     let other = std::path::PathBuf::from("/tmp/syspilot-dispatch/other.json");
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let fault_pending = AtomicBool::new(false);
 
     // Unrelated file is ignored
     let other_ev = Event::new(EventKind::Create(CreateKind::File)).add_path(other);
-    crate::dispatch_notify_result(Ok(other_ev), &target, &tx);
+    crate::dispatch_notify_result(Ok(other_ev), &target, &tx, &fault_pending);
     assert!(rx.try_recv().is_err());
+    assert!(!fault_pending.load(Ordering::Acquire));
 
     // Target file produces Dirty
     let target_ev = Event::new(EventKind::Create(CreateKind::File)).add_path(target.clone());
-    crate::dispatch_notify_result(Ok(target_ev), &target, &tx);
+    crate::dispatch_notify_result(Ok(target_ev), &target, &tx, &fault_pending);
     assert!(matches!(rx.try_recv().unwrap(), crate::FsSignal::Dirty));
 
     // Error produces Fault
-    crate::dispatch_notify_result(Err(notify::Error::generic("watch fault")), &target, &tx);
+    crate::dispatch_notify_result(
+        Err(notify::Error::generic("watch fault")),
+        &target,
+        &tx,
+        &fault_pending,
+    );
     match rx.try_recv().unwrap() {
         crate::FsSignal::Fault(msg) => assert!(msg.contains("watch fault")),
         crate::FsSignal::Dirty => panic!("expected Fault signal"),
     }
+    assert!(!fault_pending.load(Ordering::Acquire));
 
-    // Full channel drops Fault with log (no panic)
+    // Full channel latches fault_pending without panicking
     let (full_tx, _full_rx) = tokio::sync::mpsc::channel(1);
     full_tx.try_send(crate::FsSignal::Dirty).unwrap();
     crate::dispatch_notify_result(
         Err(notify::Error::generic("dropped fault")),
         &target,
         &full_tx,
+        &fault_pending,
     );
+    assert!(fault_pending.load(Ordering::Acquire));
 }
 
 #[test]

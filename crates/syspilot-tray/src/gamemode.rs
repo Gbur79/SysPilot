@@ -59,9 +59,15 @@ impl GameModeWatcher {
         true
     }
 
-    /// Queries whether GameMode is currently active (ClientCount > 0).
-    /// Differentiates between service absent (returns false) and broken socket (drops proxy/conn for reconnection).
+    /// Queries whether GameMode is currently active (ClientCount > 0) with a bounded D-Bus timeout.
     pub async fn is_active(&mut self) -> bool {
+        self.is_active_with_timeout(Duration::from_millis(500))
+            .await
+    }
+
+    /// Queries whether GameMode is currently active using an explicit property-read timeout.
+    /// Differentiates between service absent (returns false), timeout, and broken socket.
+    pub async fn is_active_with_timeout(&mut self, timeout: Duration) -> bool {
         if !self.ensure_connection().await {
             return false;
         }
@@ -70,9 +76,9 @@ impl GameModeWatcher {
             return false;
         };
 
-        match proxy.get_property::<i32>("ClientCount").await {
-            Ok(count) => count > 0,
-            Err(err) => {
+        match tokio::time::timeout(timeout, proxy.get_property::<i32>("ClientCount")).await {
+            Ok(Ok(count)) => count > 0,
+            Ok(Err(err)) => {
                 // If connection closed or I/O error occurred, invalidate connection to trigger reconnection next tick
                 if self.conn.as_ref().is_none_or(|c| c.is_closed())
                     || matches!(err, zbus::Error::InputOutput(_))
@@ -80,6 +86,11 @@ impl GameModeWatcher {
                     self.proxy = None;
                     self.conn = None;
                 }
+                false
+            }
+            Err(_) => {
+                self.proxy = None;
+                self.conn = None;
                 false
             }
         }
@@ -96,7 +107,14 @@ impl GameModeWatcher {
         }
 
         let proxy = build_gamemode_proxy(conn).await;
-        proxy.get_property::<i32>("ClientCount").await.unwrap_or(0) > 0
+        matches!(
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                proxy.get_property::<i32>("ClientCount"),
+            )
+            .await,
+            Ok(Ok(count)) if count > 0
+        )
     }
 }
 

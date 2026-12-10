@@ -68,12 +68,14 @@ pub(crate) async fn refresh(
             *last_error = None;
 
             if changed {
-                handle
+                let updated = handle
                     .update(move |tray| {
                         apply_tray_snapshot_update(tray, snapshot);
                     })
                     .await
-                    .is_some()
+                    .is_some();
+                trim_heap();
+                updated
             } else {
                 !handle.is_closed()
             }
@@ -295,10 +297,17 @@ pub(crate) fn trigger_startup_triage(
     state.pending_pkg_check = !trigger(true, state.gamemode_active, fs_tx.clone());
 }
 
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_dir().then_some((meta.dev(), meta.ino()))
+}
+
 pub(crate) fn dispatch_notify_result(
     result: notify::Result<Event>,
     target: &Path,
     fs_tx: &mpsc::Sender<FsSignal>,
+    fault_pending: &AtomicBool,
 ) {
     match result {
         Ok(event) if relevant(&event, target) => {
@@ -306,6 +315,7 @@ pub(crate) fn dispatch_notify_result(
         }
         Err(error) => {
             if let Err(send_err) = fs_tx.try_send(FsSignal::Fault(bounded_error(error))) {
+                fault_pending.store(true, Ordering::Release);
                 eprintln!("SysPilot: status watcher fault signal dropped: {send_err}");
             }
         }
@@ -313,9 +323,13 @@ pub(crate) fn dispatch_notify_result(
     }
 }
 
-fn build_watcher(target: PathBuf, fs_tx: mpsc::Sender<FsSignal>) -> Option<RecommendedWatcher> {
+fn build_watcher(
+    target: PathBuf,
+    fs_tx: mpsc::Sender<FsSignal>,
+    fault_pending: Arc<AtomicBool>,
+) -> Option<RecommendedWatcher> {
     RecommendedWatcher::new(
-        move |result| dispatch_notify_result(result, &target, &fs_tx),
+        move |result| dispatch_notify_result(result, &target, &fs_tx, &fault_pending),
         notify::Config::default().with_event_kinds(EventKindMask::CORE),
     )
     .map_err(|error| eprintln!("SysPilot: watcher unavailable; polling fallback active: {error}"))
@@ -326,8 +340,10 @@ pub(crate) struct StatusWatcher {
     watcher: Option<RecommendedWatcher>,
     parent: Option<PathBuf>,
     watching: bool,
+    watched_dir_id: Option<(u64, u64)>,
     target: PathBuf,
     fs_tx: mpsc::Sender<FsSignal>,
+    pub(crate) fault_pending: Arc<AtomicBool>,
 }
 
 impl StatusWatcher {
@@ -336,8 +352,10 @@ impl StatusWatcher {
             watcher: None,
             parent: target.parent().map(Path::to_path_buf),
             watching: false,
+            watched_dir_id: None,
             target,
             fs_tx,
+            fault_pending: Arc::new(AtomicBool::new(false)),
         };
         sw.ensure_watching();
         sw
@@ -349,25 +367,38 @@ impl StatusWatcher {
     }
 
     pub(crate) fn ensure_watching(&mut self) -> bool {
+        if self.fault_pending.swap(false, Ordering::AcqRel) {
+            self.handle_fault("queued watcher fault after channel saturation");
+        }
+        let current_dir_id = self.parent.as_deref().and_then(dir_identity);
         if self.watching {
-            return true;
+            if current_dir_id.is_some() && current_dir_id == self.watched_dir_id {
+                return true;
+            }
+            self.handle_fault("watched parent directory missing or replaced");
         }
         let Some(parent) = self.parent.as_deref() else {
             return false;
         };
-        if !parent.is_dir() {
+        let Some(dir_id) = current_dir_id else {
             return false;
-        }
+        };
         if self.watcher.is_none() {
-            self.watcher = build_watcher(self.target.clone(), self.fs_tx.clone());
+            self.watcher = build_watcher(
+                self.target.clone(),
+                self.fs_tx.clone(),
+                Arc::clone(&self.fault_pending),
+            );
         }
         let Some(watcher) = self.watcher.as_mut() else {
             return false;
         };
         if watcher.watch(parent, RecursiveMode::NonRecursive).is_ok() {
             self.watching = true;
+            self.watched_dir_id = Some(dir_id);
         } else {
             self.watcher = None;
+            self.watched_dir_id = None;
         }
         self.watching
     }
@@ -379,6 +410,7 @@ impl StatusWatcher {
             }
             self.watching = false;
         }
+        self.watched_dir_id = None;
         self.watcher = None;
         eprintln!("SysPilot: filesystem watcher error: {error}");
     }
@@ -488,6 +520,7 @@ pub(crate) async fn run_daemon_loop(
     let mut sentinels_timer = make_interval(config.sentinels_interval);
     let mut updater_timer = make_interval(config.updater_interval);
     let mut triage_timer = make_interval(config.triage_interval);
+    let mut pending_sentinels: Option<tokio::task::JoinHandle<sentinels::SentinelStatus>> = None;
 
     tokio::pin!(shutdown);
 
@@ -573,7 +606,21 @@ pub(crate) async fn run_daemon_loop(
                 }
             }
             _ = sentinels_timer.tick() => {
-                let current_sentinels = (rt.collect_sentinels)();
+                if pending_sentinels.is_none() {
+                    let collect = rt.collect_sentinels;
+                    pending_sentinels = Some(tokio::task::spawn_blocking(collect));
+                }
+            }
+            Some(sentinel_res) = async {
+                match pending_sentinels.as_mut() {
+                    Some(handle) => Some(handle.await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                pending_sentinels = None;
+                let Ok(current_sentinels) = sentinel_res else {
+                    continue;
+                };
                 let (changed, needs_pkg_triage) =
                     evaluate_sentinel_transition(&state.sentinels_state, &current_sentinels);
                 if changed {

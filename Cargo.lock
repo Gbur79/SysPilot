@@ -4427,7 +4427,6 @@ dependencies = [
  "slint",
  "slint-build",
  "syspilot-core",
- "tempfile",
  "tokio",
 ]
 

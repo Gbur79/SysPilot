@@ -289,6 +289,40 @@ pub(crate) fn build_initial_state(
     }
 }
 
+pub(crate) fn next_pkg_retry_delay(
+    check_state: syspilot_core::UpdateCheckState,
+    consecutive_failures: u32,
+    retry_attempts: u32,
+) -> Option<Duration> {
+    if check_state != syspilot_core::UpdateCheckState::Failed || retry_attempts >= 3 {
+        return None;
+    }
+    match consecutive_failures.max(retry_attempts.saturating_add(1)) {
+        1 => Some(Duration::from_secs(5)),
+        2 => Some(Duration::from_secs(15)),
+        3 => Some(Duration::from_secs(30)),
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_pkg_retry_deadline(
+    now: tokio::time::Instant,
+    existing: Option<tokio::time::Instant>,
+    snapshot: &SystemSnapshot,
+    gamemode_active: bool,
+    retry_attempts: u32,
+) -> Option<tokio::time::Instant> {
+    if gamemode_active {
+        return None;
+    }
+    let delay = next_pkg_retry_delay(
+        snapshot.updates_check_state,
+        snapshot.updates_consecutive_failures,
+        retry_attempts,
+    )?;
+    Some(existing.unwrap_or_else(|| now + delay))
+}
+
 pub(crate) fn trigger_startup_triage(
     trigger: &TriageTrigger,
     state: &mut DaemonState,
@@ -521,6 +555,8 @@ pub(crate) async fn run_daemon_loop(
     let mut updater_timer = make_interval(config.updater_interval);
     let mut triage_timer = make_interval(config.triage_interval);
     let mut pending_sentinels: Option<tokio::task::JoinHandle<sentinels::SentinelStatus>> = None;
+    let mut pkg_retry_deadline: Option<tokio::time::Instant> = None;
+    let mut pkg_retry_attempts: u32 = 0;
 
     tokio::pin!(shutdown);
 
@@ -552,11 +588,24 @@ pub(crate) async fn run_daemon_loop(
                         eprintln!("SysPilot: handle closed during status refresh; exiting");
                         break;
                     }
+                    if state.snapshot.updates_check_state != syspilot_core::UpdateCheckState::Failed
+                    {
+                        pkg_retry_attempts = 0;
+                    }
                     if state.pending_pkg_check
                         && !state.gamemode_active
                         && (rt.trigger_triage)(true, false, rt.fs_tx.clone())
                     {
                         state.pending_pkg_check = false;
+                        pkg_retry_deadline = None;
+                    } else {
+                        pkg_retry_deadline = resolve_pkg_retry_deadline(
+                            tokio::time::Instant::now(),
+                            pkg_retry_deadline,
+                            &state.snapshot,
+                            state.gamemode_active,
+                            pkg_retry_attempts,
+                        );
                     }
                 }
                 FsSignal::Fault(error) => {
@@ -639,7 +688,19 @@ pub(crate) async fn run_daemon_loop(
                         !(rt.trigger_triage)(true, state.gamemode_active, rt.fs_tx.clone());
                 }
             }
+            _ = async {
+                if let Some(deadline) = pkg_retry_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if pkg_retry_deadline.is_some() && !state.gamemode_active => {
+                pkg_retry_deadline = None;
+                pkg_retry_attempts = pkg_retry_attempts.saturating_add(1);
+                state.pending_pkg_check =
+                    !(rt.trigger_triage)(true, state.gamemode_active, rt.fs_tx.clone());
+            }
             _ = updater_timer.tick() => {
+                pkg_retry_deadline = None;
+                pkg_retry_attempts = 0;
                 state.pending_pkg_check =
                     !(rt.trigger_triage)(true, state.gamemode_active, rt.fs_tx.clone());
             }

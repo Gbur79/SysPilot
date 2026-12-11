@@ -816,65 +816,93 @@ pub async fn run_triage(check_pkgs: bool, gamemode_active: bool) -> Result<Statu
 
     let (effective_check_pkgs, skip_slow_probes) = resolve_check_mode(check_pkgs, gamemode_active);
 
-    let failed_services = check_failed_services().await;
     let disk = check_disk_status();
-    let pacnew_list = check_pacnew_files().await;
-    let orphans_root = active_triage_root();
-    let orphans = tokio::task::spawn_blocking(move || check_orphan_packages_at(&orphans_root))
-        .await
-        .unwrap_or_else(|err| {
-            eprintln!("[syspilot-core::triage] orphan ALPM scan worker failed: {err}");
-            classify_orphans(
-                Err(format!("orphan worker task failed: {err}")),
-                Ok(Vec::new()),
-            )
-        });
     let reboot_pending = crate::sentinels::check_reboot_pending();
+    let triage_root = active_triage_root();
+    let triage_state = active_triage_state();
+    let reboot_safety = crate::reboot_safety::check_reboot_safety_at(&triage_root);
+    let gaming_readiness = crate::gaming::check_gaming_readiness();
 
-    let updates = if effective_check_pkgs {
-        let official_res = crate::updater::check_official_updates_detailed().await;
-        let aur = check_aur_updates().await;
-        let standalone_report = crate::updater::check_standalone_updates_detailed_at(
-            &active_triage_root(),
-            &active_triage_state(),
-        );
-        let mut resolved = resolve_updates_with_hysteresis(cached.as_ref(), official_res, aur);
-        resolved.standalone_count = standalone_report.count;
-        resolved.standalone_tools = standalone_report.pending_tools;
-        resolved
-    } else if let Some(ref c) = cached {
-        StatusUpdates {
-            total: c.updates_total,
-            core_count: c.core_updates,
-            regular_count: c.regular_updates,
-            aur_count: c.aur_updates,
-            standalone_count: c.standalone_updates,
-            standalone_tools: c.standalone_tools.clone(),
-            check_state: c.updates_check_state,
-            consecutive_failures: c.updates_consecutive_failures,
-        }
-    } else {
-        StatusUpdates {
-            total: 0,
-            core_count: 0,
-            regular_count: 0,
-            aur_count: 0,
-            standalone_count: 0,
-            standalone_tools: Vec::new(),
-            check_state: UpdateCheckState::Unknown,
-            consecutive_failures: 0,
+    let orphans_root = triage_root.clone();
+    let standalone_root = triage_root.clone();
+    let standalone_state = triage_state.clone();
+
+    let updates_fut = async {
+        if effective_check_pkgs {
+            let (official_res, aur, standalone_res) = tokio::join!(
+                crate::updater::check_official_updates_detailed(),
+                check_aur_updates(),
+                tokio::task::spawn_blocking(move || {
+                    crate::updater::check_standalone_updates_detailed_at(
+                        &standalone_root,
+                        &standalone_state,
+                    )
+                }),
+            );
+            let standalone_report = standalone_res.unwrap_or_else(|err| {
+                eprintln!("[syspilot-core::triage] standalone updates worker failed: {err}");
+                Default::default()
+            });
+            let mut resolved = resolve_updates_with_hysteresis(cached.as_ref(), official_res, aur);
+            resolved.standalone_count = standalone_report.count;
+            resolved.standalone_tools = standalone_report.pending_tools;
+            resolved
+        } else if let Some(ref c) = cached {
+            StatusUpdates {
+                total: c.updates_total,
+                core_count: c.core_updates,
+                regular_count: c.regular_updates,
+                aur_count: c.aur_updates,
+                standalone_count: c.standalone_updates,
+                standalone_tools: c.standalone_tools.clone(),
+                check_state: c.updates_check_state,
+                consecutive_failures: c.updates_consecutive_failures,
+            }
+        } else {
+            StatusUpdates {
+                total: 0,
+                core_count: 0,
+                regular_count: 0,
+                aur_count: 0,
+                standalone_count: 0,
+                standalone_tools: Vec::new(),
+                check_state: UpdateCheckState::Unknown,
+                consecutive_failures: 0,
+            }
         }
     };
 
-    let security = check_security_vulnerabilities(skip_slow_probes).await;
-    let firmware = check_firmware_updates(skip_slow_probes).await;
-    let firewall = check_host_firewall().await;
-    let reboot_safety = crate::reboot_safety::check_reboot_safety_at(&active_triage_root());
-    let gaming_readiness = crate::gaming::check_gaming_readiness();
-    let mirrors = crate::mirrors::check_mirrors(skip_slow_probes).await;
-    let mut sys_health =
-        resolve_sys_health_with_previous_boot_at(&active_triage_state(), &active_triage_root())
-            .await;
+    let (
+        failed_services,
+        pacnew_list,
+        orphans_res,
+        updates,
+        security,
+        firmware,
+        firewall,
+        mirrors,
+        mut sys_health,
+        upstream_rel,
+    ) = tokio::join!(
+        check_failed_services(),
+        check_pacnew_files(),
+        tokio::task::spawn_blocking(move || check_orphan_packages_at(&orphans_root)),
+        updates_fut,
+        check_security_vulnerabilities(skip_slow_probes),
+        check_firmware_updates(skip_slow_probes),
+        check_host_firewall(),
+        crate::mirrors::check_mirrors(skip_slow_probes),
+        resolve_sys_health_with_previous_boot_at(&triage_state, &triage_root),
+        crate::release::check_upstream_release(false),
+    );
+
+    let orphans = orphans_res.unwrap_or_else(|err| {
+        eprintln!("[syspilot-core::triage] orphan ALPM scan worker failed: {err}");
+        classify_orphans(
+            Err(format!("orphan worker task failed: {err}")),
+            Ok(Vec::new()),
+        )
+    });
     apply_pcie_link_audit(&mut sys_health, &reboot_safety.pcie_links);
 
     let (mut status, mut status_reasons, mut informational_reasons) =
@@ -905,8 +933,7 @@ pub async fn run_triage(check_pkgs: bool, gamemode_active: bool) -> Result<Statu
         files: pacnew_list,
     };
 
-    let app_update = if let Some(upstream_rel) = crate::release::check_upstream_release(false).await
-    {
+    let app_update = if let Some(upstream_rel) = upstream_rel {
         let is_newer = crate::release::is_newer_version(
             crate::release::CURRENT_VERSION,
             &upstream_rel.tag_name,

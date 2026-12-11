@@ -1975,3 +1975,89 @@ fn test_tray_tooltip_prioritizes_gpu_and_pcie_anomalies() {
     assert_eq!(tt.title, "SysPilot — PRE_FLIGHT_ATTENTION (GPU BUS DROP)");
     assert!(tt.description.contains("GPU BUS DROP: XID 79"));
 }
+
+#[test]
+fn next_pkg_retry_delay_covers_states_and_busy_storm_cap() {
+    use syspilot_core::UpdateCheckState;
+
+    assert_eq!(
+        crate::next_pkg_retry_delay(UpdateCheckState::Ok, 1, 0),
+        None
+    );
+    assert_eq!(
+        crate::next_pkg_retry_delay(UpdateCheckState::Unknown, 1, 0),
+        None
+    );
+    assert_eq!(
+        crate::next_pkg_retry_delay(UpdateCheckState::Unavailable, 1, 0),
+        None
+    );
+
+    assert_eq!(
+        crate::next_pkg_retry_delay(UpdateCheckState::Failed, 0, 0),
+        Some(Duration::from_secs(5))
+    );
+    assert_eq!(
+        crate::next_pkg_retry_delay(UpdateCheckState::Failed, 1, 0),
+        Some(Duration::from_secs(5))
+    );
+    assert_eq!(
+        crate::next_pkg_retry_delay(UpdateCheckState::Failed, 2, 1),
+        Some(Duration::from_secs(15))
+    );
+    assert_eq!(
+        crate::next_pkg_retry_delay(UpdateCheckState::Failed, 3, 2),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(
+        crate::next_pkg_retry_delay(UpdateCheckState::Failed, 4, 0),
+        None
+    );
+
+    // Busy storm guard: consecutive_failures stays 1, retry_attempts escalates and caps at 3
+    assert_eq!(
+        crate::next_pkg_retry_delay(UpdateCheckState::Failed, 1, 1),
+        Some(Duration::from_secs(15))
+    );
+    assert_eq!(
+        crate::next_pkg_retry_delay(UpdateCheckState::Failed, 1, 2),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(
+        crate::next_pkg_retry_delay(UpdateCheckState::Failed, 1, 3),
+        None
+    );
+}
+
+#[test]
+fn resolve_pkg_retry_deadline_preserves_existing_and_respects_gamemode() {
+    let now = tokio::time::Instant::now();
+    let existing = now + Duration::from_secs(2);
+    let failed_snap = SystemSnapshot {
+        updates_check_state: syspilot_core::UpdateCheckState::Failed,
+        updates_consecutive_failures: 1,
+        ..Default::default()
+    };
+
+    assert_eq!(
+        crate::resolve_pkg_retry_deadline(now, Some(existing), &failed_snap, true, 0),
+        None
+    );
+    assert_eq!(
+        crate::resolve_pkg_retry_deadline(now, Some(existing), &failed_snap, false, 0),
+        Some(existing)
+    );
+    assert_eq!(
+        crate::resolve_pkg_retry_deadline(now, None, &failed_snap, false, 0),
+        Some(now + Duration::from_secs(5))
+    );
+
+    let ok_snap = SystemSnapshot {
+        updates_check_state: syspilot_core::UpdateCheckState::Ok,
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::resolve_pkg_retry_deadline(now, Some(existing), &ok_snap, false, 0),
+        None
+    );
+}

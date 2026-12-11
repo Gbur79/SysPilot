@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.13] - 2026-12-11
+
+### Fixed & Improved / Cold-Start Update Discovery & Parallel Triage (`BP-NEON-20261211-01`)
+- **Single-Barrier Parallel `run_triage()` (`crates/syspilot-core/src/triage.rs`):** Consolidated `updates_fut` (`check_official_updates_detailed`, `check_aur_updates`, `check_standalone_updates_detailed_at`) and all independent system/network probes (`check_failed_services`, `check_pacnew_files`, `check_orphan_packages_at`, `check_security_vulnerabilities`, `check_firmware_updates`, `check_host_firewall`, `check_mirrors`, `resolve_sys_health_with_previous_boot_at`, `check_upstream_release`) into a single `tokio::join!` barrier, cutting cold-start triage latency from sequential sum-of-probes (~10s+) to slowest-probe duration, with explicit worker panic logging.
+- **Bounded Cold-Start / Failure Backoff in `syspilot-tray` (`crates/syspilot-tray/src/main.rs`):** Added `next_pkg_retry_delay()` and `resolve_pkg_retry_deadline()` (`5s` ➔ `15s` ➔ `30s`) when `updates_check_state == UpdateCheckState::Failed` (eliminating the 60-minute blind spot when `syspilot-tray` starts before `NetworkManager` finishes IPv4/DNS activation), guarded by a local `pkg_retry_attempts >= 3` cap (`UpdateCheckError::Busy` storm protection), non-sliding deadline preservation across `FsSignal` ticks, and `!state.gamemode_active` gating.
+- **Mutation-Tight Edge-Case Coverage (`crates/syspilot-tray/src/tests.rs`):** Added unit tests covering all `UpdateCheckState` variants, `0..=4` failure thresholds, `Busy` retry-attempt escalation, `existing` deadline preservation, and GameMode suppression.
+
 ## [2.1.12] - 2026-12-10
 
 ### Fixed & Hardened / `syspilot-tray` 24/7 Resilience, D-Bus Timeouts & Inotify Recovery (`PATCH-053`)

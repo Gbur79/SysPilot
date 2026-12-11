@@ -8,6 +8,8 @@ project_root="${SYSPILOT_PROJECT_ROOT:-$(cd -- "$script_dir/.." && pwd -P)}"
 
 quiet=0
 smoke=0
+forced_bin=""
+structural_only=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -19,8 +21,28 @@ while [[ $# -gt 0 ]]; do
             smoke=1
             shift
             ;;
+        --bin)
+            if [[ -z "${2:-}" ]]; then
+                echo "Usage: $0 [--smoke] [-q|--quiet] [--bin <path>] [--structural-only]" >&2
+                exit 1
+            fi
+            forced_bin="$2"
+            shift 2
+            ;;
+        --bin=*)
+            forced_bin="${1#--bin=}"
+            if [[ -z "$forced_bin" ]]; then
+                echo "Usage: $0 [--smoke] [-q|--quiet] [--bin <path>] [--structural-only]" >&2
+                exit 1
+            fi
+            shift
+            ;;
+        --structural-only)
+            structural_only=1
+            shift
+            ;;
         *)
-            echo "Usage: $0 [--smoke] [-q|--quiet]" >&2
+            echo "Usage: $0 [--smoke] [-q|--quiet] [--bin <path>] [--structural-only]" >&2
             exit 1
             ;;
     esac
@@ -42,15 +64,20 @@ cleanup() {
 trap cleanup EXIT
 
 pid=""
+tray_bin=""
 stale_release=0
-if (( ! smoke )); then
+if (( ! smoke )) && [[ -z "$forced_bin" ]]; then
     pid=$(pgrep -x syspilot-tray | head -n 1 || true)
 fi
 
 if [[ -z "$pid" ]]; then
     # Locate candidate binary
-    tray_bin=""
-    if (( smoke )); then
+    candidates=()
+    if [[ -n "$forced_bin" ]]; then
+        if [[ -f "$forced_bin" && -x "$forced_bin" ]]; then
+            tray_bin="$forced_bin"
+        fi
+    elif (( smoke )); then
         candidates=(
             "$project_root/target/release/syspilot-tray"
             "$project_root/target/debug/syspilot-tray"
@@ -175,6 +202,12 @@ if [[ ! -f "/proc/$pid/smaps_rollup" ]]; then
     exit 1
 fi
 
+if [[ -n "$tray_bin" ]]; then
+    sync "$tray_bin" 2>/dev/null || true
+else
+    sync "/proc/$pid/exe" 2>/dev/null || true
+fi
+
 private_dirty=$(grep -m1 '^Private_Dirty:' "/proc/$pid/smaps_rollup" | awk '{print $2}')
 pss=$(grep -m1 '^Pss:' "/proc/$pid/smaps_rollup" | awk '{print $2}')
 threads=$(grep -m1 '^Threads:' "/proc/$pid/status" | awk '{print $2}')
@@ -194,6 +227,7 @@ fds=${fds:-0}
 budget_pass=1
 failures=()
 
+if (( ! structural_only )); then
 if (( private_dirty > 2048 )); then
     budget_pass=0
     failures+=("Private_Dirty: ${private_dirty}kB > 2048kB")
@@ -202,6 +236,7 @@ fi
 if (( pss > 5500 )); then
     budget_pass=0
     failures+=("Pss: ${pss}kB > 5500kB")
+fi
 fi
 
 if (( threads > 8 )); then

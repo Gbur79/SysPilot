@@ -186,8 +186,22 @@ pub(crate) async fn spawn_tray_service(
     tray.assume_sni_available(true).spawn().await
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) const TRAY_MAX_BLOCKING_THREADS: usize = 2;
+pub(crate) const TRAY_BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(2);
+
+pub(crate) fn build_tray_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(TRAY_MAX_BLOCKING_THREADS)
+        .thread_keep_alive(TRAY_BLOCKING_KEEP_ALIVE)
+        .build()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    build_tray_runtime()?.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     if unsafe { libc::getuid() == 0 } {
         eprintln!("FATAL: SysPilot tray daemon must not be executed as root (UID 0).");
         std::process::exit(1);

@@ -34,7 +34,7 @@ mkdir -p "$HOME" "$XDG_STATE_HOME/system-health" "$XDG_CONFIG_HOME/syspilot" "$X
 unset SYSPILOT_SYS_HEALTH SYSPILOT_MAX_STATUS_AGE SYSPILOT_TERMINAL SYSPILOT_COPILOT_CMD SYSPILOT_GOOSE_RECIPE
 
 tests_passed=0
-total_tests=19
+total_tests=20
 current_test=""
 
 fail() {
@@ -705,6 +705,82 @@ touch -d "2026-02-01 00:00:00" "$bp_td/target/release/syspilot-tray"
 bp_fresh_out=$(PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke failed on fresh release: $bp_fresh_out"; }
 [[ "$bp_fresh_out" != *"STALE_RELEASE: YES"* ]] || { rm -rf "$bp_td"; fail "unexpected STALE_RELEASE: YES on fresh release: $bp_fresh_out"; }
 rm -rf "$bp_td"
+pass_step
+
+# -----------------------------------------------------------------------------
+# Test 20: build-and-install.sh sync + systemctl matrix (mocked cargo & systemctl)
+# -----------------------------------------------------------------------------
+current_test="build_and_install_systemctl_matrix"
+td="$sandbox/install-matrix"
+mkdir -p "$td/repo/dev-tools" "$td/repo/bin" "$td/mock-bin" "$td/home/.local/bin"
+cp "$project_root/dev-tools/build-and-install.sh" "$td/repo/dev-tools/build-and-install.sh"
+chmod +x "$td/repo/dev-tools/build-and-install.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$td/repo/bin/syspilot"
+cat > "$td/mock-bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "build" ]]; then
+    mkdir -p target/release
+    for b in syspilot syspilot-tray syspilot-gui; do
+        printf '#!/usr/bin/env bash\nexit 0\n' > "target/release/$b"
+        chmod +x "target/release/$b"
+    done
+fi
+exit 0
+EOF
+cat > "$td/mock-bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$SYSPILOT_MOCK_SYSTEMCTL_LOG"
+case "${2:-}" in
+    is-active) [[ "${SYSPILOT_MOCK_ACTIVE:-0}" == "1" ]] ;;
+    is-enabled) [[ "${SYSPILOT_MOCK_ENABLED:-0}" == "1" ]] ;;
+    start) [[ "${SYSPILOT_MOCK_START_FAIL:-0}" != "1" ]] ;;
+    restart) exit 0 ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod +x "$td/repo/bin/syspilot" "$td/mock-bin/cargo" "$td/mock-bin/systemctl"
+
+# Case 1: active without --start -> restart
+: > "$td/sc.log"
+PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=1 SYSPILOT_MOCK_ENABLED=1 "$td/repo/dev-tools/build-and-install.sh" >/dev/null || fail "build-and-install active case failed"
+grep -q -- "--user restart syspilot-tray.service" "$td/sc.log" || fail "expected systemctl --user restart for active unit"
+[[ -x "$td/home/.local/bin/syspilot-tray" && -x "$td/home/.local/bin/syspilot-gui" && -x "$td/home/.local/bin/syspilot" && -x "$td/home/.local/lib/syspilot/bin/syspilot" ]] || fail "missing installed binaries in active case"
+
+# Case 2: enabled + inactive without --start -> warn stderr, no start/restart, exit 0
+: > "$td/sc.log"
+bi_err2=$(PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=1 "$td/repo/dev-tools/build-and-install.sh" 2>&1 >/dev/null) || fail "build-and-install enabled+inactive without --start should exit 0"
+[[ "$bi_err2" == *"Warning: syspilot-tray.service is enabled but inactive"* ]] || fail "expected inactive warning on stderr, got: $bi_err2"
+if grep -qE -- "--user (start|restart)" "$td/sc.log"; then
+    fail "enabled+inactive without --start must not call start/restart"
+fi
+
+# Case 3: enabled + inactive with --start -> start (and fail-closed when start fails)
+: > "$td/sc.log"
+bi_out3=$(PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=1 SYSPILOT_MOCK_START_FAIL=0 "$td/repo/dev-tools/build-and-install.sh" --start 2>&1) || fail "build-and-install --start failed: $bi_out3"
+grep -q -- "--user start syspilot-tray.service" "$td/sc.log" || fail "expected systemctl --user start with --start"
+set +e
+PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=1 SYSPILOT_MOCK_START_FAIL=1 "$td/repo/dev-tools/build-and-install.sh" --start >/dev/null 2>&1
+rc_bi_fail=$?
+set -e
+(( rc_bi_fail != 0 )) || fail "build-and-install --start must fail-closed when systemctl start fails"
+
+# Case 4: disabled / missing unit without --start -> install binaries, no start/restart, exit 0
+: > "$td/sc.log"
+PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 "$td/repo/dev-tools/build-and-install.sh" >/dev/null || fail "build-and-install disabled case failed"
+if grep -qE -- "--user (start|restart)" "$td/sc.log"; then
+    fail "disabled unit without --start must not call start/restart"
+fi
+[[ -x "$td/home/.local/bin/syspilot-tray" ]] || fail "missing installed syspilot-tray in disabled case"
+
+# Case 4b: disabled / missing unit with --start -> attempts start and fails closed on failure
+: > "$td/sc.log"
+PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 SYSPILOT_MOCK_START_FAIL=0 "$td/repo/dev-tools/build-and-install.sh" --start >/dev/null || fail "build-and-install disabled --start failed"
+grep -q -- "--user start syspilot-tray.service" "$td/sc.log" || fail "expected systemctl --user start for disabled unit with --start"
+set +e
+PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 SYSPILOT_MOCK_START_FAIL=1 "$td/repo/dev-tools/build-and-install.sh" --start >/dev/null 2>&1
+rc_bi_disabled_fail=$?
+set -e
+(( rc_bi_disabled_fail != 0 )) || fail "build-and-install disabled --start must fail-closed when systemctl start fails"
 pass_step
 
 # -----------------------------------------------------------------------------

@@ -2061,3 +2061,95 @@ fn resolve_pkg_retry_deadline_preserves_existing_and_respects_gamemode() {
         None
     );
 }
+
+#[test]
+fn build_tray_runtime_bounds_blocking_threads_without_starvation() {
+    let rt = crate::build_tray_runtime().expect("build tray runtime");
+    let (ids, results) = rt.block_on(async {
+        let mut handles = Vec::with_capacity(4);
+        for idx in 0..4usize {
+            handles.push(tokio::task::spawn_blocking(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                (std::thread::current().id(), idx + 1)
+            }));
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut results = Vec::with_capacity(4);
+        for handle in handles {
+            let (tid, val) = handle.await.expect("blocking task completed");
+            ids.insert(tid);
+            results.push(val);
+        }
+        (ids, results)
+    });
+    assert_eq!(results, vec![1, 2, 3, 4]);
+    assert!(
+        !ids.is_empty() && ids.len() <= crate::TRAY_MAX_BLOCKING_THREADS,
+        "expected 1..={} blocking threads, got {}",
+        crate::TRAY_MAX_BLOCKING_THREADS,
+        ids.len()
+    );
+}
+
+fn read_self_thread_count() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:")?.trim().parse::<usize>().ok())
+        .expect("Threads field in /proc/self/status")
+}
+
+#[test]
+fn build_tray_runtime_run_triage_stays_within_thread_budget() {
+    if std::env::var_os("SYSPILOT_ISOLATED_THREAD_BUDGET_TEST").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        let baseline_threads = read_self_thread_count();
+        let rt = crate::build_tray_runtime().expect("build tray runtime");
+        if let Err(err) = rt.block_on(syspilot_core::run_triage(false, true)) {
+            panic!("run_triage(false, true) failed: {err:?}");
+        }
+        let threads = read_self_thread_count();
+        drop(rt);
+        assert!(
+            threads > 0 && threads <= 8,
+            "expected 1..=8 total threads, got {threads} (baseline={baseline_threads})"
+        );
+        // zbus (async-io + blocking-1) adds up to 2 global auxiliary threads + TRAY_MAX_BLOCKING_THREADS.
+        let max_delta = 2 + crate::TRAY_MAX_BLOCKING_THREADS;
+        let delta = threads.saturating_sub(baseline_threads);
+        assert!(
+            delta <= max_delta,
+            "expected thread delta <= {max_delta}, got {delta} (baseline={baseline_threads}, threads={threads})"
+        );
+        println!("SYSPILOT_ISOLATED_THREAD_BUDGET_VERIFIED");
+        return;
+    }
+
+    let tmp = TempTestDir::new();
+    let exe = std::env::current_exe().expect("resolve current test executable");
+    let output = syspilot_core::exec::new_std_command(exe)
+        .args([
+            "--exact",
+            "tests::build_tray_runtime_run_triage_stays_within_thread_budget",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("SYSPILOT_ISOLATED_THREAD_BUDGET_TEST", "1")
+        .env("XDG_STATE_HOME", &tmp.path)
+        .env("SYSPILOT_TRIAGE_ROOT", &tmp.path)
+        .env_remove("SYSPILOT_STATUS_PATH")
+        .output()
+        .expect("spawn isolated thread budget test subprocess");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "isolated thread budget subprocess failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains("SYSPILOT_ISOLATED_THREAD_BUDGET_VERIFIED"),
+        "isolated thread budget subprocess ran 0 tests (vacuous --exact filter):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

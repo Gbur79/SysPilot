@@ -4,6 +4,26 @@ IFS=$'\n\t'
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 project_root=$(cd -- "$script_dir/.." && pwd -P)
+
+start_service=0
+while (($# > 0)); do
+    case "$1" in
+        --start)
+            start_service=1
+            shift
+            ;;
+        -h|--help)
+            printf 'Usage: %s [--start]\n' "${0##*/}"
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s\n' "$1" >&2
+            printf 'Usage: %s [--start]\n' "${0##*/}" >&2
+            exit 2
+            ;;
+    esac
+done
+
 dest_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
 dest="$dest_dir/syspilot-tray"
 tmp=''
@@ -45,7 +65,24 @@ install -m 0755 -- bin/syspilot "$tmp_fallback"
 mv -fT -- "$tmp_fallback" "$lib_bin_dir/syspilot"
 tmp_fallback=''
 
-if systemctl --user is-active --quiet syspilot-tray.service; then
+sync "$dest" "$dest_dir/syspilot-gui" "$dest_dir/syspilot" "$lib_bin_dir/syspilot" 2>/dev/null || true
+
+if command -v systemctl >/dev/null 2>&1; then
+if systemctl --user is-active --quiet syspilot-tray.service 2>/dev/null; then
     systemctl --user restart syspilot-tray.service
+elif systemctl --user is-enabled --quiet syspilot-tray.service 2>/dev/null; then
+    if ((start_service)); then
+        systemctl --user start syspilot-tray.service
+        printf 'Started syspilot-tray.service\n'
+    else
+        printf 'Warning: syspilot-tray.service is enabled but inactive; restart skipped. Run: systemctl --user start syspilot-tray.service (or re-run with --start)\n' >&2
+    fi
+elif ((start_service)); then
+    systemctl --user start syspilot-tray.service
+    printf 'Started syspilot-tray.service\n'
+fi
+elif ((start_service)); then
+    printf 'Error: systemctl not found; cannot satisfy --start\n' >&2
+    exit 1
 fi
 printf 'Installed %s, %s/syspilot-gui, %s/syspilot (Rust CLI), and %s/syspilot (fallback)\n' "$dest" "$dest_dir" "$dest_dir" "$lib_bin_dir"

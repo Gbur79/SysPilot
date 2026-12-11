@@ -344,6 +344,17 @@ fn mock_collect_sentinels() -> SentinelStatus {
 }
 
 fn sample_status_json(status: &str, total: u32, core: u32, reg: u32) -> String {
+    sample_status_json_with_check(status, total, core, reg, "ok", 0)
+}
+
+fn sample_status_json_with_check(
+    status: &str,
+    total: u32,
+    core: u32,
+    reg: u32,
+    check_state: &str,
+    consecutive_failures: u32,
+) -> String {
     format!(
         r#"{{
   "schema_version": "1.0",
@@ -354,7 +365,9 @@ fn sample_status_json(status: &str, total: u32, core: u32, reg: u32) -> String {
     "total": {total},
     "core_count": {core},
     "regular_count": {reg},
-    "aur_count": 0
+    "aur_count": 0,
+    "check_state": "{check_state}",
+    "consecutive_failures": {consecutive_failures}
   }}
 }}"#
     )
@@ -631,6 +644,161 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
             assert!(crate::shutdown_tray_handle(&h, Duration::from_secs(2)).await);
         }
     }
+
+    // Part 6: pkg_retry_deadline select! arm on updates_check_state = "failed" + gamemode_active clear
+    let retry_dir = IsolatedTestDir::new();
+    let retry_status_path = retry_dir.path.join("state/status.json");
+    fs::write(&retry_status_path, sample_status_json("ALL_CLEAR", 0, 0, 0))
+        .expect("write initial retry status");
+
+    let gm_retry_count = Arc::new(AtomicI32::new(0));
+    let gm_retry_conn = zbus::connection::Builder::session()
+        .expect("retry gm builder")
+        .serve_at(
+            "/com/feralinteractive/GameMode",
+            MockGameMode {
+                client_count: Arc::clone(&gm_retry_count),
+                delay_ms: Arc::new(AtomicU64::new(0)),
+            },
+        )
+        .expect("serve_at GameMode for retry")
+        .name("com.feralinteractive.GameMode")
+        .expect("name GameMode for retry")
+        .build()
+        .await
+        .expect("build MockGameMode for retry");
+
+    let (exit_tx_retry, exit_rx_retry) = mpsc::channel(1);
+    let tray_retry = SysPilotTray::new(
+        SystemSnapshot::default(),
+        SentinelStatus::default(),
+        None,
+        false,
+        None,
+        exit_tx_retry.clone(),
+    );
+    let handle_retry = spawn_tray_service(tray_retry)
+        .await
+        .expect("spawn tray for pkg_retry_deadline test");
+
+    let (fs_tx_retry, fs_rx_retry) = mpsc::channel(8);
+    let watcher_retry = crate::StatusWatcher::new(retry_status_path.clone(), fs_tx_retry.clone());
+    let retry_calls = Arc::new(Mutex::new(Vec::<(bool, bool)>::new()));
+    let retry_calls_cb = Arc::clone(&retry_calls);
+    let trigger_retry: crate::TriageTrigger = Arc::new(move |check_pkgs, gm, _tx| {
+        retry_calls_cb
+            .lock()
+            .expect("retry calls mutex")
+            .push((check_pkgs, gm));
+        true
+    });
+
+    let mut state_retry = crate::DaemonState {
+        snapshot: SystemSnapshot::default(),
+        last_error: None,
+        sentinels_state: SentinelStatus::default(),
+        gamemode_active: false,
+        pending_pkg_check: false,
+    };
+    let mut rt_retry = crate::DaemonRuntime {
+        gamemode_watcher: GameModeWatcher::new(),
+        exit_rx: exit_rx_retry,
+        fs_tx: fs_tx_retry.clone(),
+        fs_rx: fs_rx_retry,
+        watcher: watcher_retry,
+        collect_sentinels: mock_collect_sentinels,
+        trigger_triage: trigger_retry,
+    };
+
+    let gm_retry_drv = Arc::clone(&gm_retry_count);
+    let retry_status_drv = retry_status_path.clone();
+    let fs_tx_retry_drv = fs_tx_retry.clone();
+    let retry_calls_drv = Arc::clone(&retry_calls);
+    let exit_tx_retry_drv = exit_tx_retry.clone();
+
+    let retry_driver = tokio::spawn(async move {
+        // 1. Trigger FsSignal::Dirty with updates_check_state = "failed" -> arms 5s pkg_retry_deadline
+        fs::write(
+            &retry_status_drv,
+            sample_status_json_with_check("PRE_FLIGHT_ATTENTION", 0, 0, 0, "failed", 1),
+        )
+        .expect("write failed status.json");
+        let _ = fs_tx_retry_drv.send(crate::FsSignal::Dirty).await;
+
+        // Wait for pkg_retry_deadline select! arm to fire (5s backoff; poll up to 6s)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut fired = false;
+        while tokio::time::Instant::now() < deadline {
+            if retry_calls_drv
+                .lock()
+                .expect("retry calls poll")
+                .iter()
+                .any(|(pkgs, gm)| *pkgs && !*gm)
+            {
+                fired = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            fired,
+            "pkg_retry_deadline select! arm must trigger check_pkgs=true retry on failed status.json"
+        );
+
+        // 2. Activate GameMode -> subsequent failed refresh clears pkg_retry_deadline and suppresses retry
+        retry_calls_drv.lock().expect("clear retry calls").clear();
+        gm_retry_drv.store(1, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        fs::write(
+            &retry_status_drv,
+            sample_status_json_with_check("PRE_FLIGHT_ATTENTION", 0, 0, 0, "failed", 1),
+        )
+        .expect("write failed status.json under gamemode");
+        let _ = fs_tx_retry_drv.send(crate::FsSignal::Dirty).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            retry_calls_drv
+                .lock()
+                .expect("retry calls under gamemode")
+                .is_empty(),
+            "gamemode_active=true must clear pkg_retry_deadline and prevent retry"
+        );
+
+        let _ = exit_tx_retry_drv.send(()).await;
+    });
+
+    crate::run_daemon_loop(
+        crate::DaemonConfig {
+            status_path: retry_status_path.clone(),
+            poll_interval: Duration::from_secs(60),
+            gamemode_interval: Duration::from_millis(25),
+            sentinels_interval: Duration::from_secs(60),
+            updater_interval: Duration::from_secs(60),
+            triage_interval: Duration::from_secs(60),
+            fs_debounce: Duration::from_millis(5),
+        },
+        &handle_retry,
+        &mut state_retry,
+        &mut rt_retry,
+        std::future::pending::<()>(),
+    )
+    .await;
+
+    retry_driver.await.expect("retry driver task");
+    assert_eq!(
+        state_retry.snapshot.updates_check_state,
+        syspilot_core::UpdateCheckState::Failed
+    );
+    assert!(state_retry.gamemode_active);
+    assert!(!state_retry.pending_pkg_check);
+
+    drop(rt_retry);
+    assert!(crate::shutdown_tray_handle(&handle_retry, Duration::from_secs(2)).await);
+    gm_retry_conn
+        .close()
+        .await
+        .expect("close MockGameMode for retry");
+    wait_for_name_disappearance(observer_conn, "com.feralinteractive.GameMode").await;
 }
 
 #[test]

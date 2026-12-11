@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Fixed / LCARS Tab 2 (`03 PLAYBOOKS`) Dual-Skin Parity (`BP-NEON-20261211-LCARS-TAB2-PARITY`)
+- **Pure LCARS Chrome in `03 PLAYBOOKS` (`crates/syspilot-gui/ui/appwindow.slint`):** Replaced the hardcoded Classic `ActionButton`s (`COPY SRE TELEMETRY FOR AI`, `INTERACTIVE AI SHELL`) and `Theme.surface`/`border-subtle` card chrome in the LCARS Tab 2 (`active-tab == 2`) view with an OLED `#000000` bar, `6px` green status rail, `"Antonio"` status text (`min-width: 0px`), and split-pill `LcarsActionButton`s (`height: 36px`, explicit `0px` inner seam radii and `18px` outer caps).
+- **Telemetry Pod & Scroll Clearance (`crates/syspilot-gui/ui/appwindow.slint`):** Added `LcarsPodHeader` (`POD 02 // LIVE SRE TELEMETRY SNAPSHOT`), replaced the Classic-bordered telemetry container with a flat `#050810` block + `4px` `Theme.tricorder-cyan` left rail (`min-width: 0px` on wrapping `Text`), and added `padding-bottom: 12px` to the Tab 2 `ScrollView` `VerticalLayout` to prevent bottom-edge line clipping.
+
 ## [2.1.13] - 2026-12-11
 
 ### Fixed & Improved / Cold-Start Update Discovery & Parallel Triage (`BP-NEON-20261211-01`)

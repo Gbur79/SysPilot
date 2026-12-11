@@ -848,36 +848,60 @@ export component AppWindow inherits Window {
 
                     Rectangle {
                         vertical-stretch: 0;
-                        background: Theme.surface;
-                        border-radius: Theme.radius-sm;
-                        border-width: 1px;
-                        border-color: Theme.border-subtle;
+                        height: 44px;
+                        background: #000000;
 
                         HorizontalLayout {
-                            padding: 10px;
+                            padding-top: 4px;
+                            padding-bottom: 4px;
                             alignment: space-between;
                             spacing: 8px;
 
-                            VerticalLayout {
-                                alignment: center;
+                            HorizontalLayout {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
+                                spacing: 10px;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    Rectangle {
+                                        width: 6px;
+                                        height: 28px;
+                                        background: Theme.status-green;
+                                        border-top-left-radius: 3px;
+                                        border-bottom-left-radius: 3px;
+                                    }
+                                }
+
                                 Text {
-                                    height: 32px;
+                                    height: 100%;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
                                     text: root.copilot_status_text;
                                     color: Theme.status-green;
-                                    font-size: 12px;
+                                    font-family: "Antonio";
+                                    font-size: 13px;
                                     font-weight: 700;
+                                    letter-spacing: 0.5px;
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
                             }
 
                             HorizontalLayout {
-                                spacing: 8px;
-                                ActionButton {
+                                horizontal-stretch: 0;
+                                spacing: 4px;
+
+                                LcarsActionButton {
+                                    height: 36px;
+                                    horizontal-stretch: 0;
+                                    border-top-left-radius: 18px;
+                                    border-bottom-left-radius: 18px;
+                                    border-top-right-radius: 0px;
+                                    border-bottom-right-radius: 0px;
                                     text: "COPY SRE TELEMETRY FOR AI";
-                                    primary: true;
-                                    action-color: Theme.okuda-peach;
+                                    fill-color: Theme.okuda-peach;
                                     clicked => {
                                         telemetry_clipboard.select-all();
                                         telemetry_clipboard.copy();
@@ -886,10 +910,15 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                ActionButton {
+                                LcarsActionButton {
+                                    height: 36px;
+                                    horizontal-stretch: 0;
+                                    border-top-left-radius: 0px;
+                                    border-bottom-left-radius: 0px;
+                                    border-top-right-radius: 18px;
+                                    border-bottom-right-radius: 18px;
                                     text: "INTERACTIVE AI SHELL";
-                                    primary: false;
-                                    action-color: Theme.tricorder-cyan;
+                                    fill-color: Theme.tricorder-cyan;
                                     clicked => {
                                         root.copilot_terminal_clicked();
                                     }
@@ -902,6 +931,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 1;
                         VerticalLayout {
                             spacing: 6px;
+                            padding-bottom: 12px;
 
                             LcarsMaintenanceRow {
                                 code: "01 // PROTON";
@@ -963,16 +993,28 @@ export component AppWindow inherits Window {
                                 clicked => { root.copilot_playbook_clicked("custom"); }
                             }
 
+                            LcarsPodHeader {
+                                title: "POD 02 // LIVE SRE TELEMETRY SNAPSHOT";
+                                accent-color: Theme.tricorder-cyan;
+                            }
+
                             Rectangle {
                                 background: #050810;
-                                border-radius: Theme.radius-sm;
-                                border-width: 1px;
-                                border-color: Theme.border-subtle;
                                 min-height: 120px;
 
                                 HorizontalLayout {
-                                    padding: 10px;
+                                    padding: 8px;
+                                    spacing: 10px;
+
+                                    Rectangle {
+                                        width: 4px;
+                                        horizontal-stretch: 0;
+                                        background: Theme.tricorder-cyan;
+                                    }
+
                                     Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
                                         text: root.sre_telemetry_export;
                                         font-family: "monospace";
                                         font-size: 11px;

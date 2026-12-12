@@ -359,6 +359,9 @@ fn test_deserialize_schema_1_0_disk_compatibility() {
 
 #[test]
 fn test_terminal_utilities() {
+    let _guard = TERMINAL_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use crate::terminal::{find_program, is_executable};
     use std::path::Path;
 
@@ -375,6 +378,9 @@ fn test_terminal_utilities() {
 
 #[test]
 fn test_copilot_info_parser() {
+    let _guard = TERMINAL_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use crate::copilot::{execute_copilot_query, get_copilot_info};
 
     let info = get_copilot_info();
@@ -1813,16 +1819,24 @@ async fn test_firewall_at_all_backends_and_archetypes_zero_subprocess() {
     assert_eq!(crate::exec::spawn_count(), 0);
 }
 
-#[tokio::test]
-async fn test_release_install_origin_and_upstream_fetch_hermetic() {
-    use crate::mock_rig::MockRig;
-    use crate::release::{
-        CachedReleaseInfo, GitHubRelease, InstallOrigin, RELEASE_CACHE_TTL_SECS,
-        check_upstream_release, detect_install_origin, detect_install_origin_at,
-        fetch_latest_github_release, get_release_cache_path, read_cached_release,
-        set_test_release_overrides, write_cached_release,
-    };
-    use std::path::Path;
+#[test]
+fn test_release_install_origin_and_upstream_fetch_hermetic() {
+    let _guard = TERMINAL_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use crate::mock_rig::MockRig;
+        use crate::release::{
+            CachedReleaseInfo, GitHubRelease, InstallOrigin, RELEASE_CACHE_TTL_SECS,
+            check_upstream_release, detect_install_origin, detect_install_origin_at,
+            fetch_latest_github_release, get_release_cache_path, read_cached_release,
+            set_test_release_overrides, write_cached_release,
+        };
+        use std::path::Path;
 
     set_test_release_overrides(None, None);
     assert!(
@@ -1958,6 +1972,7 @@ async fn test_release_install_origin_and_upstream_fetch_hermetic() {
     assert_eq!(fallback.tag_name, "v2.6.0");
 
     set_test_release_overrides(None, None);
+    });
 }
 
 #[cfg(unix)]
@@ -1971,14 +1986,23 @@ fn write_mock_executable(dir: &std::path::Path, name: &str, body: &str) -> std::
     path
 }
 
-#[tokio::test]
-async fn test_stage2_firmware_hermetic_and_mutants() {
-    use crate::firmware::{
-        FwupdDevice, check_firmware_updates, default_firmware_timeout, is_secure_boot_enabled,
-        is_secure_boot_enabled_at, parse_fwupd_devices, parse_timeout_ms, set_test_fwupd_overrides,
-    };
-    use crate::mock_rig::MockRig;
-    use std::time::Duration;
+#[test]
+fn test_stage2_firmware_hermetic_and_mutants() {
+    let _guard = TERMINAL_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use crate::firmware::{
+            FwupdDevice, check_firmware_updates, default_firmware_timeout, is_secure_boot_enabled,
+            is_secure_boot_enabled_at, parse_fwupd_devices, parse_timeout_ms,
+            set_test_fwupd_overrides,
+        };
+        use crate::mock_rig::MockRig;
+        use std::time::Duration;
 
     assert_eq!(parse_timeout_ms(None, 3500), Duration::from_millis(3500));
     assert_eq!(
@@ -1998,6 +2022,7 @@ async fn test_stage2_firmware_hermetic_and_mutants() {
     rig.write(sb_rel, [0x06, 0x00, 0x00, 0x00]); // truncated < 5 bytes
     assert!(!is_secure_boot_enabled_at(rig.root()));
     rig.write(sb_rel, [0x06, 0x00, 0x00, 0x00, 0x00]); // disabled
+    crate::firmware::set_test_firmware_cache_path(Some(rig.root().join("fw_stage2_cache.json")));
     set_test_fwupd_overrides(Some(rig.root().to_path_buf()), None);
     assert!(!is_secure_boot_enabled());
     rig.write(sb_rel, [0x06, 0x00, 0x00, 0x00, 0x01]); // enabled
@@ -2085,15 +2110,294 @@ async fn test_stage2_firmware_hermetic_and_mutants() {
     assert!(!r_exit3.available);
     assert_eq!(r_exit3.reason, "exit_3");
 
+    crate::firmware::set_test_firmware_cache_path(None);
     set_test_fwupd_overrides(None, None);
+    });
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn test_stage2_security_hermetic_and_mutants() {
-    use crate::security::{
-        check_security_vulnerabilities, default_security_timeout, set_test_arch_audit_bin,
+#[test]
+fn test_firmware_cache_validity_and_symlink_io() {
+    use crate::firmware::{
+        CachedFirmwareInfo, FIRMWARE_CACHE_TTL_SECS, MAX_FIRMWARE_CACHE_BYTES,
+        firmware_cache_path_in, invalidate_firmware_cache, is_firmware_cache_valid,
+        is_firmware_cacheable, read_cached_firmware, write_cached_firmware_atomic,
     };
-    use std::time::Duration;
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(FIRMWARE_CACHE_TTL_SECS, 43_200);
+    assert_eq!(MAX_FIRMWARE_CACHE_BYTES, 65_536);
+    assert_eq!(
+        firmware_cache_path_in(std::path::Path::new("/tmp/st")),
+        std::path::PathBuf::from("/tmp/st/syspilot/firmware_cache.json")
+    );
+    let clean = StatusFirmware {
+        available: true,
+        tool: "fwupd".into(),
+        ..Default::default()
+    };
+    let dirty = StatusFirmware {
+        available: true,
+        updates_count: 1,
+        ..Default::default()
+    };
+    let unavail = StatusFirmware {
+        available: false,
+        reason: "timeout".into(),
+        ..Default::default()
+    };
+    let inconsistent = StatusFirmware {
+        available: true,
+        updates_count: 0,
+        pending_devices: vec!["NVMe".into()],
+        ..Default::default()
+    };
+    assert!(is_firmware_cacheable(&clean));
+    assert!(!is_firmware_cacheable(&dirty));
+    assert!(!is_firmware_cacheable(&unavail));
+    assert!(!is_firmware_cacheable(&inconsistent));
+
+    let (now, b) = (1_700_050_000u64, 1_700_000_000u64);
+    let mk = |ts: u64, st: &StatusFirmware| CachedFirmwareInfo {
+        timestamp: ts,
+        btime: b,
+        status: st.clone(),
+    };
+    let entry = mk(now - 100, &clean);
+    assert!(is_firmware_cache_valid(&entry, now, Some(b), false));
+    assert!(!is_firmware_cache_valid(&entry, now, Some(b), true));
+    assert!(!is_firmware_cache_valid(&entry, now, None, false));
+    assert!(!is_firmware_cache_valid(&entry, now, Some(b + 1), false));
+    let near_exp = mk(now - (FIRMWARE_CACHE_TTL_SECS - 1), &clean);
+    assert!(is_firmware_cache_valid(&near_exp, now, Some(b), false));
+    let exact_exp = mk(now - FIRMWARE_CACHE_TTL_SECS, &clean);
+    assert!(!is_firmware_cache_valid(&exact_exp, now, Some(b), false));
+    let future_entry = mk(now + 1, &clean);
+    assert!(!is_firmware_cache_valid(&future_entry, now, Some(b), false));
+    let dirty_entry = mk(now, &dirty);
+    assert!(!is_firmware_cache_valid(&dirty_entry, now, Some(b), false));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_path = tmp.path().join("syspilot/firmware_cache.json");
+    assert!(read_cached_firmware(&cache_path).is_none());
+    write_cached_firmware_atomic(&cache_path, &entry).unwrap();
+    assert_eq!(
+        std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(read_cached_firmware(&cache_path), Some(entry.clone()));
+    std::fs::write(&cache_path, "{corrupt").unwrap();
+    assert!(read_cached_firmware(&cache_path).is_none());
+
+    let valid_json = serde_json::to_string(&entry).unwrap();
+    let max_pad = MAX_FIRMWARE_CACHE_BYTES as usize - valid_json.len();
+    std::fs::write(
+        &cache_path,
+        format!("{}{}", valid_json, " ".repeat(max_pad)),
+    )
+    .unwrap();
+    assert_eq!(read_cached_firmware(&cache_path), Some(entry.clone()));
+    std::fs::write(
+        &cache_path,
+        format!("{}{}", valid_json, " ".repeat(max_pad + 1)),
+    )
+    .unwrap();
+    assert!(read_cached_firmware(&cache_path).is_none());
+
+    let real_target = tmp.path().join("real.json");
+    std::fs::write(&real_target, &valid_json).unwrap();
+    let link_cache = tmp.path().join("syspilot/link.json");
+    std::os::unix::fs::symlink(&real_target, &link_cache).unwrap();
+    assert!(read_cached_firmware(&link_cache).is_none());
+    assert!(write_cached_firmware_atomic(&link_cache, &entry).is_err());
+    invalidate_firmware_cache(&link_cache);
+    assert_eq!(std::fs::read_to_string(&real_target).unwrap(), valid_json);
+
+    let dir_cache = tmp.path().join("syspilot/dir_cache");
+    std::fs::create_dir_all(&dir_cache).unwrap();
+    assert!(read_cached_firmware(&dir_cache).is_none());
+    assert!(write_cached_firmware_atomic(&dir_cache, &entry).is_err());
+
+    let real_dir = tmp.path().join("real_dir");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let inner = real_dir.join("firmware_cache.json");
+    std::fs::write(&inner, &valid_json).unwrap();
+    let link_dir = tmp.path().join("link_dir");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+    let via_link = link_dir.join("firmware_cache.json");
+    assert!(read_cached_firmware(&via_link).is_none());
+    assert!(write_cached_firmware_atomic(&via_link, &entry).is_err());
+    invalidate_firmware_cache(&via_link);
+    assert!(inner.exists());
+}
+
+#[test]
+fn test_firmware_cache_probe_and_triage_bypass() {
+    use crate::firmware::{
+        CachedFirmwareInfo, FIRMWARE_CACHE_TTL_SECS, check_firmware_updates,
+        check_firmware_updates_with_options, set_test_firmware_cache_path,
+        set_test_firmware_timeout, set_test_fwupd_overrides, write_cached_firmware_atomic,
+    };
+    use crate::mock_rig::MockRig;
+    use crate::triage::{TriageOptions, run_triage, run_triage_with_options};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = TERMINAL_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut env = EnvGuard::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let rig = MockRig::empty();
+        let btime1 = 1_700_000_000u64;
+        rig.write("/proc/stat", format!("cpu 1 2 3\nbtime {btime1}\n"));
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let cache_path = tmp_dir.path().join("syspilot/firmware_cache.json");
+        let mode_file = tmp_dir.path().join("mode");
+        let count_file = tmp_dir.path().join("calls");
+        let calls = || {
+            std::fs::read_to_string(&count_file)
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let script = format!(
+            "#!/bin/sh\necho x >> \"{}\"\nmode=$(cat \"{}\")\ncase \"$mode\" in\n  clean) exit 2 ;;\n  dirty) printf '{{\"Devices\":[{{\"Name\":\"NVMe\",\"Plugin\":\"nvme\"}}]}}'; exit 0 ;;\n  err) exit 3 ;;\n  slow) sleep 1; exit 2 ;;\nesac\n",
+            count_file.display(),
+            mode_file.display()
+        );
+        let bin_path = write_mock_executable(tmp_dir.path(), "fwupdmgr", &script);
+        set_test_fwupd_overrides(Some(rig.root().to_path_buf()), Some(Some(bin_path)));
+        set_test_firmware_cache_path(Some(cache_path.clone()));
+
+        std::fs::write(&mode_file, "clean").unwrap();
+        let first = check_firmware_updates(false).await;
+        assert!(first.available && first.updates_count == 0);
+        let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode, calls()), (0o600, 1));
+        assert_eq!(check_firmware_updates(false).await, first);
+        assert_eq!(calls(), 1);
+
+        assert_eq!(check_firmware_updates(true).await.reason, "skipped");
+        assert!(cache_path.is_file());
+
+        let forced = check_firmware_updates_with_options(false, true).await;
+        assert!(forced.available && calls() == 2);
+
+        rig.write("/proc/stat", format!("btime {}\n", btime1 + 500));
+        assert!(check_firmware_updates(false).await.available && calls() == 3);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let expired = CachedFirmwareInfo {
+            timestamp: now - FIRMWARE_CACHE_TTL_SECS,
+            btime: btime1 + 500,
+            status: first,
+        };
+        write_cached_firmware_atomic(&cache_path, &expired).unwrap();
+        assert!(check_firmware_updates(false).await.available && calls() == 4);
+
+        std::fs::write(&cache_path, "{bad").unwrap();
+        assert!(check_firmware_updates(false).await.available && calls() == 5);
+
+        std::fs::write(&mode_file, "dirty").unwrap();
+        let d1 = check_firmware_updates_with_options(false, true).await;
+        assert!(d1.updates_count == 1 && !cache_path.exists());
+        assert!(check_firmware_updates(false).await.updates_count == 1 && !cache_path.exists());
+
+        std::fs::write(&mode_file, "err").unwrap();
+        assert!(!check_firmware_updates(false).await.available && !cache_path.exists());
+
+        set_test_firmware_timeout(Some(std::time::Duration::from_millis(50)));
+        std::fs::write(&mode_file, "slow").unwrap();
+        assert_eq!(check_firmware_updates(false).await.reason, "timeout");
+        assert!(!cache_path.exists());
+        set_test_firmware_timeout(None);
+        set_test_firmware_cache_path(None);
+
+        let bin_dir = tmp_dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let _ = write_mock_executable(&bin_dir, "checkupdates", "#!/bin/sh\nexit 2\n");
+        let yay_bin = write_mock_executable(&bin_dir, "yay", "#!/bin/sh\nexit 0\n");
+        let state_dir = tmp_dir.path().join("triage_state");
+        let root = rig.root();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(root.join("var/lib/pacman/local")).unwrap();
+        let status_out = tmp_dir.path().join("status.json");
+        let rel_cache = tmp_dir.path().join("github_release.json");
+        let ver = env!("CARGO_PKG_VERSION");
+        let rel_json = format!(
+            "{{\"timestamp\":{now},\"release\":{{\"tag_name\":\"v{ver}\",\"html_url\":\"\",\"published_at\":\"\"}}}}"
+        );
+        std::fs::write(&rel_cache, rel_json).unwrap();
+        std::fs::write(&mode_file, "clean").unwrap();
+        std::fs::write(&count_file, "").unwrap();
+        env.set("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
+        env.set("XDG_RUNTIME_DIR", tmp_dir.path());
+        env.set("SYSPILOT_STATUS_PATH", &status_out);
+        crate::updater::set_test_updater_bins(Some(yay_bin));
+        crate::updater::set_test_standalone_overrides(
+            Some(root.to_path_buf()),
+            Some(state_dir.clone()),
+        );
+        crate::triage::set_test_triage_overrides(Some(root.to_path_buf()), Some(state_dir.clone()));
+        crate::sentinels::set_test_sentinels_overrides(
+            Some(root.to_path_buf()),
+            Some(state_dir.clone()),
+        );
+        let _dbus = TestDbusAddressesGuard;
+        crate::services::set_test_dbus_addresses(
+            Some("unix:path=/nonexistent/sys.sock".into()),
+            Some("unix:path=/nonexistent/usr.sock".into()),
+        );
+        crate::release::set_test_release_overrides(Some(rel_cache), None);
+        crate::security::set_test_arch_audit_bin(Some(None));
+        crate::mirrors::set_test_mirror_overrides(Some(root.to_path_buf()), None, None);
+        crate::previous_boot::set_test_journalctl_bin(Some(None));
+
+        let t1 = run_triage(true, false).await.unwrap();
+        assert!(t1.firmware.as_ref().unwrap().available);
+        assert_eq!((t1.schema_version.as_str(), calls()), ("1.0", 1));
+        assert!(state_dir.join("syspilot/firmware_cache.json").is_file());
+        let _ = run_triage(true, false).await.unwrap();
+        assert_eq!(calls(), 1);
+        let bypass = TriageOptions {
+            bypass_firmware_cache: true,
+        };
+        let _ = run_triage_with_options(true, false, bypass).await.unwrap();
+        assert_eq!(calls(), 2);
+
+        crate::previous_boot::set_test_journalctl_bin(None);
+        crate::mirrors::set_test_mirror_overrides(None, None, None);
+        crate::security::set_test_arch_audit_bin(None);
+        crate::release::set_test_release_overrides(None, None);
+        drop(_dbus);
+        crate::sentinels::set_test_sentinels_overrides(None, None);
+        crate::triage::set_test_triage_overrides(None, None);
+        crate::updater::set_test_standalone_overrides(None, None);
+        crate::updater::set_test_updater_bins(None);
+        set_test_fwupd_overrides(None, None);
+    });
+}
+
+#[test]
+fn test_stage2_security_hermetic_and_mutants() {
+    let _guard = TERMINAL_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use crate::security::{
+            check_security_vulnerabilities, default_security_timeout, set_test_arch_audit_bin,
+        };
+        use std::time::Duration;
 
     assert_eq!(default_security_timeout(), Duration::from_millis(3500));
 
@@ -2134,6 +2438,7 @@ async fn test_stage2_security_hermetic_and_mutants() {
     assert_eq!(r_exit2.reason, "exit_2");
 
     set_test_arch_audit_bin(None);
+    });
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3117,6 +3422,9 @@ async fn test_stage3_triage_mutants() {
 
 #[test]
 fn test_stage3_models_mutants() {
+    let _guard = TERMINAL_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use crate::mock_rig::MockRig;
     use crate::models::*;
     use std::fs;
@@ -3533,39 +3841,48 @@ fn test_spawn_detached_gui_nonexistent() {
     assert!(res.is_err());
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn test_updater_mock_executables() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let yay_script = write_mock_executable(
-        temp_dir.path(),
-        "mock-yay",
-        "#!/bin/sh\necho 'mock-pkg 1.0 -> 2.0'\n",
-    );
-    let state_dir = temp_dir.path().join("state");
-    let health_dir = state_dir.join("system-health");
-    std::fs::create_dir_all(&health_dir).unwrap();
-    std::fs::write(
-        health_dir.join("standalone_software.json"),
-        "{\"goose\": {\"update_available\": true}}",
-    )
-    .unwrap();
+#[test]
+fn test_updater_mock_executables() {
+    let _guard = TERMINAL_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let yay_script = write_mock_executable(
+            temp_dir.path(),
+            "mock-yay",
+            "#!/bin/sh\necho 'mock-pkg 1.0 -> 2.0'\n",
+        );
+        let state_dir = temp_dir.path().join("state");
+        let health_dir = state_dir.join("system-health");
+        std::fs::create_dir_all(&health_dir).unwrap();
+        std::fs::write(
+            health_dir.join("standalone_software.json"),
+            "{\"goose\": {\"update_available\": true}}",
+        )
+        .unwrap();
 
-    crate::updater::set_test_updater_bins(Some(yay_script));
-    crate::updater::set_test_standalone_overrides(
-        Some(temp_dir.path().to_path_buf()),
-        Some(state_dir),
-    );
+        crate::updater::set_test_updater_bins(Some(yay_script));
+        crate::updater::set_test_standalone_overrides(
+            Some(temp_dir.path().to_path_buf()),
+            Some(state_dir),
+        );
 
-    let aur = crate::updater::check_aur_updates().await;
-    assert_eq!(aur, 1);
+        let aur = crate::updater::check_aur_updates().await;
+        assert_eq!(aur, 1);
 
-    crate::exec::reset_spawn_count();
-    let standalone = crate::updater::check_standalone_updates().await;
-    assert_eq!(standalone, 1);
-    assert_eq!(crate::exec::spawn_count(), 0);
+        crate::exec::reset_spawn_count();
+        let standalone = crate::updater::check_standalone_updates().await;
+        assert_eq!(standalone, 1);
+        assert_eq!(crate::exec::spawn_count(), 0);
 
-    crate::updater::set_test_updater_bins(None);
-    crate::updater::set_test_standalone_overrides(None, None);
+        crate::updater::set_test_updater_bins(None);
+        crate::updater::set_test_standalone_overrides(None, None);
+    });
 }
 
 #[test]
@@ -5536,9 +5853,17 @@ fn test_patch050_sanitizer_alpm_packages_and_gpu_crash_bundle_matrix() {
     set_test_copilot_journalctl_bin(None);
 }
 
-#[tokio::test]
-async fn test_patch035_mirrors_discovery_probe_and_evaluation() {
-    use crate::mock_rig::MockRig;
+#[test]
+fn test_patch035_mirrors_discovery_probe_and_evaluation() {
+    let _guard = TERMINAL_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use crate::mock_rig::MockRig;
     use crate::view::is_primary_mirror_dead;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
@@ -5993,6 +6318,7 @@ esac
         snap.mirrors.as_ref().and_then(|m| m.message.as_deref()),
         Some("native-syspilot")
     );
+    });
 }
 
 #[test]

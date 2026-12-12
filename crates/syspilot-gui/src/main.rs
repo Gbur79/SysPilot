@@ -1403,6 +1403,44 @@ where
     succeeded
 }
 
+fn gui_triage_options() -> syspilot_core::TriageOptions {
+    syspilot_core::TriageOptions {
+        bypass_firmware_cache: true,
+    }
+}
+
+fn execute_worker_cmd_with<F, Fut>(
+    rt: &tokio::runtime::Runtime,
+    cmd: WorkerCmd,
+    status_path: &std::path::Path,
+    pace_delay: std::time::Duration,
+    run_triage_fn: F,
+) where
+    F: FnOnce(syspilot_core::TriageOptions) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    match cmd {
+        WorkerCmd::PostTaskTriage(ui_thread) => {
+            let opts = gui_triage_options();
+            let _ = rt.block_on(execute_post_task_triage_with(
+                &ui_thread,
+                status_path,
+                || run_triage_fn(opts),
+            ));
+        }
+        WorkerCmd::RefreshTelemetry(ui_thread, _guard) => {
+            let opts = gui_triage_options();
+            let _ = rt.block_on(execute_refresh_telemetry_with(
+                &ui_thread,
+                status_path,
+                pace_delay,
+                || run_triage_fn(opts),
+            ));
+        }
+        WorkerCmd::Shutdown => {}
+    }
+}
+
 fn spawn_gui_worker(ui_startup_weak: slint::Weak<AppWindow>) -> GuiWorkerGuard {
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
@@ -1422,23 +1460,18 @@ fn spawn_gui_worker(ui_startup_weak: slint::Weak<AppWindow>) -> GuiWorkerGuard {
         };
         let mut throttle = HeapTrimThrottle::new(MALLOC_TRIM_COOLDOWN);
         let status_path = syspilot_core::get_status_path();
-        run_worker_loop(rx, &mut throttle, |cmd| match cmd {
-            WorkerCmd::PostTaskTriage(ui_thread) => {
-                let _ = rt.block_on(execute_post_task_triage_with(
-                    &ui_thread,
-                    &status_path,
-                    || async { syspilot_core::run_triage(true, false).await.map(|_| ()) },
-                ));
-            }
-            WorkerCmd::RefreshTelemetry(ui_thread, _guard) => {
-                let _ = rt.block_on(execute_refresh_telemetry_with(
-                    &ui_thread,
-                    &status_path,
-                    std::time::Duration::from_millis(400),
-                    || async { syspilot_core::run_triage(true, false).await.map(|_| ()) },
-                ));
-            }
-            WorkerCmd::Shutdown => {}
+        run_worker_loop(rx, &mut throttle, |cmd| {
+            execute_worker_cmd_with(
+                &rt,
+                cmd,
+                &status_path,
+                std::time::Duration::from_millis(400),
+                |opts| async move {
+                    syspilot_core::run_triage_with_options(true, false, opts)
+                        .await
+                        .map(|_| ())
+                },
+            );
         });
     });
     GuiWorkerGuard {
@@ -4612,5 +4645,47 @@ mod tests {
             || async { Ok(()) },
         ));
         assert!(ref_ok);
+    }
+
+    #[test]
+    fn test_worker_cmd_refresh_and_post_task_bypass_firmware_cache() {
+        assert!(gui_triage_options().bypass_firmware_cache);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let status_path = std::env::temp_dir().join("syspilot_gui_worker_bypass_missing.json");
+        let mut captured = Vec::new();
+        execute_worker_cmd_with(
+            &rt,
+            WorkerCmd::RefreshTelemetry(slint::Weak::default(), RefreshFlightGuard),
+            &status_path,
+            std::time::Duration::ZERO,
+            |opts| {
+                captured.push(("refresh", opts.bypass_firmware_cache));
+                async { Err("expected err".to_string()) }
+            },
+        );
+        execute_worker_cmd_with(
+            &rt,
+            WorkerCmd::PostTaskTriage(slint::Weak::default()),
+            &status_path,
+            std::time::Duration::ZERO,
+            |opts| {
+                captured.push(("post_triage", opts.bypass_firmware_cache));
+                async { Err("expected err".to_string()) }
+            },
+        );
+        execute_worker_cmd_with(
+            &rt,
+            WorkerCmd::Shutdown,
+            &status_path,
+            std::time::Duration::ZERO,
+            |opts| {
+                captured.push(("shutdown", opts.bypass_firmware_cache));
+                async { Ok(()) }
+            },
+        );
+        assert_eq!(captured, vec![("refresh", true), ("post_triage", true)]);
     }
 }

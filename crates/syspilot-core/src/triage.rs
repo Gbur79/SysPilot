@@ -1,5 +1,5 @@
 use crate::firewall::check_host_firewall;
-use crate::firmware::check_firmware_updates;
+use crate::firmware::check_firmware_updates_at;
 use crate::models::*;
 use crate::orphans::{check_orphan_packages_at, classify_orphans};
 use crate::security::check_security_vulnerabilities;
@@ -806,7 +806,20 @@ pub async fn resolve_sys_health_with_previous_boot_at(state_dir: &Path, root: &P
     sys_health
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TriageOptions {
+    pub bypass_firmware_cache: bool,
+}
+
 pub async fn run_triage(check_pkgs: bool, gamemode_active: bool) -> Result<StatusJson, String> {
+    run_triage_with_options(check_pkgs, gamemode_active, TriageOptions::default()).await
+}
+
+pub async fn run_triage_with_options(
+    check_pkgs: bool,
+    gamemode_active: bool,
+    options: TriageOptions,
+) -> Result<StatusJson, String> {
     let status_path = get_status_path();
     let cached = if status_path.is_file() {
         read_system_snapshot(&status_path).ok()
@@ -889,7 +902,12 @@ pub async fn run_triage(check_pkgs: bool, gamemode_active: bool) -> Result<Statu
         tokio::task::spawn_blocking(move || check_orphan_packages_at(&orphans_root)),
         updates_fut,
         check_security_vulnerabilities(skip_slow_probes),
-        check_firmware_updates(skip_slow_probes),
+        check_firmware_updates_at(
+            skip_slow_probes,
+            options.bypass_firmware_cache,
+            &triage_state,
+            &triage_root,
+        ),
         check_host_firewall(),
         crate::mirrors::check_mirrors(skip_slow_probes),
         resolve_sys_health_with_previous_boot_at(&triage_state, &triage_root),

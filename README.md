@@ -87,6 +87,7 @@ By having the local Rust sentinel and triage engine perform 100% of the heavy li
   - Automatically escalates Rust Tray Sentinel status and tooltip when actionable security advisories are detected, paired with an interactive `[🔍 INSPECT CVE]` terminal audit.
 - **Hardware Firmware & Peripherals Telemetry (`fwupd` / LVFS):**
   - Full visibility into firmware status for NVMe/SATA SSDs, wireless dongles (Logitech Unifying), TPMs, and motherboard UEFI.
+  - **12h Clean-Only Probe Cache (`firmware_cache.json`):** Caches verified clean (`updates_count == 0`) `fwupdmgr` results in an atomic `0600`, symlink-safe sidecar under `$XDG_STATE_HOME/syspilot/` gated by host `btime` and 12h TTL (`43_200s`) to eliminate redundant cold-start D-Bus waits; bypassed unconditionally by GUI `04 REFRESH DATA` and post-task triage.
   - Interactive, guarded `[⚡ UPGRADE FIRMWARE]` action running LVFS updates in an isolated terminal.
   - **Universal NVRAM Resilience:** Smart hardware-quirk classification that bypasses oversized UEFI certificates (KEK/dbx) on platforms with legacy BIOS NVRAM buffer limits when Secure Boot is disabled, eliminating false-positive warning loops.
 - **Endpoint Host Firewall Inspection (Shield):**

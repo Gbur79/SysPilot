@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [2.1.14] - 2026-12-12
+
+### Added & Improved / Clean-Only Firmware Probe Caching (`BP-NEON-20261212-PERF-OPT-01`)
+- **12h Clean-Only Sidecar Cache (`crates/syspilot-core/src/firmware.rs`):** Added `FIRMWARE_CACHE_TTL_SECS` (`43_200s`) and `CachedFirmwareInfo` persisted to an atomic `0600`, symlink-safe (`O_NOFOLLOW`, `symlink_metadata`, `DirBuilder::mode(0o700)`, `create_new`, `MAX_FIRMWARE_CACHE_BYTES = 65_536`) sidecar `firmware_cache.json` under `state_base()/syspilot/`, leaving `StatusJson.schema_version` at `"1.0"`.
+- **Strict Invalidation & Fail-Open Semantics (`crates/syspilot-core/src/firmware.rs`):** Caches only verified clean probes (`available && updates_count == 0 && pending_devices.is_empty()`); never caches `updates_count > 0`, errors, timeouts, `not_installed`, or `skipped` (GameMode). Invalidates stale caches on live non-cacheable results, host `/proc/stat` `btime` mismatch, TTL expiry (`>= 43_200s`), future timestamps (`checked_sub`), or corrupt/missing JSON (fail-open to live `fwupdmgr`).
+- **Triage & GUI Refresh Bypass Plumbing (`crates/syspilot-core/src/triage.rs`, `crates/syspilot-gui/src/main.rs`):** Extracted `is_firmware_cache_valid()` / `is_firmware_cacheable()` and added `TriageOptions { bypass_firmware_cache }` + `run_triage_with_options()` (preserving `run_triage()` for `syspilot-tray`). Wired GUI `WorkerCmd::RefreshTelemetry` (`04 REFRESH DATA`) and `WorkerCmd::PostTaskTriage` via `execute_worker_cmd_with()` to unconditionally bypass the firmware cache.
+- **Test Coverage (`crates/syspilot-core/src/tests.rs`, `crates/syspilot-gui/src/main.rs`):** Added unit and integration tests covering clean hits, TTL boundaries, `btime` mismatch, `force_refresh` / GUI worker bypass, non-caching & invalidation of dirty/error/timeout results, symlink/FIFO/OOM bounds, and `0600` permissions.
 
 ### Fixed / LCARS Tab 2 (`03 PLAYBOOKS`) Dual-Skin Parity (`BP-NEON-20261211-LCARS-TAB2-PARITY`)
 - **Pure LCARS Chrome in `03 PLAYBOOKS` (`crates/syspilot-gui/ui/appwindow.slint`):** Replaced the hardcoded Classic `ActionButton`s (`COPY SRE TELEMETRY FOR AI`, `INTERACTIVE AI SHELL`) and `Theme.surface`/`border-subtle` card chrome in the LCARS Tab 2 (`active-tab == 2`) view with an OLED `#000000` bar, `6px` green status rail, `"Antonio"` status text (`min-width: 0px`), and split-pill `LcarsActionButton`s (`height: 36px`, explicit `0px` inner seam radii and `18px` outer caps).

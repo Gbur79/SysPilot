@@ -1,26 +1,200 @@
-use crate::models::{FirmwareQuirk, StatusFirmware};
+use crate::models::{FirmwareQuirk, StatusFirmware, state_base};
 use crate::sys_root::sub_path;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::cell::RefCell;
 use std::fs;
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::timeout;
+
+pub const FIRMWARE_CACHE_TTL_SECS: u64 = 43_200;
+pub const MAX_FIRMWARE_CACHE_BYTES: u64 = 65_536;
+
+static FIRMWARE_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {
     static TEST_FWUPD_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static TEST_FWUPD_BIN: RefCell<Option<Option<PathBuf>>> = const { RefCell::new(None) };
+    static TEST_FIRMWARE_CACHE_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static TEST_FIRMWARE_TIMEOUT: RefCell<Option<Duration>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub fn set_test_fwupd_overrides(root: Option<PathBuf>, bin: Option<Option<PathBuf>>) {
     TEST_FWUPD_ROOT.with(|r| *r.borrow_mut() = root);
     TEST_FWUPD_BIN.with(|b| *b.borrow_mut() = bin);
+}
+
+#[cfg(test)]
+pub fn set_test_firmware_cache_path(path: Option<PathBuf>) {
+    TEST_FIRMWARE_CACHE_PATH.with(|p| *p.borrow_mut() = path);
+}
+
+#[cfg(test)]
+pub fn set_test_firmware_timeout(timeout: Option<Duration>) {
+    TEST_FIRMWARE_TIMEOUT.with(|t| *t.borrow_mut() = timeout);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CachedFirmwareInfo {
+    pub timestamp: u64,
+    pub btime: u64,
+    pub status: StatusFirmware,
+}
+
+pub fn firmware_cache_path_in(state_dir: &Path) -> PathBuf {
+    state_dir.join("syspilot/firmware_cache.json")
+}
+
+pub fn get_firmware_cache_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(custom) = TEST_FIRMWARE_CACHE_PATH.with(|p| p.borrow().clone()) {
+        return custom;
+    }
+    firmware_cache_path_in(&state_base())
+}
+
+fn active_firmware_btime() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(root) = TEST_FWUPD_ROOT.with(|r| r.borrow().clone()) {
+        return crate::triage::read_boot_epoch_secs_at(&root);
+    }
+    crate::triage::read_boot_epoch_secs_at(Path::new("/"))
+}
+
+pub fn is_firmware_cacheable(status: &StatusFirmware) -> bool {
+    status.available && status.updates_count == 0 && status.pending_devices.is_empty()
+}
+
+pub fn is_firmware_cache_valid(
+    cached: &CachedFirmwareInfo,
+    now_secs: u64,
+    current_btime: Option<u64>,
+    force_refresh: bool,
+) -> bool {
+    if force_refresh {
+        return false;
+    }
+    let Some(btime) = current_btime else {
+        return false;
+    };
+    if cached.btime != btime || !is_firmware_cacheable(&cached.status) {
+        return false;
+    }
+    now_secs
+        .checked_sub(cached.timestamp)
+        .is_some_and(|age| age < FIRMWARE_CACHE_TTL_SECS)
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+pub fn read_cached_firmware(cache_path: &Path) -> Option<CachedFirmwareInfo> {
+    let parent = cache_path.parent()?;
+    if !is_non_symlink_dir(parent) {
+        return None;
+    }
+    let sym_meta = fs::symlink_metadata(cache_path).ok()?;
+    if !sym_meta.is_file() {
+        return None;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(cache_path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut data = String::new();
+    let read_bytes = file
+        .take(MAX_FIRMWARE_CACHE_BYTES + 1)
+        .read_to_string(&mut data)
+        .ok()?;
+    if read_bytes as u64 > MAX_FIRMWARE_CACHE_BYTES {
+        return None;
+    }
+    serde_json::from_str(&data).ok()
+}
+
+pub fn write_cached_firmware_atomic(
+    cache_path: &Path,
+    info: &CachedFirmwareInfo,
+) -> std::io::Result<()> {
+    let parent = cache_path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing cache parent dir")
+    })?;
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing symlink or non-dir cache parent",
+            ));
+        }
+    }
+    let mut dir_builder = fs::DirBuilder::new();
+    dir_builder.recursive(true).mode(0o700);
+    dir_builder.create(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(cache_path) {
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing symlink or non-regular cache file",
+            ));
+        }
+    }
+    let json_bytes = serde_json::to_vec_pretty(info)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let pid = std::process::id();
+    let seq = FIRMWARE_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".firmware_cache.json.tmp.{pid}.{seq}.{nanos}"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(&json_bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, cache_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+pub fn invalidate_firmware_cache(cache_path: &Path) {
+    if cache_path.parent().is_some_and(is_non_symlink_dir) {
+        if let Ok(meta) = fs::symlink_metadata(cache_path) {
+            if meta.is_file() {
+                let _ = fs::remove_file(cache_path);
+            }
+        }
+    }
 }
 
 pub fn parse_timeout_ms(raw: Option<&str>, default_ms: u64) -> Duration {
@@ -32,6 +206,10 @@ pub fn parse_timeout_ms(raw: Option<&str>, default_ms: u64) -> Duration {
 }
 
 pub fn default_firmware_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = TEST_FIRMWARE_TIMEOUT.with(|t| *t.borrow()) {
+        return d;
+    }
     parse_timeout_ms(
         std::env::var("SYSPILOT_FIRMWARE_TIMEOUT_MS")
             .ok()
@@ -142,6 +320,35 @@ pub fn parse_fwupd_devices(
 }
 
 pub async fn check_firmware_updates(skip: bool) -> StatusFirmware {
+    check_firmware_updates_with_options(skip, false).await
+}
+
+pub async fn check_firmware_updates_with_options(
+    skip: bool,
+    force_refresh: bool,
+) -> StatusFirmware {
+    let cache_path = get_firmware_cache_path();
+    let current_btime = active_firmware_btime();
+    check_firmware_updates_with_cache(skip, force_refresh, &cache_path, current_btime).await
+}
+
+pub async fn check_firmware_updates_at(
+    skip: bool,
+    force_refresh: bool,
+    state_dir: &Path,
+    root: &Path,
+) -> StatusFirmware {
+    let cache_path = firmware_cache_path_in(state_dir);
+    let current_btime = crate::triage::read_boot_epoch_secs_at(root);
+    check_firmware_updates_with_cache(skip, force_refresh, &cache_path, current_btime).await
+}
+
+async fn check_firmware_updates_with_cache(
+    skip: bool,
+    force_refresh: bool,
+    cache_path: &Path,
+    current_btime: Option<u64>,
+) -> StatusFirmware {
     if skip {
         return StatusFirmware {
             available: false,
@@ -153,7 +360,32 @@ pub async fn check_firmware_updates(skip: bool) -> StatusFirmware {
             bypassed_quirks: Vec::new(),
         };
     }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(cached) = read_cached_firmware(cache_path) {
+        if is_firmware_cache_valid(&cached, now_secs, current_btime, force_refresh) {
+            return cached.status;
+        }
+    }
+    let status = probe_live_fwupdmgr().await;
+    if is_firmware_cacheable(&status) {
+        if let Some(btime) = current_btime {
+            let info = CachedFirmwareInfo {
+                timestamp: now_secs,
+                btime,
+                status: status.clone(),
+            };
+            let _ = write_cached_firmware_atomic(cache_path, &info);
+        }
+    } else {
+        invalidate_firmware_cache(cache_path);
+    }
+    status
+}
 
+async fn probe_live_fwupdmgr() -> StatusFirmware {
     let fwupd_opt = {
         #[cfg(test)]
         {

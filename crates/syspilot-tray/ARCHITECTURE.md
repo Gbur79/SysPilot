@@ -1,6 +1,6 @@
 # SysPilot Rust Tray (`syspilot-tray`) — Dokumentacja Architektury i Stanu Obecnego
 
-**Wersja:** 2.1.13 (Rust Edition 2024, workspace `syspilot-tray`)  
+**Wersja:** 2.1.14 (Rust Edition 2024, workspace `syspilot-tray`)  
 **Środowisko:** Arch Linux / EndeavourOS / KDE Plasma Wayland & X11  
 **Cel komponentu:** Ultralekki daemon rezydentny (StatusNotifierItem) monitorujący zdrowie stacji roboczej 24/7 z minimalnym narzutem CPU i pamięci RAM, z bezblokującym startem SNI oraz natywnym D-Bus.
 
@@ -40,7 +40,7 @@ crates/syspilot-tray/src/
 
 ```mermaid
 flowchart TD
-    A["syspilot-core::run_triage()"] -->|"Sondy Rust + summary.json"| B["~/.local/state/syspilot/status.json (Schema 1.0)"]
+    A["syspilot-core::run_triage()"] -->|"Sondy Rust + summary.json + firmware_cache.json (12h clean-only)"| B["~/.local/state/syspilot/status.json (Schema 1.0)"]
     S["sys-health summary.json (z bramką btime)"] --> A
     U["checkupdates (CHECKUPDATES_DB + flock) / AUR"] --> A
 

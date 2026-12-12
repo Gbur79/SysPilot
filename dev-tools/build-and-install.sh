@@ -6,35 +6,45 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 project_root=$(cd -- "$script_dir/.." && pwd -P)
 
 start_service=0
+release_only=0
 while (($# > 0)); do
     case "$1" in
         --start)
             start_service=1
             shift
             ;;
+        --release-only)
+            release_only=1
+            shift
+            ;;
         -h|--help)
-            printf 'Usage: %s [--start]\n' "${0##*/}"
+            printf 'Usage: %s [--start] [--release-only]\n' "${0##*/}"
             exit 0
             ;;
         *)
             printf 'Unknown option: %s\n' "$1" >&2
-            printf 'Usage: %s [--start]\n' "${0##*/}" >&2
+            printf 'Usage: %s [--start] [--release-only]\n' "${0##*/}" >&2
             exit 2
             ;;
     esac
 done
 
 dest_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/syspilot"
 dest="$dest_dir/syspilot-tray"
 tmp=''
 tmp_gui=''
 tmp_cli=''
 tmp_fallback=''
-trap '[[ -n ${tmp:-} ]] && rm -f -- "$tmp"; [[ -n ${tmp_gui:-} ]] && rm -f -- "$tmp_gui"; [[ -n ${tmp_cli:-} ]] && rm -f -- "$tmp_cli"; [[ -n ${tmp_fallback:-} ]] && rm -f -- "$tmp_fallback"' EXIT
+tmp_faf=''
+tmp_repo=''
+trap '[[ -n ${tmp:-} ]] && rm -f -- "$tmp"; [[ -n ${tmp_gui:-} ]] && rm -f -- "$tmp_gui"; [[ -n ${tmp_cli:-} ]] && rm -f -- "$tmp_cli"; [[ -n ${tmp_fallback:-} ]] && rm -f -- "$tmp_fallback"; [[ -n ${tmp_faf:-} ]] && rm -f -- "$tmp_faf"; [[ -n ${tmp_repo:-} ]] && rm -f -- "$tmp_repo"' EXIT
 
 cd -- "$project_root"
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+if (( ! release_only )); then
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked
+fi
 cargo build --release --locked -p syspilot-cli -p syspilot-tray -p syspilot-gui
 
 install -d -m 0755 -- "$dest_dir"
@@ -64,6 +74,24 @@ tmp_fallback=$(mktemp --tmpdir="$lib_bin_dir" .syspilot-fallback.XXXXXX)
 install -m 0755 -- bin/syspilot "$tmp_fallback"
 mv -fT -- "$tmp_fallback" "$lib_bin_dir/syspilot"
 tmp_fallback=''
+
+# 5. Install bin/syspilot-faf-repair when present
+if [[ -f bin/syspilot-faf-repair ]]; then
+    tmp_faf=$(mktemp --tmpdir="$dest_dir" .syspilot-faf-repair.XXXXXX)
+    install -m 0755 -- bin/syspilot-faf-repair "$tmp_faf"
+    mv -fT -- "$tmp_faf" "$dest_dir/syspilot-faf-repair"
+    tmp_faf=''
+fi
+
+# 6. Record canonical git source directory for --self-update and InstallOrigin
+if [[ -d "$project_root/.git" ]]; then
+    install -d -m 0700 -- "$state_dir"
+    tmp_repo=$(mktemp --tmpdir="$state_dir" .source_repo.XXXXXX)
+    printf '%s\n' "$project_root" > "$tmp_repo"
+    chmod 0600 -- "$tmp_repo"
+    mv -fT -- "$tmp_repo" "$state_dir/source_repo"
+    tmp_repo=''
+fi
 
 sync "$dest" "$dest_dir/syspilot-gui" "$dest_dir/syspilot" "$lib_bin_dir/syspilot" 2>/dev/null || true
 

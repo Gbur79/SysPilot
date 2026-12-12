@@ -117,7 +117,7 @@ By having the local Rust sentinel and triage engine perform 100% of the heavy li
   - 5) **Security Advisories (CVE Triage):** Deep CVE inspection powered by `arch-audit`.
   - 6) **Hardware Firmware Upgrade (LVFS):** Upgrades firmware for NVMe, UEFI, and attached peripherals via `fwupdmgr`.
   - 7) **Pre-Cache Packages:** Interactively pre-downloads large packages ahead of maintenance without locking pacman.
-  - 8) **SysPilot Suite Self-Update & GitHub Sync:** Synchronizes with upstream GitHub releases with 1-click atomic rebuild and restart.
+  - 8) **SysPilot Suite Self-Update & GitHub Sync:** Displays installed version (`vX.Y.Z`) and upstream release status across CLI, Tray Sentinel, and Dual-Skin GUI (`Classic` & `LCARS`), with origin-aware guidance (`Pacman`/`AUR`, `GitClone`, `Standalone`) and 1-click atomic `--release-only` rebuild for source installs.
 - **Deterministic 1-Click FAF (Forged Alliance Forever) Setup (`syspilot --faf-repair`):**
   - Verifies 32-bit Vulkan ICDs, syncs `Game.prefs` across Steam libraries, and generates dynamic launcher wrappers.
 
@@ -143,7 +143,7 @@ The cockpit is organized into 3 streamlined, high-density tabs with proportional
    - 5) **Security Advisories (CVE Triage):** Deep CVE inspection powered by `arch-audit`.
    - 6) **Hardware Firmware Upgrade (LVFS):** Upgrades firmware for NVMe, UEFI, and attached peripherals via `fwupdmgr`.
    - 7) **Pre-Cache Packages:** Interactively pre-downloads large packages ahead of maintenance without locking pacman.
-   - 8) **SysPilot Suite Self-Update & GitHub Sync:** Synchronizes with upstream GitHub releases with 1-click atomic rebuild and restart.
+   - 8) **SysPilot Suite Self-Update & GitHub Sync:** Shows installed suite version (`vX.Y.Z`), detects install origin (`Pacman`, `GitClone`, `Standalone`), and performs atomic `--release-only` rebuilds for source installs.
 3. **🛡 Tactical Playbooks & AI Telemetry (03 PLAYBOOKS):** Deterministic SRE diagnostic hub featuring:
    - 1-click battle-tested playbooks: **GPU & Crash Triage**, **FAF Client Repair**, **Steam / Proton Readiness**, **Reconcile .pacnew**, **PipeWire Audio Fix**, and **Custom User Playbooks** auto-discovered from `~/.config/syspilot/playbooks/*.sh`.
    - **Passive SRE Telemetry & Sanitized Bundle Export (`Copy SRE Telemetry for AI` / `Export Sanitized Bundle`):** Generates zero-subprocess Markdown diagnostics enriched with ALPM kernel/GPU driver versions, PCIe link state, BIOS version, and previous-boot GPU/Xid anomalies, scrubs home paths, usernames, IPs, and MAC addresses in pure Rust, and exports atomic `0600` (`<= 64 KiB`) crash bundles to `~/.local/state/syspilot/exports/`.
@@ -164,15 +164,14 @@ sudo pacman -S --needed base-devel rust cargo fontconfig freetype2
 git clone https://github.com/Gbur79/SysPilot.git
 cd SysPilot
 
-# Build release binaries with locked dependencies
-cargo build --release --locked
-
-# Copy binaries and shell fallback to your local directories
-cp target/release/syspilot target/release/syspilot-tray target/release/syspilot-gui ~/.local/bin/
-install -Dm755 bin/syspilot ~/.local/lib/syspilot/bin/syspilot
-
-# Alternatively, use the automated installer to compile and restart the service:
+# Recommended: build, verify, install to ~/.local/{bin,lib}, register source_repo for --self-update,
+# and restart syspilot-tray.service if active (use --release-only to skip clippy/tests):
 ./dev-tools/build-and-install.sh
+
+# Manual release install (note: run build-and-install.sh at least once to register source_repo):
+cargo build --release --locked
+cp target/release/syspilot target/release/syspilot-tray target/release/syspilot-gui bin/syspilot-faf-repair ~/.local/bin/
+install -Dm755 bin/syspilot ~/.local/lib/syspilot/bin/syspilot
 ```
 
 ---
@@ -272,7 +271,7 @@ sysPilot/
 ├── autostart/
 │   └── syspilot.desktop         # XDG autostart entry for background tray sentinel
 ├── packaging/
-│   ├── PKGBUILD                 # Pure Rust Arch Linux / AUR package specification (v2.1.11)
+│   ├── PKGBUILD                 # Pure Rust Arch Linux / AUR package specification (v2.1.14)
 │   └── syspilot.desktop         # Application menu desktop launcher (Exec=syspilot --gui)
 └── systemd/
     └── syspilot-tray.service    # User systemd service for 24/7 Rust Sentinel

@@ -179,6 +179,7 @@ pub struct RowPresentation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfUpdateView {
+    pub installed_version_label: String,
     pub available: bool,
     pub badge: String,
     pub title: String,
@@ -453,30 +454,96 @@ pub fn format_orphans_row() -> (&'static str, (u8, u8, u8), &'static str) {
     )
 }
 
+pub fn format_self_update_with_origin(
+    snapshot: &syspilot_core::SystemSnapshot,
+    pkg_version: &str,
+    origin: syspilot_core::InstallOrigin,
+) -> SelfUpdateView {
+    let installed_version_label = format!("v{pkg_version}");
+    let latest = snapshot
+        .app_latest_version
+        .trim()
+        .trim_start_matches(['v', 'V']);
+    let update_available =
+        snapshot.app_update_available && syspilot_core::is_newer_version(pkg_version, latest);
+
+    if update_available {
+        let (desc, btn_text) = match origin {
+            syspilot_core::InstallOrigin::GitClone => (
+                format!(
+                    "Installed: v{pkg_version} • Upstream: v{latest}. Pull git fast-forward & rebuild release."
+                ),
+                format!("UPDATE TO v{latest}"),
+            ),
+            syspilot_core::InstallOrigin::Pacman => (
+                format!(
+                    "Installed: v{pkg_version} • Upstream: v{latest}. Pacman/AUR install — run: yay -S syspilot"
+                ),
+                "AUR UPDATE INFO".to_string(),
+            ),
+            syspilot_core::InstallOrigin::Standalone => (
+                format!(
+                    "Installed: v{pkg_version} • Upstream: v{latest}. Download latest release from GitHub."
+                ),
+                "RELEASE INFO".to_string(),
+            ),
+        };
+        SelfUpdateView {
+            installed_version_label,
+            available: true,
+            badge: format!("v{latest} AVAILABLE"),
+            title: format!("SysPilot Suite Self-Update (v{latest} Available)"),
+            desc,
+            btn_text,
+        }
+    } else {
+        let has_known_latest = !latest.is_empty();
+        let badge = if has_known_latest {
+            format!("v{pkg_version} LATEST")
+        } else {
+            format!("v{pkg_version} LOCAL")
+        };
+        let status_note = if has_known_latest {
+            format!("up to date vs v{latest}")
+        } else {
+            "upstream offline".to_string()
+        };
+        let (desc, btn_text) = match origin {
+            syspilot_core::InstallOrigin::GitClone => (
+                format!(
+                    "Installed: v{pkg_version} ({status_note}). Sync git repo & rebuild release."
+                ),
+                "CHECK & SYNC".to_string(),
+            ),
+            syspilot_core::InstallOrigin::Pacman => (
+                format!("Installed: v{pkg_version} ({status_note}). Managed by pacman/AUR."),
+                "AUR UPDATE INFO".to_string(),
+            ),
+            syspilot_core::InstallOrigin::Standalone => (
+                format!("Installed: v{pkg_version} ({status_note}). Standalone binary install."),
+                "RELEASE INFO".to_string(),
+            ),
+        };
+        SelfUpdateView {
+            installed_version_label,
+            available: false,
+            badge,
+            title: format!("SysPilot Suite Self-Update & GitHub Sync (v{pkg_version})"),
+            desc,
+            btn_text,
+        }
+    }
+}
+
 pub fn format_self_update(
     snapshot: &syspilot_core::SystemSnapshot,
     pkg_version: &str,
 ) -> SelfUpdateView {
-    if snapshot.app_update_available {
-        SelfUpdateView {
-            available: true,
-            badge: format!("v{} AVAILABLE", snapshot.app_latest_version),
-            title: "SysPilot Suite Self-Update (Update Available)".to_string(),
-            desc: format!(
-                "Upstream v{} is available (current: v{}). Fast-forward git repository and rebuild atomically.",
-                snapshot.app_latest_version, snapshot.app_current_version
-            ),
-            btn_text: format!("Update to v{}", snapshot.app_latest_version),
-        }
-    } else {
-        SelfUpdateView {
-            available: false,
-            badge: format!("v{} LATEST", pkg_version),
-            title: "SysPilot Suite Self-Update & GitHub Sync".to_string(),
-            desc: "Synchronizes the SysPilot suite with the latest upstream GitHub release and performs atomic rebuild.".to_string(),
-            btn_text: "Check & Update Suite".to_string(),
-        }
-    }
+    format_self_update_with_origin(
+        snapshot,
+        pkg_version,
+        syspilot_core::InstallOrigin::GitClone,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -529,6 +596,26 @@ impl DashboardViewModel {
         gaming: &syspilot_core::GamingReadinessStatus,
         gpu_name: &str,
         pkg_version: &str,
+    ) -> Self {
+        Self::from_snapshot_inputs_with_origin(
+            snapshot,
+            reboot_safety,
+            sentinels,
+            gaming,
+            gpu_name,
+            pkg_version,
+            syspilot_core::InstallOrigin::GitClone,
+        )
+    }
+
+    pub fn from_snapshot_inputs_with_origin(
+        snapshot: &syspilot_core::SystemSnapshot,
+        reboot_safety: &syspilot_core::RebootSafetyStatus,
+        sentinels: &syspilot_core::SentinelsStatus,
+        gaming: &syspilot_core::GamingReadinessStatus,
+        gpu_name: &str,
+        pkg_version: &str,
+        origin: syspilot_core::InstallOrigin,
     ) -> Self {
         let (has_error, error_message) = format_snapshot_error_banner(snapshot);
         let attention = syspilot_core::compute_attention_view(snapshot, reboot_safety, gaming);
@@ -596,7 +683,7 @@ impl DashboardViewModel {
         .chain(anomalies.iter().map(|a| a.details.chars().count()))
         .max()
         .unwrap_or(0);
-        let self_update = format_self_update(snapshot, pkg_version);
+        let self_update = format_self_update_with_origin(snapshot, pkg_version, origin);
 
         Self {
             has_error,
@@ -720,11 +807,12 @@ impl DashboardViewModel {
             pod00_accent_rgb: (255, 153, 0),
             tab0_max_detail_chars: 0,
             self_update: SelfUpdateView {
+                installed_version_label: format!("v{pkg_version}"),
                 available: false,
-                badge: format!("v{} LATEST", pkg_version),
-                title: "SysPilot Suite Self-Update & GitHub Sync".to_string(),
-                desc: "Synchronizes the SysPilot suite with the latest upstream GitHub release and performs atomic rebuild.".to_string(),
-                btn_text: "Check & Update Suite".to_string(),
+                badge: format!("v{pkg_version} LOCAL"),
+                title: format!("SysPilot Suite Self-Update & GitHub Sync (v{pkg_version})"),
+                desc: format!("Installed: v{pkg_version} (telemetry unavailable)."),
+                btn_text: "CHECK & SYNC".to_string(),
             },
         }
     }
@@ -877,6 +965,7 @@ fn apply_dashboard_view_model(ui: &AppWindow, vm: &DashboardViewModel) {
     ui.set_tab0_target_width(w_i32);
     ui.set_tab0_target_height(h_i32);
 
+    ui.set_app_version_label(vm.self_update.installed_version_label.as_str().into());
     ui.set_has_app_update(vm.self_update.available);
     ui.set_app_update_badge(vm.self_update.badge.as_str().into());
     ui.set_self_update_title(vm.self_update.title.as_str().into());
@@ -889,9 +978,30 @@ fn apply_dashboard_view_model(ui: &AppWindow, vm: &DashboardViewModel) {
 }
 
 static CACHED_GPU_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static CACHED_INSTALL_ORIGIN: std::sync::OnceLock<syspilot_core::InstallOrigin> =
+    std::sync::OnceLock::new();
 
 fn cached_detect_gpu() -> &'static str {
     CACHED_GPU_NAME.get_or_init(syspilot_core::detect_gpu)
+}
+
+fn cached_detect_install_origin() -> syspilot_core::InstallOrigin {
+    *CACHED_INSTALL_ORIGIN.get_or_init(syspilot_core::detect_install_origin)
+}
+
+fn dispatch_self_update_action<FT, FP>(
+    origin: syspilot_core::InstallOrigin,
+    run_terminal_only: FT,
+    run_with_post_triage: FP,
+) where
+    FT: FnOnce(&[&str], &str),
+    FP: FnOnce(&[&str], &str),
+{
+    if matches!(origin, syspilot_core::InstallOrigin::GitClone) {
+        run_with_post_triage(&["--self-update"], "SysPilot Suite Self-Update");
+    } else {
+        run_terminal_only(&["--self-update"], "SysPilot Update Guidance");
+    }
 }
 
 fn build_dashboard_view_model(snapshot: &syspilot_core::SystemSnapshot) -> DashboardViewModel {
@@ -899,13 +1009,14 @@ fn build_dashboard_view_model(snapshot: &syspilot_core::SystemSnapshot) -> Dashb
     let sentinels = syspilot_core::collect_sentinels();
     let gaming = syspilot_core::check_gaming_readiness();
     let gpu_name = cached_detect_gpu();
-    DashboardViewModel::from_snapshot_inputs(
+    DashboardViewModel::from_snapshot_inputs_with_origin(
         snapshot,
         &reboot_safety,
         &sentinels,
         &gaming,
         gpu_name,
         env!("CARGO_PKG_VERSION"),
+        cached_detect_install_origin(),
     )
 }
 
@@ -1406,6 +1517,7 @@ where
 fn gui_triage_options() -> syspilot_core::TriageOptions {
     syspilot_core::TriageOptions {
         bypass_firmware_cache: true,
+        force_release_refresh: true,
     }
 }
 
@@ -1977,12 +2089,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ui_weak_update = ui.as_weak();
     let worker_tx_update = worker_tx.clone();
+    let update_origin = cached_detect_install_origin();
     ui.on_run_self_update_clicked(move || {
-        trigger_task_with_post_triage(
-            ui_weak_update.clone(),
-            &worker_tx_update,
-            &["--self-update"],
-            "SysPilot Suite Self-Update",
+        dispatch_self_update_action(
+            update_origin,
+            |args, title| {
+                trigger_terminal_task(&ui_weak_update, args, title);
+            },
+            |args, title| {
+                trigger_task_with_post_triage(
+                    ui_weak_update.clone(),
+                    &worker_tx_update,
+                    args,
+                    title,
+                );
+            },
         );
     });
 
@@ -2622,27 +2743,79 @@ mod tests {
         assert!(!has_err);
         assert_eq!(msg, "");
 
-        // format_self_update
+        // format_self_update across origins + stale-snapshot guard
         let update_snap = syspilot_core::SystemSnapshot {
             app_update_available: true,
             app_latest_version: "2.2.0".to_string(),
             app_current_version: "2.1.3".to_string(),
             ..Default::default()
         };
-        let su = format_self_update(&update_snap, "2.1.3");
-        assert!(su.available);
-        assert_eq!(su.badge, "v2.2.0 AVAILABLE");
-        assert_eq!(su.title, "SysPilot Suite Self-Update (Update Available)");
-        assert_eq!(su.btn_text, "Update to v2.2.0");
+        let su_git = format_self_update(&update_snap, "2.1.3");
+        assert!(su_git.available);
+        assert_eq!(su_git.installed_version_label, "v2.1.3");
+        assert_eq!(su_git.badge, "v2.2.0 AVAILABLE");
+        assert_eq!(
+            su_git.title,
+            "SysPilot Suite Self-Update (v2.2.0 Available)"
+        );
+        assert_eq!(su_git.btn_text, "UPDATE TO v2.2.0");
 
-        let no_update_snap = syspilot_core::SystemSnapshot {
-            app_update_available: false,
+        let su_pac = format_self_update_with_origin(
+            &update_snap,
+            "2.1.3",
+            syspilot_core::InstallOrigin::Pacman,
+        );
+        assert_eq!(su_pac.btn_text, "AUR UPDATE INFO");
+        assert!(su_pac.desc.contains("yay -S syspilot"));
+
+        let su_std = format_self_update_with_origin(
+            &update_snap,
+            "2.1.3",
+            syspilot_core::InstallOrigin::Standalone,
+        );
+        assert_eq!(su_std.btn_text, "RELEASE INFO");
+
+        let su_already = format_self_update(&update_snap, "2.2.0");
+        assert!(!su_already.available);
+        assert_eq!(su_already.badge, "v2.2.0 LATEST");
+
+        let upd_v_prefix = syspilot_core::SystemSnapshot {
+            app_update_available: true,
+            app_latest_version: " v2.2.0 ".to_string(),
             ..Default::default()
         };
-        let su = format_self_update(&no_update_snap, "2.1.3");
-        assert!(!su.available);
-        assert_eq!(su.badge, "v2.1.3 LATEST");
-        assert_eq!(su.btn_text, "Check & Update Suite");
+        assert_eq!(
+            format_self_update(&upd_v_prefix, "2.1.3").badge,
+            "v2.2.0 AVAILABLE"
+        );
+
+        let offline_snap = syspilot_core::SystemSnapshot::default();
+        let su_off = format_self_update(&offline_snap, "2.1.3");
+        assert!(!su_off.available);
+        assert_eq!(su_off.badge, "v2.1.3 LOCAL");
+        assert_eq!(su_off.btn_text, "CHECK & SYNC");
+
+        let routed = std::cell::RefCell::new(Vec::new());
+        dispatch_self_update_action(
+            syspilot_core::InstallOrigin::GitClone,
+            |_, _| routed.borrow_mut().push("term"),
+            |_, _| routed.borrow_mut().push("post"),
+        );
+        dispatch_self_update_action(
+            syspilot_core::InstallOrigin::Pacman,
+            |_, _| routed.borrow_mut().push("term"),
+            |_, _| routed.borrow_mut().push("post"),
+        );
+        dispatch_self_update_action(
+            syspilot_core::InstallOrigin::Standalone,
+            |_, _| routed.borrow_mut().push("term"),
+            |_, _| routed.borrow_mut().push("post"),
+        );
+        assert_eq!(*routed.borrow(), vec!["post", "term", "term"]);
+        assert_eq!(
+            cached_detect_install_origin(),
+            syspilot_core::InstallOrigin::GitClone
+        );
 
         // format_orphans_row
         let (st, rgb, det) = format_orphans_row();

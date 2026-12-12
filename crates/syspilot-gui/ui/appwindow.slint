@@ -158,11 +158,12 @@ export component AppWindow inherits Window {
     in property <bool> copilot_running: false;
 
     // Self-Update & GitHub Sync Properties
+    in property <string> app_version_label: "v2.1.14";
     in property <bool> has_app_update: false;
     in property <string> app_update_badge: "v2.1.0 AVAILABLE";
     in property <string> self_update_title: "SysPilot Suite Self-Update & GitHub Sync";
     in property <string> self_update_desc: "Synchronizes the SysPilot suite with the latest upstream GitHub release and performs atomic rebuild.";
-    in property <string> self_update_btn_text: "Check & Update Suite";
+    in property <string> self_update_btn_text: "CHECK & SYNC";
 
     // Dynamic LCARS Respiration Pulse: Calm sleep breathing when nominal, faster when alert
     property <duration> pulse-period: (root.overall_status == "ACTION_REQUIRED") ? 1000ms : ((root.overall_status == "PRE_FLIGHT_ATTENTION") ? 1800ms : 2800ms);
@@ -344,42 +345,50 @@ export component AppWindow inherits Window {
                 clicked => { root.refresh_clicked(); }
             }
 
-            // Pasek Pomocniczy 1
+            // Pasek Pomocniczy 1 (Installed Suite Version)
             Rectangle {
                 width: 128px;
                 height: 16px;
                 background: #3d240c;
                 HorizontalLayout {
                     padding-left: 8px;
+                    padding-right: 8px;
                     alignment: start;
                     Text {
                         height: 100%;
-                        text: "441-9886";
-                        color: #aaaaaa;
+                        text: "SUITE " + root.app_version_label;
+                        color: #f8fafc;
                         font-size: 10px;
                         font-family: "Antonio";
                         font-weight: 700;
                         vertical-alignment: center;
+                        overflow: elide;
                     }
                 }
             }
 
-            // Pasek Pomocniczy 2
+            // Pasek Pomocniczy 2 (Upstream Update Indicator in LCARS)
             Rectangle {
                 width: 128px;
                 height: 16px;
-                background: #2e1633;
+                background: root.has_app_update ? Theme.enterprise-lilac : #2e1633;
+                if (root.has_app_update) : TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.active-tab = 1; root.tab_changed(1); }
+                }
                 HorizontalLayout {
                     padding-left: 8px;
+                    padding-right: 8px;
                     alignment: start;
                     Text {
                         height: 100%;
-                        text: "02-65459";
-                        color: #aaaaaa;
+                        text: root.has_app_update ? root.app_update_badge : "02-65459";
+                        color: root.has_app_update ? #000000 : #aaaaaa;
                         font-size: 10px;
                         font-family: "Antonio";
-                        font-weight: 700;
+                        font-weight: root.has_app_update ? 800 : 700;
                         vertical-alignment: center;
+                        overflow: elide;
                     }
                 }
             }
@@ -818,7 +827,7 @@ export component AppWindow inherits Window {
                             code: "08 // UPDATE";
                             title: root.self_update_title;
                             description: root.self_update_desc;
-                            action-text: "UPDATE SUITE";
+                            action-text: root.self_update_btn_text;
                             accent-color: Theme.okuda-peach;
                             action-color: Theme.okuda-peach;
                             clicked => { root.run_self_update_clicked(); }
@@ -1063,6 +1072,28 @@ export component AppWindow inherits Window {
                                 font-weight: 800;
                                 letter-spacing: 1px;
                                 vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                height: 24px;
+                                vertical-stretch: 0;
+                                background: Theme.surface;
+                                border-color: Theme.border-subtle;
+                                border-width: 1px;
+                                border-radius: Theme.radius-sm;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    alignment: center;
+                                    Text {
+                                        height: 100%;
+                                        text: root.app_version_label;
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
                             }
 
                             StatusBadge {

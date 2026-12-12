@@ -1920,6 +1920,116 @@ fn test_release_install_origin_and_upstream_fetch_hermetic() {
     assert_eq!(crate::exec::spawn_count(), 0);
     assert_eq!(detect_install_origin(), InstallOrigin::GitClone);
 
+    // 4b. Precedence + source_repo + bounded read_cached_release
+    let source_rig = MockRig::empty();
+    std::fs::create_dir_all(source_rig.sub("/var/lib/pacman/local/syspilot-2.1.14-1")).unwrap();
+    source_rig.write("/usr/bin/syspilot", b"#!/bin/sh\n");
+    let local_exe = source_rig.sub("/home/user/.local/bin/syspilot-gui");
+    std::fs::create_dir_all(local_exe.parent().unwrap()).unwrap();
+    let st_tmp = tempfile::TempDir::new().unwrap();
+    let sp_state = st_tmp.path().join("syspilot");
+    std::fs::create_dir_all(&sp_state).unwrap();
+    assert_eq!(
+        crate::release::detect_install_origin_with_state_at(
+            source_rig.root(),
+            Some(st_tmp.path()),
+            Some(&local_exe),
+            None,
+        ),
+        InstallOrigin::Standalone
+    );
+    let cloned_repo = st_tmp.path().join("cloned_repo");
+    std::fs::create_dir_all(cloned_repo.join(".git")).unwrap();
+    std::fs::write(
+        sp_state.join("source_repo"),
+        format!("{}\n", cloned_repo.display()),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::release::detect_install_origin_with_state_at(
+            source_rig.root(),
+            Some(st_tmp.path()),
+            Some(&local_exe),
+            None,
+        ),
+        InstallOrigin::GitClone
+    );
+    std::fs::write(sp_state.join("source_repo"), "relative/path\n").unwrap();
+    assert_eq!(
+        crate::release::detect_install_origin_with_state_at(
+            source_rig.root(),
+            Some(st_tmp.path()),
+            Some(&local_exe),
+            None,
+        ),
+        InstallOrigin::Standalone
+    );
+    // Existing absolute directory without .git must return Standalone
+    std::fs::write(
+        sp_state.join("source_repo"),
+        format!("{}\n", st_tmp.path().display()),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::release::detect_install_origin_with_state_at(
+            source_rig.root(),
+            Some(st_tmp.path()),
+            Some(&local_exe),
+            None,
+        ),
+        InstallOrigin::Standalone
+    );
+    // Exact MAX_SOURCE_REPO_BYTES vs MAX_SOURCE_REPO_BYTES + 1
+    let mut exact_repo = format!("{}\n", cloned_repo.display()).into_bytes();
+    exact_repo.resize(crate::release::MAX_SOURCE_REPO_BYTES, b' ');
+    std::fs::write(sp_state.join("source_repo"), &exact_repo).unwrap();
+    assert_eq!(
+        crate::release::detect_install_origin_with_state_at(
+            source_rig.root(),
+            Some(st_tmp.path()),
+            Some(&local_exe),
+            None,
+        ),
+        InstallOrigin::GitClone
+    );
+    let mut over_repo = exact_repo;
+    over_repo.push(b' ');
+    std::fs::write(sp_state.join("source_repo"), &over_repo).unwrap();
+    assert_eq!(
+        crate::release::detect_install_origin_with_state_at(
+            source_rig.root(),
+            Some(st_tmp.path()),
+            Some(&local_exe),
+            None,
+        ),
+        InstallOrigin::Standalone
+    );
+    // Symlink source_repo must be rejected by open_regular_nofollow
+    let repo_target = st_tmp.path().join("real_source_repo");
+    std::fs::write(&repo_target, format!("{}\n", cloned_repo.display())).unwrap();
+    std::fs::remove_file(sp_state.join("source_repo")).unwrap();
+    std::os::unix::fs::symlink(&repo_target, sp_state.join("source_repo")).unwrap();
+    assert_eq!(
+        crate::release::detect_install_origin_with_state_at(
+            source_rig.root(),
+            Some(st_tmp.path()),
+            Some(&local_exe),
+            None,
+        ),
+        InstallOrigin::Standalone
+    );
+    let exact_path = st_tmp.path().join("exact_release.json");
+    let over_path = st_tmp.path().join("over_release.json");
+    let base_json = br#"{"timestamp":100,"release":{"tag_name":"v2.1.14"}}"#;
+    let mut exact_bytes = base_json.to_vec();
+    exact_bytes.resize(crate::release::MAX_RELEASE_BYTES, b' ');
+    let mut over_bytes = base_json.to_vec();
+    over_bytes.resize(crate::release::MAX_RELEASE_BYTES + 1, b' ');
+    std::fs::write(&exact_path, exact_bytes).unwrap();
+    std::fs::write(&over_path, over_bytes).unwrap();
+    assert!(read_cached_release(&exact_path).is_some());
+    assert!(read_cached_release(&over_path).is_none());
+
     // 5. Hermetic file:// test for fetch_latest_github_release and check_upstream_release
     let tmp_dir = tempfile::TempDir::new().unwrap();
     let cache_file = tmp_dir.path().join("github_release.json");
@@ -1963,6 +2073,19 @@ fn test_release_install_origin_and_upstream_fetch_hermetic() {
     // force_refresh = true must bypass fresh cache and fetch v2.6.0
     let forced = check_upstream_release(true).await.unwrap();
     assert_eq!(forced.tag_name, "v2.6.0");
+
+    // Exact MAX_RELEASE_BYTES vs MAX_RELEASE_BYTES + 1 on fetch_latest_github_release
+    let mut exact_feed =
+        br#"{"tag_name":"v2.7.0","html_url":"https://example.com/v2.7.0","published_at":"2026-11-08T02:00:00Z"}"#.to_vec();
+    exact_feed.resize(crate::release::MAX_RELEASE_BYTES, b' ');
+    std::fs::write(&feed_file, &exact_feed).unwrap();
+    assert_eq!(
+        fetch_latest_github_release().await.unwrap().tag_name,
+        "v2.7.0"
+    );
+    exact_feed.push(b' ');
+    std::fs::write(&feed_file, &exact_feed).unwrap();
+    assert!(fetch_latest_github_release().await.is_err());
 
     // Missing upstream file must return Err from fetch_latest_github_release and fall back to cache
     let missing_url = format!("file://{}/nonexistent.json", tmp_dir.path().display());
@@ -2367,6 +2490,7 @@ fn test_firmware_cache_probe_and_triage_bypass() {
         assert_eq!(calls(), 1);
         let bypass = TriageOptions {
             bypass_firmware_cache: true,
+            ..Default::default()
         };
         let _ = run_triage_with_options(true, false, bypass).await.unwrap();
         assert_eq!(calls(), 2);

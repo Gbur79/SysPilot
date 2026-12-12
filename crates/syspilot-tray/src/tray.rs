@@ -63,7 +63,28 @@ impl SysPilotTray {
             )
         }
     }
+}
 
+pub fn resolve_tray_app_versions_with<'a>(
+    snapshot: &'a SystemSnapshot,
+    running_version: &'a str,
+) -> (&'a str, Option<&'a str>) {
+    let latest = snapshot
+        .app_latest_version
+        .trim()
+        .trim_start_matches(['v', 'V']);
+    let available = if snapshot.app_update_available
+        && !latest.is_empty()
+        && syspilot_core::is_newer_version(running_version, latest)
+    {
+        Some(latest)
+    } else {
+        None
+    };
+    (running_version, available)
+}
+
+impl SysPilotTray {
     #[allow(clippy::field_reassign_with_default)]
     fn action_gui(&self, label: &str) -> MenuItem<Self> {
         use ksni::menu::StandardItem;
@@ -237,6 +258,14 @@ impl Tray for SysPilotTray {
                 self.snapshot.effective_status(),
                 anomalies.len()
             )
+        } else if let (_, Some(latest)) =
+            resolve_tray_app_versions_with(&self.snapshot, env!("CARGO_PKG_VERSION"))
+        {
+            format!(
+                "SysPilot v{} — Update v{} available",
+                env!("CARGO_PKG_VERSION"),
+                latest
+            )
         } else {
             format!("SysPilot — Status: {}", self.snapshot.effective_status())
         };
@@ -281,6 +310,13 @@ impl Tray for SysPilotTray {
         let remaining = anomalies.len().saturating_sub(3);
         if remaining > 0 {
             description.push_str(&format!("\nAlerts: +{remaining} more (open Dashboard)"));
+        }
+        let (app_ver, app_latest) =
+            resolve_tray_app_versions_with(&self.snapshot, env!("CARGO_PKG_VERSION"));
+        if let Some(latest) = app_latest {
+            description.push_str(&format!("\nSysPilot: v{app_ver} (v{latest} available)"));
+        } else {
+            description.push_str(&format!("\nSysPilot: v{app_ver}"));
         }
 
         ToolTip {
@@ -361,10 +397,12 @@ impl Tray for SysPilotTray {
             }
         });
 
-        vec![
+        let (app_ver, app_latest) =
+            resolve_tray_app_versions_with(&self.snapshot, env!("CARGO_PKG_VERSION"));
+        let mut items = vec![
             header_item.into(),
             MenuItem::Separator,
-            self.action_gui("✈ Open SysPilot Dashboard"),
+            self.action_gui(&format!("✈ Open SysPilot Dashboard (v{app_ver})")),
             self.action("🔍 Full System Diagnostic", &["-a"], "SysPilot Audit"),
             self.action("⚡ Guarded System Upgrade", &["-u"], "Guarded Upgrade"),
             self.action(
@@ -372,8 +410,16 @@ impl Tray for SysPilotTray {
                 &["--copilot-shell"],
                 "SysPilot AI Copilot",
             ),
-            MenuItem::Separator,
-            exit_item.into(),
-        ]
+        ];
+        if let Some(latest) = app_latest {
+            items.push(self.action(
+                &format!("🚀 Update SysPilot (v{app_ver} -> v{latest})"),
+                &["--self-update"],
+                "SysPilot Suite Self-Update",
+            ));
+        }
+        items.push(MenuItem::Separator);
+        items.push(exit_item.into());
+        items
     }
 }

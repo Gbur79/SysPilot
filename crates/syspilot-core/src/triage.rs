@@ -809,6 +809,7 @@ pub async fn resolve_sys_health_with_previous_boot_at(state_dir: &Path, root: &P
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TriageOptions {
     pub bypass_firmware_cache: bool,
+    pub force_release_refresh: bool,
 }
 
 pub async fn run_triage(check_pkgs: bool, gamemode_active: bool) -> Result<StatusJson, String> {
@@ -911,7 +912,7 @@ pub async fn run_triage_with_options(
         check_host_firewall(),
         crate::mirrors::check_mirrors(skip_slow_probes),
         resolve_sys_health_with_previous_boot_at(&triage_state, &triage_root),
-        crate::release::check_upstream_release(false),
+        crate::release::check_upstream_release(options.force_release_refresh),
     );
 
     let orphans = orphans_res.unwrap_or_else(|err| {

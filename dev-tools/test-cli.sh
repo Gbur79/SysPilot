@@ -781,6 +781,50 @@ PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYS
 rc_bi_disabled_fail=$?
 set -e
 (( rc_bi_disabled_fail != 0 )) || fail "build-and-install disabled --start must fail-closed when systemctl start fails"
+
+# Case 5: --release-only skips clippy/test and records .git source_repo
+mkdir -p "$td/repo/.git"
+: > "$td/cargo.log"
+cat > "$td/mock-bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$SYSPILOT_MOCK_CARGO_LOG"
+if [[ "${1:-}" == "build" ]]; then
+    mkdir -p target/release
+    for b in syspilot syspilot-tray syspilot-gui; do
+        printf '#!/usr/bin/env bash\nexit 0\n' > "target/release/$b"
+        chmod +x "target/release/$b"
+    done
+fi
+exit 0
+EOF
+chmod +x "$td/mock-bin/cargo"
+SYSPILOT_MOCK_CARGO_LOG="$td/cargo.log" PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 "$td/repo/dev-tools/build-and-install.sh" --release-only >/dev/null || fail "build-and-install --release-only failed"
+if grep -qE -- "^(clippy|test)\b" "$td/cargo.log"; then
+    fail "--release-only must skip clippy and test"
+fi
+[[ "$(cat "$td/state/syspilot/source_repo")" == "$td/repo" ]] || fail "source_repo mismatch"
+
+# Case 6: bin/syspilot is_newer_version edge cases + source_repo --self-update
+bash -Eeuo pipefail -c '
+    source <(sed -n "/^is_newer_version()/,/^}/p" "'"$project_root"'/bin/syspilot")
+    is_newer_version "2.1.14" "v2.1.15-rc1" || exit 1
+    ! is_newer_version "2.1.14" "v2.1.14-rc1" || exit 1
+    is_newer_version "2026.07.1" "2026.08.1" || exit 1
+    ! is_newer_version "2026.09.1" "2026.08.1" || exit 1
+' || fail "is_newer_version edge-case check failed"
+
+# Standalone fallback when no .git and no source_repo
+mkdir -p "$td/real-lib/syspilot/bin" "$td/empty-state/syspilot"
+cp "$project_root/bin/syspilot" "$td/real-lib/syspilot/bin/syspilot"
+chmod +x "$td/real-lib/syspilot/bin/syspilot"
+std_out=$(HOME="$td/home" XDG_STATE_HOME="$td/empty-state" PATH="$td/mock-bin:/usr/bin:/bin" "$td/real-lib/syspilot/bin/syspilot" --self-update 2>&1) || fail "standalone --self-update failed"
+[[ "$std_out" == *"standalone binary detected"* ]] || fail "expected standalone message, got: $std_out"
+
+# source_repo pointing to non-git directory must fail-closed to standalone
+printf '%s\n' "$td/not-a-git-repo" > "$td/empty-state/syspilot/source_repo"
+mkdir -p "$td/not-a-git-repo"
+std_bad=$(HOME="$td/home" XDG_STATE_HOME="$td/empty-state" PATH="$td/mock-bin:/usr/bin:/bin" "$td/real-lib/syspilot/bin/syspilot" --self-update 2>&1) || fail "bad source_repo --self-update failed"
+[[ "$std_bad" == *"standalone binary detected"* ]] || fail "invalid source_repo must fall back to standalone, got: $std_bad"
 pass_step
 
 # -----------------------------------------------------------------------------

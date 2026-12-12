@@ -1977,6 +1977,75 @@ fn test_tray_tooltip_prioritizes_gpu_and_pcie_anomalies() {
 }
 
 #[test]
+fn test_tray_displays_installed_version_and_app_update_banner() {
+    use crate::tray::{SysPilotTray, resolve_tray_app_versions_with};
+    use ksni::{MenuItem, Tray};
+
+    let base = SystemSnapshot {
+        status: "FLIGHT_READY".into(),
+        cache_stale: false,
+        ..Default::default()
+    };
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let tray_cur = SysPilotTray::new(base, SentinelStatus::default(), None, false, None, tx);
+    assert_eq!(tray_cur.tool_tip().title, "SysPilot — Status: FLIGHT_READY");
+    assert!(
+        tray_cur
+            .tool_tip()
+            .description
+            .contains(&format!("SysPilot: v{}", env!("CARGO_PKG_VERSION")))
+    );
+    assert_eq!(tray_cur.menu().len(), 8);
+
+    let upd_snap = SystemSnapshot {
+        status: "FLIGHT_READY".into(),
+        cache_stale: false,
+        app_update_available: true,
+        app_latest_version: "99.0.0".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_tray_app_versions_with(&upd_snap, "2.1.14"),
+        ("2.1.14", Some("99.0.0"))
+    );
+    assert_eq!(
+        resolve_tray_app_versions_with(&upd_snap, "99.0.0"),
+        ("99.0.0", None)
+    );
+    let upd_v_prefix = SystemSnapshot {
+        app_update_available: true,
+        app_latest_version: " v99.0.0 ".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_tray_app_versions_with(&upd_v_prefix, "2.1.14"),
+        ("2.1.14", Some("99.0.0"))
+    );
+    let (tx2, _rx2) = tokio::sync::mpsc::channel(1);
+    let tray_upd = SysPilotTray::new(upd_snap, SentinelStatus::default(), None, false, None, tx2);
+    assert!(
+        tray_upd
+            .tool_tip()
+            .title
+            .contains("Update v99.0.0 available")
+    );
+    assert!(
+        tray_upd
+            .tool_tip()
+            .description
+            .contains("v99.0.0 available")
+    );
+    let upd_menu = tray_upd.menu();
+    assert_eq!(upd_menu.len(), 9);
+    if let MenuItem::Standard(ref item) = upd_menu[6] {
+        assert!(item.label.contains("Update SysPilot"));
+        assert!(item.label.contains("99.0.0"));
+    } else {
+        panic!("Expected Update SysPilot menu item");
+    }
+}
+
+#[test]
 fn next_pkg_retry_delay_covers_states_and_busy_storm_cap() {
     use syspilot_core::UpdateCheckState;
 

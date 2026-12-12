@@ -7,10 +7,32 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::timeout;
 
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "Gbur79/SysPilot";
 pub const RELEASE_CACHE_TTL_SECS: u64 = 86_400;
 pub const RELEASE_FETCH_TIMEOUT_SECS: u64 = 4;
+pub const RELEASE_WAIT_TIMEOUT_SECS: u64 = 5;
+pub const MAX_RELEASE_BYTES: usize = 262_144;
+pub const MAX_SOURCE_REPO_BYTES: usize = 4_096;
+
+fn open_regular_nofollow(path: &Path) -> Option<std::fs::File> {
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(file)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -89,8 +111,13 @@ pub fn get_release_cache_path() -> PathBuf {
 }
 
 pub fn read_cached_release(cache_path: &Path) -> Option<CachedReleaseInfo> {
-    let data = std::fs::read_to_string(cache_path).ok()?;
-    serde_json::from_str(&data).ok()
+    let file = open_regular_nofollow(cache_path)?;
+    let mut bytes = Vec::new();
+    file.take(262_145).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > MAX_RELEASE_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 pub fn write_cached_release(cache_path: &Path, info: &CachedReleaseInfo) -> std::io::Result<()> {
@@ -104,9 +131,25 @@ pub fn write_cached_release(cache_path: &Path, info: &CachedReleaseInfo) -> std:
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(12345);
-    let tmp_path = cache_path.with_extension(format!("tmp.{}", rand_suffix));
-    std::fs::write(&tmp_path, json_bytes)?;
-    std::fs::rename(&tmp_path, cache_path)?;
+    let pid = std::process::id();
+    let tmp_path = cache_path.with_extension(format!("tmp.{pid}.{rand_suffix}"));
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    if let Err(err) = tmp_file
+        .write_all(&json_bytes)
+        .and_then(|()| tmp_file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp_file);
+    if let Err(err) = std::fs::rename(&tmp_path, cache_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -125,6 +168,7 @@ pub async fn fetch_latest_github_release() -> Result<GitHubRelease, String> {
             format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
         }
     };
+    let user_agent = format!("User-Agent: SysPilot-Updater/{CURRENT_VERSION}");
     let mut cmd = crate::exec::new_tokio_command("curl");
     cmd.args([
         "-sS",
@@ -132,7 +176,9 @@ pub async fn fetch_latest_github_release() -> Result<GitHubRelease, String> {
         "--max-time",
         &RELEASE_FETCH_TIMEOUT_SECS.to_string(),
         "-H",
-        "User-Agent: SysPilot-Updater",
+        "Accept: application/vnd.github+json",
+        "-H",
+        &user_agent,
         &url,
     ])
     .stdin(Stdio::null())
@@ -144,7 +190,7 @@ pub async fn fetch_latest_github_release() -> Result<GitHubRelease, String> {
         .spawn()
         .map_err(|e| format!("failed to spawn curl: {e}"))?;
     let output = match timeout(
-        Duration::from_secs(RELEASE_FETCH_TIMEOUT_SECS),
+        Duration::from_secs(RELEASE_WAIT_TIMEOUT_SECS),
         child.wait_with_output(),
     )
     .await
@@ -152,7 +198,7 @@ pub async fn fetch_latest_github_release() -> Result<GitHubRelease, String> {
         Ok(res) => res.map_err(|e| format!("curl wait failed: {e}"))?,
         Err(_) => {
             return Err(format!(
-                "fetch timed out after {RELEASE_FETCH_TIMEOUT_SECS}s"
+                "fetch timed out after {RELEASE_WAIT_TIMEOUT_SECS}s"
             ));
         }
     };
@@ -163,6 +209,12 @@ pub async fn fetch_latest_github_release() -> Result<GitHubRelease, String> {
             "curl error (exit {}): {}",
             output.status.code().unwrap_or(-1),
             err_msg.trim()
+        ));
+    }
+
+    if output.stdout.len() > MAX_RELEASE_BYTES {
+        return Err(format!(
+            "GitHub release payload exceeded {MAX_RELEASE_BYTES} bytes"
         ));
     }
 
@@ -222,26 +274,65 @@ fn has_git_ancestor(start: &Path) -> bool {
     start.ancestors().any(|dir| dir.join(".git").exists())
 }
 
+fn has_valid_source_repo(state_dir: Option<&Path>) -> bool {
+    let Some(base) = state_dir else {
+        return false;
+    };
+    let repo_file = base.join("syspilot/source_repo");
+    let Some(file) = open_regular_nofollow(&repo_file) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(4_097).read_to_end(&mut bytes).is_err() || bytes.len() > MAX_SOURCE_REPO_BYTES {
+        return false;
+    }
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let line = raw.lines().next().map(str::trim).unwrap_or("");
+    let repo_path = Path::new(line);
+    repo_path.is_absolute() && repo_path.join(".git").exists()
+}
+
+pub fn detect_install_origin_with_state_at(
+    root: &Path,
+    state_dir: Option<&Path>,
+    exe_override: Option<&Path>,
+    cwd_override: Option<&Path>,
+) -> InstallOrigin {
+    if let Some(exe) = exe_override {
+        if exe.starts_with("/usr/bin") && has_pacman_syspilot_entry(root) {
+            return InstallOrigin::Pacman;
+        }
+        if has_git_ancestor(exe) || has_valid_source_repo(state_dir) {
+            return InstallOrigin::GitClone;
+        }
+        if cwd_override.is_some_and(has_git_ancestor) {
+            return InstallOrigin::GitClone;
+        }
+        return InstallOrigin::Standalone;
+    }
+    if has_pacman_syspilot_entry(root)
+        && crate::sys_root::sub_path(root, "/usr/bin/syspilot").exists()
+    {
+        return InstallOrigin::Pacman;
+    }
+    if has_valid_source_repo(state_dir) || cwd_override.is_some_and(has_git_ancestor) {
+        return InstallOrigin::GitClone;
+    }
+    InstallOrigin::Standalone
+}
+
 pub fn detect_install_origin_at(
     root: &Path,
     exe_override: Option<&Path>,
     cwd_override: Option<&Path>,
 ) -> InstallOrigin {
-    let usr_bin_exists = crate::sys_root::sub_path(root, "/usr/bin/syspilot").exists()
-        || exe_override.is_some_and(|p| p.starts_with("/usr/bin"));
-    if has_pacman_syspilot_entry(root) && usr_bin_exists {
-        return InstallOrigin::Pacman;
-    }
-
-    if exe_override.is_some_and(has_git_ancestor) || cwd_override.is_some_and(has_git_ancestor) {
-        return InstallOrigin::GitClone;
-    }
-
-    InstallOrigin::Standalone
+    detect_install_origin_with_state_at(root, None, exe_override, cwd_override)
 }
 
 pub fn detect_install_origin() -> InstallOrigin {
     let exe = std::env::current_exe().ok();
-    let cwd = std::env::current_dir().ok();
-    detect_install_origin_at(Path::new("/"), exe.as_deref(), cwd.as_deref())
+    let state = state_base();
+    detect_install_origin_with_state_at(Path::new("/"), Some(&state), exe.as_deref(), None)
 }

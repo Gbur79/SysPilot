@@ -437,7 +437,7 @@ pub struct SystemSnapshot {
     pub firmware_updates: u32,
     pub firewall_active: bool,
     pub app_update_available: bool,
-    pub app_current_version: String,
+    pub app_current_version: String, // syspilot-lint:allow-unconsumed (UI/tray use running env!("CARGO_PKG_VERSION"))
     pub app_latest_version: String,
     pub app_release_url: String, // syspilot-lint:allow-unconsumed (release metadata field)
     pub mirrors: Option<SysHealthMirrors>,

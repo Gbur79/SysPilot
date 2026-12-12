@@ -352,8 +352,8 @@ is_newer_version() {
     up=${up#v}; up=${up#V}
 
     local -a c_parts u_parts
-    IFS='.-_' read -ra c_parts <<< "$curr"
-    IFS='.-_' read -ra u_parts <<< "$up"
+    IFS='.' read -ra c_parts <<< "$curr"
+    IFS='.' read -ra u_parts <<< "$up"
 
     local max_len=${#c_parts[@]}
     (( ${#u_parts[@]} > max_len )) && max_len=${#u_parts[@]}
@@ -362,52 +362,107 @@ is_newer_version() {
     for (( i=0; i<max_len; i++ )); do
         c=${c_parts[i]:-0}
         u=${u_parts[i]:-0}
-        (( u > c )) && return 0
-        (( u < c )) && return 1
+        c=${c%%[!0-9]*}
+        u=${u%%[!0-9]*}
+        c=${c:-0}
+        u=${u:-0}
+        (( 10#$u > 10#$c )) && return 0
+        (( 10#$u < 10#$c )) && return 1
     done
+    return 1
+}
+
+resolve_source_repo() {
+    if [[ -d "$PROJECT_ROOT/.git" ]]; then
+        printf '%s\n' "$PROJECT_ROOT"
+        return 0
+    fi
+    local repo_file="$STATE_HOME/syspilot/source_repo"
+    if [[ -f "$repo_file" && ! -L "$repo_file" && -r "$repo_file" ]]; then
+        local repo_path=""
+        IFS= read -r repo_path < "$repo_file" || true
+        repo_path=${repo_path%/}
+        if [[ -n "$repo_path" && "$repo_path" == /* && -d "$repo_path/.git" ]]; then
+            printf '%s\n' "$repo_path"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+pacman_owner_pkg() {
+    if have pacman && pacman -Qo "$SCRIPT_SOURCE" >/dev/null 2>&1; then
+        pacman -Qqo "$SCRIPT_SOURCE" 2>/dev/null || echo "syspilot"
+        return 0
+    fi
     return 1
 }
 
 check_update() {
     printf 'Checking latest SysPilot release on GitHub...\n'
-    local release_json=""
+    local release_json="" from_cache=0
     if have curl; then
-        release_json=$(curl -sS --fail --max-time 4 -H "User-Agent: SysPilot-Updater" "https://api.github.com/repos/Gbur79/SysPilot/releases/latest" 2>/dev/null || true)
+        release_json=$(curl -sS --fail --max-time 4 -H "Accept: application/vnd.github+json" -H "User-Agent: SysPilot-Updater/${VERSION}" "https://api.github.com/repos/Gbur79/SysPilot/releases/latest" 2>/dev/null || true)
     fi
 
     local upstream_tag=""
     if [[ -n "$release_json" ]] && have jq; then
-        upstream_tag=$(echo "$release_json" | jq -r '.tag_name // empty' 2>/dev/null || true)
+        upstream_tag=$(printf '%s\n' "$release_json" | jq -r '.tag_name // empty' 2>/dev/null || true)
     fi
 
     if [[ -z "$upstream_tag" ]]; then
         local cache_file="$STATE_HOME/syspilot/github_release.json"
-        if [[ -f "$cache_file" ]] && have jq; then
+        if [[ -f "$cache_file" && ! -L "$cache_file" && -r "$cache_file" ]] && have jq; then
             upstream_tag=$(jq -r '.release.tag_name // empty' "$cache_file" 2>/dev/null || true)
+            [[ -n "$upstream_tag" ]] && from_cache=1
         fi
     fi
 
+    local pkg_owner="" origin_label="standalone"
+    if pkg_owner=$(pacman_owner_pkg); then
+        origin_label="pacman ($pkg_owner)"
+    elif resolve_source_repo >/dev/null 2>&1; then
+        origin_label="git-clone"
+    fi
+
     local upstream_clean="${upstream_tag#v}"
+    upstream_clean="${upstream_clean#V}"
 
     if [[ -n "$upstream_clean" ]]; then
-        printf 'Current version:  %s\n' "$VERSION"
-        printf 'Upstream version: %s\n' "$upstream_tag"
+        printf 'Current version:  v%s\n' "$VERSION"
+        printf 'Install origin:   %s\n' "$origin_label"
+        if (( from_cache )); then
+            printf 'Upstream version: %s (cached)\n' "$upstream_tag"
+        else
+            printf 'Upstream version: %s\n' "$upstream_tag"
+        fi
         if is_newer_version "$VERSION" "$upstream_tag"; then
-            printf '\n🚀 Update available! Run: syspilot --self-update\n'
+            case "$origin_label" in
+                pacman*)
+                    printf '\n🚀 Update available! Run: yay -S %s  # or: paru -S %s\n' "$pkg_owner" "$pkg_owner"
+                    ;;
+                git-clone)
+                    printf '\n🚀 Update available! Run: syspilot --self-update\n'
+                    ;;
+                *)
+                    printf '\n🚀 Update available! Download from: https://github.com/Gbur79/SysPilot/releases\n'
+                    ;;
+            esac
         else
             printf '\n✔ SysPilot is up to date.\n'
         fi
     else
-        printf 'Current version: %s (upstream release check unreachable or offline)\n' "$VERSION"
+        printf 'Current version: v%s | Origin: %s (upstream release check unreachable or offline)\n' "$VERSION" "$origin_label"
     fi
 }
 
 self_update() {
     printf '=== SysPilot Suite Self-Update & GitHub Sync ===\n'
-    # 1. ALPM Dynamic Detection (pacman -Qo)
-    if have pacman && pacman -Qo "$SCRIPT_SOURCE" >/dev/null 2>&1; then
-        local pkg_owner
-        pkg_owner=$(pacman -Qo "$SCRIPT_SOURCE" 2>/dev/null | awk '{print $NF}' || echo "syspilot")
+    printf 'Installed version: v%s\n' "$VERSION"
+
+    # 1. ALPM Dynamic Detection (pacman -Qo / -Qqo)
+    local pkg_owner=""
+    if pkg_owner=$(pacman_owner_pkg); then
         printf 'SysPilot is installed via Arch Linux package management (%s).\n' "$pkg_owner"
         printf 'Direct self-update is disabled to preserve ALPM database consistency.\n'
         printf 'Please update using your AUR helper or package manager:\n'
@@ -415,49 +470,63 @@ self_update() {
         return 0
     fi
 
-    # 2. Git Clone Detection
-    if [[ -d "$PROJECT_ROOT/.git" ]]; then
-        printf 'SysPilot Git repository detected at: %s\n' "$PROJECT_ROOT"
-        cd "$PROJECT_ROOT"
+    # 2. Git Clone Detection (repo root or recorded source_repo)
+    local repo_root=""
+    if repo_root=$(resolve_source_repo); then
+        printf 'SysPilot Git repository detected at: %s\n' "$repo_root"
+        cd -- "$repo_root" || die "Cannot access git repository: $repo_root"
 
         printf 'Checking Git working tree cleanliness...\n'
-        if ! git diff-index --quiet HEAD -- 2>/dev/null; then
-            die "Working tree has uncommitted or dirty modifications. Aborting self-update."
+        git update-index -q --refresh 2>/dev/null || true
+        if [[ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+            die "Working tree has uncommitted modifications. Aborting self-update."
         fi
+
+        local pre_head post_head pull_ok=0
+        pre_head=$(git rev-parse HEAD 2>/dev/null || true)
 
         printf 'Fetching upstream tags and updates...\n'
         git fetch --tags origin || die "Failed to fetch from git origin"
 
         printf 'Fast-forwarding to upstream branch...\n'
-        git pull --ff-only origin main 2>/dev/null || git pull --ff-only origin master 2>/dev/null || git pull --ff-only || die "Fast-forward merge failed. Local branch has diverged."
-
-        printf 'Rebuilding and installing SysPilot suite...\n'
-        if [[ -x "$PROJECT_ROOT/dev-tools/build-and-install.sh" ]]; then
-            "$PROJECT_ROOT/dev-tools/build-and-install.sh"
-        elif [[ -x "$PROJECT_ROOT/build-and-install.sh" ]]; then
-            "$PROJECT_ROOT/build-and-install.sh"
+        if git rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+            git pull --ff-only && pull_ok=1
+        elif git show-ref --verify --quiet refs/remotes/origin/main; then
+            git pull --ff-only origin main && pull_ok=1
+        elif git show-ref --verify --quiet refs/remotes/origin/master; then
+            git pull --ff-only origin master && pull_ok=1
         else
-            cargo build --release --locked -p syspilot-cli -p syspilot-tray -p syspilot-gui
-            local dest_bin="${XDG_BIN_HOME:-$USER_HOME/.local/bin}"
-            install -d -m 0755 "$dest_bin"
-            local lib_bin_dir tmp_bin
-            lib_bin_dir="$(dirname -- "$(cd -- "$dest_bin" && pwd -P)")/lib/syspilot/bin"
-            install -d -m 0755 "$lib_bin_dir"
-            tmp_bin=$(mktemp --tmpdir="$dest_bin" .syspilot-tray.XXXXXX)
-            install -m 0755 -- "$PROJECT_ROOT/target/release/syspilot-tray" "$tmp_bin"
-            mv -fT -- "$tmp_bin" "$dest_bin/syspilot-tray"
-            tmp_bin=$(mktemp --tmpdir="$dest_bin" .syspilot-gui.XXXXXX)
-            install -m 0755 -- "$PROJECT_ROOT/target/release/syspilot-gui" "$tmp_bin"
-            mv -fT -- "$tmp_bin" "$dest_bin/syspilot-gui"
-            tmp_bin=$(mktemp --tmpdir="$dest_bin" .syspilot.XXXXXX)
-            install -m 0755 -- "$PROJECT_ROOT/target/release/syspilot" "$tmp_bin"
-            mv -fT -- "$tmp_bin" "$dest_bin/syspilot"
-            tmp_bin=$(mktemp --tmpdir="$lib_bin_dir" .syspilot-fallback.XXXXXX)
-            install -m 0755 -- "$PROJECT_ROOT/bin/syspilot" "$tmp_bin"
-            mv -fT -- "$tmp_bin" "$lib_bin_dir/syspilot"
+            git pull --ff-only && pull_ok=1
+        fi
+        (( pull_ok )) || die "Fast-forward merge failed. Local branch has diverged or upstream is missing."
+
+        post_head=$(git rev-parse HEAD 2>/dev/null || true)
+        local repo_ver="$VERSION"
+        if [[ -f "$repo_root/bin/syspilot" ]]; then
+            repo_ver=$(sed -n 's/^readonly VERSION="\([^"]*\)"/\1/p' "$repo_root/bin/syspilot" | head -n 1)
+            repo_ver=${repo_ver:-$VERSION}
+        fi
+        if [[ -n "$pre_head" && "$pre_head" == "$post_head" && "${SYSPILOT_FORCE_REBUILD:-0}" != "1" ]] && ! is_newer_version "$VERSION" "$repo_ver"; then
+            printf '\n✔ SysPilot is already up to date at commit %s (v%s). No rebuild needed.\n' "${post_head:0:7}" "$VERSION"
+            return 0
         fi
 
-        printf '\n✔ SysPilot suite successfully updated to latest version!\n'
+        printf 'Rebuilding and installing SysPilot release binaries...\n'
+        if [[ -x "$repo_root/dev-tools/build-and-install.sh" ]]; then
+            "$repo_root/dev-tools/build-and-install.sh" --release-only
+        elif [[ -x "$repo_root/build-and-install.sh" ]]; then
+            "$repo_root/build-and-install.sh" --release-only
+        else
+            die "dev-tools/build-and-install.sh not found in $repo_root"
+        fi
+
+        local new_ver="$VERSION"
+        if [[ -f "$repo_root/bin/syspilot" ]]; then
+            new_ver=$(sed -n 's/^readonly VERSION="\([^"]*\)"/\1/p' "$repo_root/bin/syspilot" | head -n 1)
+            new_ver=${new_ver:-$VERSION}
+        fi
+        printf '\n✔ SysPilot suite successfully updated (v%s)!\n' "$new_ver"
+        printf 'Note: If SysPilot GUI is currently open, close and reopen it to load v%s.\n' "$new_ver"
         return 0
     fi
 

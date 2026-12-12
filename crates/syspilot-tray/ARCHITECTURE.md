@@ -90,11 +90,11 @@ Po najechaniu kursorem na ikonę zasobnika generowany jest ustrukturyzowany blok
   Errors: 0 | Warnings: 0 | Reboot: no
   Cache age: 42s
   ```
-  *(Dodatkowo przy aktywnych anomaliach wyświetlane są skrócone wpisy z `build_dashboard_anomalies()` — w tym błędy GPU Xid / PCIe AER / degradacja linku PCIe — narzędzia standalone oraz ostrzeżenia mirrorlist).*
+  *(Dodatkowo przy aktywnych anomaliach wyświetlane są skrócone wpisy z `build_dashboard_anomalies()` — w tym błędy GPU Xid / PCIe AER / degradacja linku PCIe — narzędzia standalone, ostrzeżenia mirrorlist oraz linia `SysPilot: v<ver>` z opcjonalną informacją o nowej wersji).*
 
 ### 3.3. Interakcja z Użytkownikiem
 * **Lewy Klik (`activate`):** Uruchamia `terminal::spawn_detached_gui()` (`syspilot --gui`), otwierając natywny Dashboard Slint 1.19 (LCARS / Classic) z blokadą jednej instancji (`libc::flock`).
-* **Prawy Klik (Menu Kontekstowe):** Nagłówek statusu, `Open SysPilot Dashboard`, akcje diagnostyczne i utrzymaniowe CLI (`-s`, `-a`, `-u`, `-g`, `-m`, `-o`), konfiguracja `SysPilot AI Copilot` (`--copilot-shell`) oraz `Exit SysPilot` (zamykające pętlę z timeoutem `shutdown_tray_handle` = 2s).
+* **Prawy Klik (Menu Kontekstowe):** Nagłówek statusu, `Open SysPilot Dashboard (v<ver>)`, akcje diagnostyczne i utrzymaniowe CLI (`-s`, `-a`, `-u`, `-g`, `-m`, `-o`), konfiguracja `SysPilot AI Copilot` (`--copilot-shell`), warunkowa akcja `Update SysPilot` (gdy dostępna nowsza wersja upstream) oraz `Exit SysPilot` (zamykające pętlę z timeoutem `shutdown_tray_handle` = 2s).
 
 ---
 

@@ -87,7 +87,7 @@ By having the local Rust sentinel and triage engine perform 100% of the heavy li
   - Automatically escalates Rust Tray Sentinel status and tooltip when actionable security advisories are detected, paired with an interactive `[🔍 INSPECT CVE]` terminal audit.
 - **Wireless Peripheral Battery Monitoring (`syspilot-core::peripheral_power`):**
   - **Tier 1 (Zero-Config `sysfs`):** Automatically monitors wireless keyboards, mice, and gamepads exposed under `/sys/class/power_supply/*` (`scope == "Device"`, e.g. Logitech Unifying/Bolt, Bluetooth HOGP) in the Tray Sentinel tooltip and low-battery (`<= 10%`) `POD 00` / `Exception Telemetry` alerts.
-  - **Tier 2 (Isolated Razer HyperSpeed Fallback):** Polls Razer `1532:0290` control `hidraw` interface `02` (never keyboard input `00`/`01`/`03`/`04`) with advisory `flock` and Last-Known-Good offline retention (`offline (last X%)`).
+  - **Tier 2 (OpenRazer `sysfs` + Isolated Razer HyperSpeed Fallback):** Prefers OpenRazer `razerkbd` `sysfs` (`charge_level`/`charge_status`) for the keyboard slot (`0x9f`) when present, and polls Razer `1532:0290` control `hidraw` interface `02` (never keyboard input `00`/`01`/`03`/`04`) for uncovered slots (`0x1f` mouse) with advisory `flock`, explicit error diagnostics, and Last-Known-Good offline retention (`offline (last X%)`).
 - **Hardware Firmware & Peripherals Telemetry (`fwupd` / LVFS):**
   - Full visibility into firmware status for NVMe/SATA SSDs, wireless dongles (Logitech Unifying), TPMs, and motherboard UEFI.
   - **12h Clean-Only Probe Cache (`firmware_cache.json`):** Caches verified clean (`updates_count == 0`) `fwupdmgr` results in an atomic `0600`, symlink-safe sidecar under `$XDG_STATE_HOME/syspilot/` gated by host `btime` and 12h TTL (`43_200s`) to eliminate redundant cold-start D-Bus waits; bypassed unconditionally by GUI `04 REFRESH DATA` and post-task triage.
@@ -279,7 +279,7 @@ sysPilot/
 │   └── syspilot.desktop         # XDG autostart entry for background tray sentinel
 ├── packaging/
 │   ├── 65-razer-hyperspeed-uaccess.rules # Control-interface-only uaccess rule for Razer HyperSpeed hidraw
-│   ├── PKGBUILD                 # Pure Rust Arch Linux / AUR package specification (v2.1.15)
+│   ├── PKGBUILD                 # Pure Rust Arch Linux / AUR package specification (v2.1.16)
 │   └── syspilot.desktop         # Application menu desktop launcher (Exec=syspilot --gui)
 └── systemd/
     └── syspilot-tray.service    # User systemd service for 24/7 Rust Sentinel

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.16] - 2026-12-13
+
+### Fixed & Hardened / Peripheral Battery Efficiency, OpenRazer Sysfs & Zero Silent Failures (`BP-NEON-20261213-SYSPILOT-PERIPH-F1F3F4`)
+- **State-Delta Cache Writes (`crates/syspilot-core/src/peripheral_power.rs` — F1):** `refresh_peripherals_state_at()` now compares `schema_version`, `devices`, and `razer_lkg` (ignoring `updated_epoch` and `last_seen_epoch`) and skips `write_peripheral_cache_atomic()` when state is unchanged, eliminating redundant 60 s `fsync`s, GUI full-snapshot reloads, and tray D-Bus updates.
+- **OpenRazer `sysfs` Preference for Keyboard Slot (`tx 0x9f` — F3):** Added `read_openrazer_keyboard_at()` scanning `/sys/bus/hid/drivers/razerkbd/0003:<VID>:<PID>.*` (`charge_level`, `charge_status`, `device_type`, `device_serial`) with UTF-8-safe prefix matching and cross-slot serial deduplication (`KeyboardSlotMode`), avoiding `hidraw` contention with `openrazer-daemon` while keeping raw `hidraw` for uncovered slots (`tx 0x1f` mouse).
+- **Zero Silent Failures (`crates/syspilot-core/src/peripheral_power.rs` — F4):** Added `eprintln!` diagnostics on runtime-dir, `flock`, `open_hidraw_char_device`, and cache-write errors; `hidraw` open errors now emit LKG entries offline, and lock/runtime-dir failures mark retained `tier2_devices` offline/stale (`online: false, charging: false`).
+
 ## [2.1.15] - 2026-12-13
 
 ### Added / Universal Wireless Peripheral Battery Monitoring (`BP-NEON-20261213-PERIPHERAL-BATT-IMPL-R2`)

@@ -561,7 +561,7 @@ fn test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev() {
             name: "Razer Mouse".into(),
             kind: PeripheralKind::Mouse,
             percentage: Some(88),
-            charging: false,
+            charging: true,
             online: true,
             source: PeripheralSource::RazerHidraw,
             last_seen_epoch: Some(100),
@@ -578,6 +578,8 @@ fn test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev() {
         refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, false, true);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].percentage, Some(88));
+    assert!(!kept[0].online);
+    assert!(!kept[0].charging);
 }
 
 #[test]
@@ -906,4 +908,283 @@ fn test_retry_boundaries_and_non_wouldblock_flock_error() {
         std::io::ErrorKind::PermissionDenied
     );
     assert_eq!(calls_perm, 1);
+}
+
+#[test]
+fn test_f1_refresh_skips_write_when_unchanged_and_detects_state_deltas() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = TempDir::new().unwrap();
+    let ps = tmp.path().join("sys/class/power_supply/hid-kbd");
+    fs::create_dir_all(&ps).unwrap();
+    fs::write(ps.join("scope"), "Device\n").unwrap();
+    fs::write(ps.join("capacity"), "77\n").unwrap();
+    fs::write(ps.join("status"), "Discharging\n").unwrap();
+    fs::write(ps.join("type"), "Keyboard\n").unwrap();
+
+    let cache_path = tmp.path().join("run/syspilot/peripheral-battery.json");
+    let lock_path = tmp.path().join("run/syspilot/razer-hidraw.lock");
+
+    let d1 =
+        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, true, true);
+    assert_eq!(d1.len(), 1);
+    let ino1 = fs::metadata(&cache_path).unwrap().ino();
+
+    // Second refresh with identical state must NOT rewrite cache file (inode unchanged)
+    let d2 =
+        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, true, true);
+    assert_eq!(d2, d1);
+    let ino2 = fs::metadata(&cache_path).unwrap().ino();
+    assert_eq!(ino1, ino2);
+
+    // Changing capacity triggers atomic rewrite (new inode)
+    fs::write(ps.join("capacity"), "76\n").unwrap();
+    let d3 =
+        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, true, true);
+    assert_eq!(d3[0].percentage, Some(76));
+    let ino3 = fs::metadata(&cache_path).unwrap().ino();
+    assert_ne!(ino2, ino3);
+
+    // Direct unit checks on peripheral_cache_state_changed (mutation-tight)
+    let base_dev = PeripheralBattery {
+        name: "Kbd".into(),
+        kind: PeripheralKind::Keyboard,
+        percentage: Some(76),
+        charging: false,
+        online: true,
+        source: PeripheralSource::SysfsPowerSupply,
+        last_seen_epoch: Some(100),
+    };
+    let mut base_lkg = BTreeMap::new();
+    base_lkg.insert(
+        "1532:0290:tx9f".to_string(),
+        RazerLkgEntry {
+            serial: "SER1".into(),
+            name: "Kbd".into(),
+            kind: PeripheralKind::Keyboard,
+            percentage: 76,
+            last_seen_epoch: 100,
+        },
+    );
+    let prev = PeripheralBatteryCache {
+        schema_version: 1,
+        updated_epoch: 100,
+        devices: vec![base_dev.clone()],
+        tier1_devices: vec![],
+        tier2_devices: vec![],
+        razer_lkg: base_lkg.clone(),
+    };
+    assert!(peripheral_cache_state_changed(None, &prev));
+
+    let mut same_diff_epoch = prev.clone();
+    same_diff_epoch.updated_epoch = 999;
+    same_diff_epoch.devices[0].last_seen_epoch = Some(999);
+    same_diff_epoch
+        .razer_lkg
+        .get_mut("1532:0290:tx9f")
+        .unwrap()
+        .last_seen_epoch = 999;
+    assert!(!peripheral_cache_state_changed(
+        Some(&prev),
+        &same_diff_epoch
+    ));
+
+    let mut diff_schema = prev.clone();
+    diff_schema.schema_version = 2;
+    assert!(peripheral_cache_state_changed(Some(&prev), &diff_schema));
+
+    let mut diff_dev_len = prev.clone();
+    diff_dev_len.devices.push(base_dev);
+    assert!(peripheral_cache_state_changed(Some(&prev), &diff_dev_len));
+
+    let mut diff_dev_pct = prev.clone();
+    diff_dev_pct.devices[0].percentage = Some(75);
+    assert!(peripheral_cache_state_changed(Some(&prev), &diff_dev_pct));
+
+    let mut diff_lkg_len = prev.clone();
+    diff_lkg_len.razer_lkg.clear();
+    assert!(peripheral_cache_state_changed(Some(&prev), &diff_lkg_len));
+
+    let mut diff_lkg_pct = prev.clone();
+    diff_lkg_pct
+        .razer_lkg
+        .get_mut("1532:0290:tx9f")
+        .unwrap()
+        .percentage = 75;
+    assert!(peripheral_cache_state_changed(Some(&prev), &diff_lkg_pct));
+
+    let mut diff_lkg_key = prev.clone();
+    let lkg_val = diff_lkg_key.razer_lkg.remove("1532:0290:tx9f").unwrap();
+    diff_lkg_key
+        .razer_lkg
+        .insert("1532:0290:tx1f".to_string(), lkg_val);
+    assert!(peripheral_cache_state_changed(Some(&prev), &diff_lkg_key));
+}
+
+#[test]
+fn test_f3_openrazer_sysfs_keyboard_and_slot_filtering() {
+    let tmp = TempDir::new().unwrap();
+    let mut lkg = BTreeMap::new();
+
+    // Absent driver dir -> None
+    assert!(read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 500, &mut lkg).is_none());
+
+    let drv = tmp.path().join("sys/bus/hid/drivers/razerkbd");
+    let iface1 = drv.join("0003:1532:0290.0001");
+    let iface3 = drv.join("0003:1532:0290.0003");
+    let decoy_exact = drv.join("0003:1532:0290.");
+    let decoy_pid = drv.join("0003:1532:0001.0000");
+    let decoy_utf8 = drv.join("0003:1532:0290é");
+    fs::create_dir_all(&iface1).unwrap();
+    fs::create_dir_all(&iface3).unwrap();
+    fs::create_dir_all(&decoy_exact).unwrap();
+    fs::create_dir_all(&decoy_pid).unwrap();
+    fs::create_dir_all(&decoy_utf8).unwrap();
+    fs::write(drv.join("bind"), "0\n").unwrap();
+    fs::write(decoy_exact.join("charge_level"), "10\n").unwrap();
+    fs::write(decoy_pid.join("charge_level"), "10\n").unwrap();
+    fs::write(decoy_utf8.join("charge_level"), "10\n").unwrap();
+
+    // Boundary 0 -> 0%, charging=true
+    fs::write(iface3.join("charge_level"), "0\n").unwrap();
+    fs::write(iface3.join("charge_status"), "1\n").unwrap();
+    fs::write(
+        iface3.join("device_type"),
+        "Razer DeathStalker V2 Pro (Wireless)\n",
+    )
+    .unwrap();
+    fs::write(iface3.join("device_serial"), "PM2505F65600067\n").unwrap();
+    let kbd0 = read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 500, &mut lkg).unwrap();
+    assert_eq!(kbd0.percentage, Some(0));
+    assert!(kbd0.charging);
+    assert!(kbd0.online);
+    assert_eq!(kbd0.name, "Razer DeathStalker V2 Pro (Wireless)");
+    assert_eq!(lkg.get("1532:0290:tx9f").unwrap().percentage, 0);
+
+    // Boundary 254 and 255 -> 100%, charging=false, fallback name when device_type empty
+    fs::write(iface3.join("charge_level"), "254\n").unwrap();
+    fs::write(iface3.join("charge_status"), "0\n").unwrap();
+    fs::write(iface3.join("device_type"), "\n").unwrap();
+    let kbd254 = read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 501, &mut lkg).unwrap();
+    assert_eq!(kbd254.percentage, Some(100));
+    assert!(!kbd254.charging);
+    assert_eq!(kbd254.name, "Razer Keyboard");
+
+    fs::write(iface3.join("charge_level"), "255\n").unwrap();
+    fs::write(iface3.join("device_serial"), "BAD SERIAL\n").unwrap();
+    let kbd255 = read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 502, &mut lkg).unwrap();
+    assert_eq!(kbd255.percentage, Some(100));
+    assert_eq!(lkg.get("1532:0290:tx9f").unwrap().serial, "PM2505F65600067");
+
+    // Garbage charge_level (>255 or non-numeric) -> None
+    fs::write(iface3.join("charge_level"), "256\n").unwrap();
+    assert!(read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 503, &mut lkg).is_none());
+    fs::write(iface3.join("charge_level"), "abc\n").unwrap();
+    assert!(read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 504, &mut lkg).is_none());
+
+    // Selected transport probe with CoveredByOpenRazer skips tx 0x9f and only queries 0x1f
+    let mut tr = MockTransport::new(vec![
+        Ok(make_razer_resp(0x02, 0x1f, 0x16, 0x00, 0x82, b"MOUSE1")),
+        Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x80, &[0x00, 0xff])),
+        Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x84, &[0x00, 0x00])),
+    ]);
+    let devs = probe_razer_slots_with_transport_selected(
+        &mut tr,
+        0x1532,
+        0x0290,
+        600,
+        Duration::ZERO,
+        &mut lkg,
+        KeyboardSlotMode::CoveredByOpenRazer(Some("PM2505F65600067")),
+    );
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0].kind, PeripheralKind::Mouse);
+    assert_eq!(devs[0].percentage, Some(100));
+    assert!(tr.requests.iter().all(|r| r[1] == 0x1f));
+
+    // Cross-slot duplicate serial from 0x1f matching OpenRazer keyboard serial is deduplicated
+    let mut tr_dup = MockTransport::new(vec![Ok(make_razer_resp(
+        0x02,
+        0x1f,
+        0x16,
+        0x00,
+        0x82,
+        b"PM2505F65600067",
+    ))]);
+    let devs_dup = probe_razer_slots_with_transport_selected(
+        &mut tr_dup,
+        0x1532,
+        0x0290,
+        601,
+        Duration::ZERO,
+        &mut lkg,
+        KeyboardSlotMode::CoveredByOpenRazer(Some("PM2505F65600067")),
+    );
+    assert!(devs_dup.is_empty());
+}
+
+#[test]
+fn test_f4_hidraw_open_error_emits_lkg_offline_with_and_without_openrazer() {
+    let tmp = TempDir::new().unwrap();
+    let usb_iface = tmp.path().join("sys/devices/pci0/usb2/2-6/2-6:1.2");
+    let hid_dev = usb_iface.join("0003:1532:0290.0003");
+    let hidraw_cls = tmp.path().join("sys/class/hidraw/hidraw2");
+    let dev_dir = tmp.path().join("dev");
+    fs::create_dir_all(&hid_dev).unwrap();
+    fs::create_dir_all(&hidraw_cls).unwrap();
+    fs::create_dir_all(&dev_dir).unwrap();
+    fs::write(usb_iface.join("bInterfaceNumber"), "02\n").unwrap();
+    fs::write(usb_iface.join("bInterfaceProtocol"), "02\n").unwrap();
+    fs::write(hid_dev.join("uevent"), "HID_ID=0003:00001532:00000290\n").unwrap();
+    symlink(&hid_dev, hidraw_cls.join("device")).unwrap();
+    // Non-char regular file at /dev/hidraw2 triggers open_hidraw_char_device error
+    fs::write(dev_dir.join("hidraw2"), b"not-char").unwrap();
+
+    let lock_path = tmp.path().join("run/razer.lock");
+    let mut lkg = BTreeMap::new();
+    lkg.insert(
+        "1532:0290:tx9f".to_string(),
+        RazerLkgEntry {
+            serial: "KBD1".into(),
+            name: "Razer Keyboard".into(),
+            kind: PeripheralKind::Keyboard,
+            percentage: 55,
+            last_seen_epoch: 100,
+        },
+    );
+    lkg.insert(
+        "1532:0290:tx1f".to_string(),
+        RazerLkgEntry {
+            serial: "MSE1".into(),
+            name: "Razer Mouse".into(),
+            kind: PeripheralKind::Mouse,
+            percentage: 80,
+            last_seen_epoch: 100,
+        },
+    );
+
+    // Without OpenRazer sysfs: both LKG entries emitted offline
+    let res_no_or =
+        probe_razer_hyperspeed_at(tmp.path(), tmp.path(), &lock_path, &mut lkg).unwrap();
+    assert_eq!(res_no_or.len(), 2);
+    assert!(res_no_or.iter().all(|d| !d.online));
+    assert_eq!(res_no_or[0].percentage, Some(55));
+    assert_eq!(res_no_or[1].percentage, Some(80));
+
+    // With OpenRazer sysfs for keyboard: keyboard is online from sysfs, mouse is offline from LKG
+    let or_iface = tmp
+        .path()
+        .join("sys/bus/hid/drivers/razerkbd/0003:1532:0290.0003");
+    fs::create_dir_all(&or_iface).unwrap();
+    fs::write(or_iface.join("charge_level"), "153\n").unwrap();
+    fs::write(or_iface.join("charge_status"), "0\n").unwrap();
+    let res_with_or =
+        probe_razer_hyperspeed_at(tmp.path(), tmp.path(), &lock_path, &mut lkg).unwrap();
+    assert_eq!(res_with_or.len(), 2);
+    assert!(res_with_or[0].online);
+    assert_eq!(res_with_or[0].kind, PeripheralKind::Keyboard);
+    assert_eq!(res_with_or[0].percentage, Some(60));
+    assert!(!res_with_or[1].online);
+    assert_eq!(res_with_or[1].kind, PeripheralKind::Mouse);
+    assert_eq!(res_with_or[1].percentage, Some(80));
 }

@@ -362,14 +362,17 @@ pub fn parse_razer_serial(
     Ok(String::from_utf8_lossy(slice).into_owned())
 }
 
+fn scale_razer_raw_battery(raw: u8) -> u8 {
+    let scaled = (u16::from(raw) * 100 + 127) / 255;
+    scaled.min(100) as u8
+}
+
 pub fn parse_razer_battery(
     frame: &[u8; RAZER_REPORT_LEN],
     expected_tx: u8,
 ) -> Result<u8, RazerResponseError> {
     validate_razer_response(frame, expected_tx, CMD_CLASS_POWER, CMD_ID_GET_BATTERY)?;
-    let raw = u16::from(frame[9]);
-    let scaled = (raw * 100 + 127) / 255;
-    Ok(scaled.min(100) as u8)
+    Ok(scale_razer_raw_battery(frame[9]))
 }
 
 pub fn parse_razer_charging(
@@ -535,6 +538,11 @@ where
     unreachable!("0..=RAZER_MAX_RETRIES always returns")
 }
 
+const RAZER_SLOTS: &[(u8, PeripheralKind, &str)] = &[
+    (0x9f, PeripheralKind::Keyboard, "Razer Keyboard"),
+    (0x1f, PeripheralKind::Mouse, "Razer Mouse"),
+];
+
 fn lkg_offline_device(lkg: &RazerLkgEntry) -> PeripheralBattery {
     PeripheralBattery {
         name: lkg.name.clone(),
@@ -547,6 +555,105 @@ fn lkg_offline_device(lkg: &RazerLkgEntry) -> PeripheralBattery {
     }
 }
 
+#[derive(Clone, Copy)]
+enum KeyboardSlotMode<'a> {
+    Probe,
+    CoveredByOpenRazer(Option<&'a str>),
+}
+
+fn read_openrazer_keyboard_with_serial_at(
+    sys_root: &Path,
+    vid: u16,
+    pid: u16,
+    now_epoch: u64,
+    lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
+) -> Option<(PeripheralBattery, Option<String>)> {
+    let driver_dir = sub_path(sys_root, "/sys/bus/hid/drivers/razerkbd");
+    let entries = fs::read_dir(driver_dir).ok()?;
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    let prefix = format!("0003:{vid:04X}:{pid:04X}.");
+    for entry_path in paths {
+        let Some(dir_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if dir_name.len() <= prefix.len()
+            || !dir_name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            continue;
+        }
+        let Some(raw_level) =
+            read_sysfs_attr(&entry_path.join("charge_level")).and_then(|s| s.parse::<u8>().ok())
+        else {
+            continue;
+        };
+        let pct = scale_razer_raw_battery(raw_level);
+        let charging = read_sysfs_attr(&entry_path.join("charge_status"))
+            .and_then(|s| s.parse::<u8>().ok())
+            .is_some_and(|v| v != 0);
+        let name = read_sysfs_attr(&entry_path.join("device_type"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Razer Keyboard".to_string());
+        let serial = read_sysfs_attr(&entry_path.join("device_serial"))
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()));
+        if let Some(ref serial) = serial {
+            lkg_map.insert(
+                format!("{vid:04x}:{pid:04x}:tx9f"),
+                RazerLkgEntry {
+                    serial: serial.clone(),
+                    name: name.clone(),
+                    kind: PeripheralKind::Keyboard,
+                    percentage: pct,
+                    last_seen_epoch: now_epoch,
+                },
+            );
+        }
+        return Some((
+            PeripheralBattery {
+                name,
+                kind: PeripheralKind::Keyboard,
+                percentage: Some(pct),
+                charging,
+                online: true,
+                source: PeripheralSource::RazerHidraw,
+                last_seen_epoch: Some(now_epoch),
+            },
+            serial,
+        ));
+    }
+    None
+}
+
+pub fn read_openrazer_keyboard_at(
+    sys_root: &Path,
+    vid: u16,
+    pid: u16,
+    now_epoch: u64,
+    lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
+) -> Option<PeripheralBattery> {
+    read_openrazer_keyboard_with_serial_at(sys_root, vid, pid, now_epoch, lkg_map)
+        .map(|(dev, _)| dev)
+}
+
+fn emit_lkg_offline_for_slots(
+    vid: u16,
+    pid: u16,
+    include_keyboard: bool,
+    lkg_map: &BTreeMap<String, RazerLkgEntry>,
+    out: &mut Vec<PeripheralBattery>,
+) {
+    for &(tx, _, _) in RAZER_SLOTS {
+        if tx == 0x9f && !include_keyboard {
+            continue;
+        }
+        let slot_key = format!("{vid:04x}:{pid:04x}:tx{tx:02x}");
+        if let Some(lkg) = lkg_map.get(&slot_key) {
+            out.push(lkg_offline_device(lkg));
+        }
+    }
+}
+
 pub fn probe_razer_slots_with_transport(
     transport: &mut dyn RazerTransport,
     vid: u16,
@@ -555,15 +662,37 @@ pub fn probe_razer_slots_with_transport(
     retry_backoff: Duration,
     lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
 ) -> Vec<PeripheralBattery> {
-    const SLOTS: &[(u8, PeripheralKind, &str)] = &[
-        (0x9f, PeripheralKind::Keyboard, "Razer Keyboard"),
-        (0x1f, PeripheralKind::Mouse, "Razer Mouse"),
-    ];
+    probe_razer_slots_with_transport_selected(
+        transport,
+        vid,
+        pid,
+        now_epoch,
+        retry_backoff,
+        lkg_map,
+        KeyboardSlotMode::Probe,
+    )
+}
 
+fn probe_razer_slots_with_transport_selected(
+    transport: &mut dyn RazerTransport,
+    vid: u16,
+    pid: u16,
+    now_epoch: u64,
+    retry_backoff: Duration,
+    lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
+    keyboard_mode: KeyboardSlotMode<'_>,
+) -> Vec<PeripheralBattery> {
+    let include_keyboard = matches!(keyboard_mode, KeyboardSlotMode::Probe);
     let mut devices = Vec::new();
     let mut seen_serials = BTreeSet::new();
+    if let KeyboardSlotMode::CoveredByOpenRazer(Some(serial)) = keyboard_mode {
+        seen_serials.insert(serial.to_string());
+    }
 
-    for &(tx, kind, default_name) in SLOTS {
+    for &(tx, kind, default_name) in RAZER_SLOTS {
+        if tx == 0x9f && !include_keyboard {
+            continue;
+        }
         let slot_key = format!("{vid:04x}:{pid:04x}:tx{tx:02x}");
         let serial_req =
             build_razer_report(tx, CMD_SIZE_GET_SERIAL, CMD_CLASS_INFO, CMD_ID_GET_SERIAL);
@@ -682,25 +811,71 @@ pub fn probe_razer_hyperspeed_at(
     if nodes.is_empty() {
         return Some(Vec::new());
     }
-    let parent = lock_path.parent()?;
-    ensure_secure_peripheral_runtime_dir(parent, unsafe { libc::getuid() }).ok()?;
-    let _lock =
-        acquire_razer_flock_with(lock_path, RAZER_FLOCK_MAX_ATTEMPTS, RAZER_FLOCK_RETRY_DELAY)
-            .ok()?;
+    let Some(parent) = lock_path.parent() else {
+        eprintln!(
+            "SysPilot: invalid razer lock path without parent: {}",
+            lock_path.display()
+        );
+        return None;
+    };
+    if let Err(err) = ensure_secure_peripheral_runtime_dir(parent, unsafe { libc::getuid() }) {
+        eprintln!(
+            "SysPilot: failed to prepare peripheral runtime dir {}: {err}",
+            parent.display()
+        );
+        return None;
+    }
+    let _lock = match acquire_razer_flock_with(
+        lock_path,
+        RAZER_FLOCK_MAX_ATTEMPTS,
+        RAZER_FLOCK_RETRY_DELAY,
+    ) {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!(
+                "SysPilot: failed to acquire razer hidraw lock {}: {err}",
+                lock_path.display()
+            );
+            return None;
+        }
+    };
     let now_epoch = current_epoch_secs();
     let mut out = Vec::new();
     for (vid, pid, dev_node) in nodes {
-        let Ok(file) = open_hidraw_char_device(&dev_node) else {
-            continue;
+        let openrazer_kbd =
+            read_openrazer_keyboard_with_serial_at(sys_root, vid, pid, now_epoch, lkg_map);
+        let include_keyboard = openrazer_kbd.is_none();
+        let openrazer_serial = if let Some((kbd, serial)) = openrazer_kbd {
+            out.push(kbd);
+            serial
+        } else {
+            None
+        };
+        let file = match open_hidraw_char_device(&dev_node) {
+            Ok(file) => file,
+            Err(err) => {
+                eprintln!(
+                    "SysPilot: failed to open hidraw device {}: {err}",
+                    dev_node.display()
+                );
+                emit_lkg_offline_for_slots(vid, pid, include_keyboard, lkg_map, &mut out);
+                continue;
+            }
         };
         let mut transport = HidrawTransport { file };
-        out.extend(probe_razer_slots_with_transport(
+        let keyboard_mode = if include_keyboard {
+            KeyboardSlotMode::Probe
+        } else {
+            KeyboardSlotMode::CoveredByOpenRazer(openrazer_serial.as_deref())
+        };
+        out.extend(probe_razer_slots_with_transport_selected(
             &mut transport,
             vid,
             pid,
             now_epoch,
             RAZER_RETRY_BACKOFF,
             lkg_map,
+            keyboard_mode,
         ));
     }
     Some(out)
@@ -771,6 +946,63 @@ pub fn write_peripheral_cache_atomic(
     Ok(())
 }
 
+fn peripheral_state_key(
+    p: &PeripheralBattery,
+) -> (
+    &str,
+    PeripheralKind,
+    Option<u8>,
+    bool,
+    bool,
+    PeripheralSource,
+) {
+    (
+        &p.name,
+        p.kind,
+        p.percentage,
+        p.charging,
+        p.online,
+        p.source,
+    )
+}
+
+fn razer_lkg_state_key(l: &RazerLkgEntry) -> (&str, &str, PeripheralKind, u8) {
+    (&l.serial, &l.name, l.kind, l.percentage)
+}
+
+fn peripheral_cache_state_changed(
+    prev: Option<&PeripheralBatteryCache>,
+    next: &PeripheralBatteryCache,
+) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    if prev.schema_version != next.schema_version
+        || prev.devices.len() != next.devices.len()
+        || prev.razer_lkg.len() != next.razer_lkg.len()
+    {
+        return true;
+    }
+    let devices_same = prev
+        .devices
+        .iter()
+        .zip(next.devices.iter())
+        .all(|(a, b)| peripheral_state_key(a) == peripheral_state_key(b));
+    let lkg_same = prev
+        .razer_lkg
+        .iter()
+        .zip(next.razer_lkg.iter())
+        .all(|((ak, av), (bk, bv))| ak == bk && razer_lkg_state_key(av) == razer_lkg_state_key(bv));
+    !(devices_same && lkg_same)
+}
+
+fn mark_retained_devices_offline(devices: &mut [PeripheralBattery]) {
+    for dev in devices {
+        dev.online = false;
+        dev.charging = false;
+    }
+}
+
 pub fn refresh_peripherals_state_at(
     sys_root: &Path,
     dev_root: &Path,
@@ -779,24 +1011,33 @@ pub fn refresh_peripherals_state_at(
     run_tier1: bool,
     run_tier2: bool,
 ) -> Vec<PeripheralBattery> {
-    let mut cache = read_peripheral_cache(cache_path).unwrap_or_default();
+    let prev = read_peripheral_cache(cache_path);
+    let mut cache = prev.clone().unwrap_or_default();
     cache.schema_version = 1;
     cache.updated_epoch = current_epoch_secs();
     if run_tier1 {
         cache.tier1_devices = read_sysfs_peripherals_at_epoch(sys_root, cache.updated_epoch);
     }
-    if let Some(tier2) = run_tier2
-        .then(|| probe_razer_hyperspeed_at(sys_root, dev_root, lock_path, &mut cache.razer_lkg))
-        .flatten()
-    {
-        cache.tier2_devices = tier2;
+    if run_tier2 {
+        match probe_razer_hyperspeed_at(sys_root, dev_root, lock_path, &mut cache.razer_lkg) {
+            Some(tier2) => cache.tier2_devices = tier2,
+            None => mark_retained_devices_offline(&mut cache.tier2_devices),
+        }
     }
     cache.devices = [
         cache.tier1_devices.as_slice(),
         cache.tier2_devices.as_slice(),
     ]
     .concat();
-    let _ = write_peripheral_cache_atomic(cache_path, &cache);
+    if !peripheral_cache_state_changed(prev.as_ref(), &cache) {
+        return prev.map(|p| p.devices).unwrap_or(cache.devices);
+    }
+    if let Err(err) = write_peripheral_cache_atomic(cache_path, &cache) {
+        eprintln!(
+            "SysPilot: failed to write peripheral cache {}: {err}",
+            cache_path.display()
+        );
+    }
     cache.devices
 }
 

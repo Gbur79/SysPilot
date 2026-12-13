@@ -2267,19 +2267,25 @@ fn test_tray_peripheral_tooltip_menu_debounce_and_cadence() {
                 name: "Keyboard".into(),
                 kind: PeripheralKind::Keyboard,
                 percentage: Some(61),
-                charging: false,
+                charging: Some(false),
                 online: true,
                 source: PeripheralSource::RazerHidraw,
                 last_seen_epoch: Some(100),
+                capacity_level: None,
+                low_battery_threshold_pct: None,
+                idle_timer_secs: None,
             },
             PeripheralBattery {
                 name: "Mouse".into(),
                 kind: PeripheralKind::Mouse,
                 percentage: Some(100),
-                charging: false,
+                charging: Some(false),
                 online: false,
                 source: PeripheralSource::RazerHidraw,
                 last_seen_epoch: Some(90),
+                capacity_level: None,
+                low_battery_threshold_pct: None,
+                idle_timer_secs: None,
             },
         ],
         ..Default::default()
@@ -2322,10 +2328,13 @@ fn test_tray_peripheral_tooltip_menu_debounce_and_cadence() {
             name: "Keyboard".into(),
             kind: PeripheralKind::Keyboard,
             percentage: Some(9),
-            charging: false,
+            charging: Some(false),
             online: true,
             source: PeripheralSource::RazerHidraw,
             last_seen_epoch: Some(100),
+            capacity_level: None,
+            low_battery_threshold_pct: None,
+            idle_timer_secs: None,
         }],
         ..Default::default()
     };
@@ -2357,10 +2366,13 @@ fn test_tray_peripheral_tooltip_menu_debounce_and_cadence() {
         name: "Kbd".into(),
         kind: PeripheralKind::Keyboard,
         percentage: Some(15),
-        charging: false,
+        charging: Some(false),
         online: true,
         source: PeripheralSource::RazerHidraw,
         last_seen_epoch: Some(100),
+        capacity_level: None,
+        low_battery_threshold_pct: None,
+        idle_timer_secs: None,
     };
     let p_16 = PeripheralBattery {
         percentage: Some(16),
@@ -2441,4 +2453,110 @@ fn test_tray_peripheral_tooltip_menu_debounce_and_cadence() {
             let _ = h.await;
         }
     });
+}
+
+#[test]
+fn test_low_battery_notification_oneshot_and_hysteresis() {
+    use syspilot_core::{
+        PeripheralBattery, PeripheralCapacityLevel, PeripheralKind, PeripheralSource,
+    };
+
+    let mut notified = std::collections::BTreeSet::new();
+    let mut mouse = PeripheralBattery {
+        name: "Razer Mouse".into(),
+        kind: PeripheralKind::Mouse,
+        percentage: Some(33),
+        charging: None,
+        online: true,
+        source: PeripheralSource::RazerHidraw,
+        last_seen_epoch: Some(100),
+        capacity_level: None,
+        low_battery_threshold_pct: Some(33),
+        idle_timer_secs: Some(300),
+    };
+
+    // 1. Triggers once at device threshold (33%) even when charging is unknown (None)
+    let alerts1 =
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&mouse));
+    assert_eq!(alerts1.len(), 1);
+    assert!(alerts1[0].0.contains("Razer Mouse"));
+    assert!(alerts1[0].1.contains("33%"));
+
+    // 2. One-shot: stays silent on repeat poll at 33% and within hysteresis band (38%)
+    assert!(
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&mouse))
+            .is_empty()
+    );
+    mouse.percentage = Some(38);
+    assert!(
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&mouse))
+            .is_empty()
+    );
+    mouse.percentage = Some(33);
+    assert!(
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&mouse))
+            .is_empty()
+    );
+
+    // 3. Going offline does NOT clear hysteresis (sleep/wake must not re-notify)
+    mouse.online = false;
+    assert!(
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&mouse))
+            .is_empty()
+    );
+    mouse.online = true;
+    assert!(
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&mouse))
+            .is_empty()
+    );
+
+    // 4. Charging clears hysteresis, allowing a future alert after unplugging
+    mouse.charging = Some(true);
+    assert!(
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&mouse))
+            .is_empty()
+    );
+    mouse.charging = Some(false);
+    let alerts2 =
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&mouse));
+    assert_eq!(alerts2.len(), 1);
+
+    // 5. Rising above threshold + hysteresis (39% > 38%) clears hysteresis
+    mouse.percentage = Some(39);
+    assert!(
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&mouse))
+            .is_empty()
+    );
+    mouse.percentage = Some(32);
+    let alerts3 =
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&mouse));
+    assert_eq!(alerts3.len(), 1);
+
+    // 6. Capacity-level Low/Critical (percentage: None) also notifies and recovers on Normal
+    let mut bt_kbd = PeripheralBattery {
+        name: "BT Keyboard".into(),
+        kind: PeripheralKind::Keyboard,
+        percentage: None,
+        charging: None,
+        online: true,
+        source: PeripheralSource::SysfsPowerSupply,
+        last_seen_epoch: Some(100),
+        capacity_level: Some(PeripheralCapacityLevel::Low),
+        low_battery_threshold_pct: None,
+        idle_timer_secs: None,
+    };
+    let alerts_bt =
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&bt_kbd));
+    assert_eq!(alerts_bt.len(), 1);
+    assert!(alerts_bt[0].1.contains("Low"));
+    bt_kbd.capacity_level = Some(PeripheralCapacityLevel::Normal);
+    assert!(
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&bt_kbd))
+            .is_empty()
+    );
+    bt_kbd.capacity_level = Some(PeripheralCapacityLevel::Critical);
+    let alerts_bt2 =
+        crate::update_low_battery_notifications(&mut notified, std::slice::from_ref(&bt_kbd));
+    assert_eq!(alerts_bt2.len(), 1);
+    assert!(alerts_bt2[0].1.contains("Critical"));
 }

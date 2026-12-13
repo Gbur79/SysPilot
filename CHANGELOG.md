@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.17] - 2026-12-13
+
+### Added & Improved / Peripheral `capacity_level`, Device Low-Battery Threshold, `Option<bool>` Charging & Tray Notifications (`BP-NEON-20261213-SYSPILOT-F5F6F8`)
+- **Tier 1 `sysfs` `capacity_level` Fallback (`crates/syspilot-core/src/peripheral_power.rs` — F5):** Added `PeripheralCapacityLevel` (`Critical`, `Low`, `Normal`, `High`, `Full`) so devices exposing only `capacity_level` without numeric `capacity` stay `online: true`, flag `Low`/`Critical` in `is_peripheral_low_battery()` and `is_peripheral_tight_polling_needed()`, and render level labels in [view.rs](crates/syspilot-core/src/view.rs) and tray tooltips.
+- **Device Low-Battery Threshold, `"Full"` Label & Idle Timer Probe (`crates/syspilot-core/src/peripheral_power.rs` — F6):** Added read-only Razer `07/82` (`parse_razer_low_battery_threshold`, ignoring `0x00`/`0xff` sentinels and values `> 50%`) and `07/83` (`parse_razer_idle_timer`) probes; `effective_low_battery_threshold_pct()` honours device thresholds (e.g. `0x55` / `33%` on `tx 0x1f`) alongside `10%` floor; raw `255` displays `"Full"` instead of `"100%"`.
+- **One-Shot Low-Battery Desktop Notifications (`crates/syspilot-tray/src/main.rs` — F6):** Added `zbus` `org.freedesktop.Notifications.Notify` dispatch with a `3 s` D-Bus timeout, reconnect-on-error, and `LOW_BATTERY_HYSTERESIS_PCT` (`5%`) deadband (`update_low_battery_notifications()`), verified via isolated `MockNotifications` D-Bus test.
+- **Unknown Charging Preservation (`crates/syspilot-core/src/peripheral_power.rs` — F8):** Changed `PeripheralBattery::charging` from `bool` to `Option<bool>` (`#[serde(default)]`, backward-compatible with v2.1.16 cache JSON) across Tier 1 `sysfs`, OpenRazer `sysfs`, Razer `hidraw`, and offline LKG entries.
+- **Hermetic GUI Test Isolation (`crates/syspilot-gui/src/main.rs`):** Added `#[cfg(test)] TEST_SKIP_LIVE_PERIPHERALS` RAII guard in `test_headless_watcher_preserves_state_on_transient_read_error` so live `$XDG_RUNTIME_DIR/syspilot/peripheral-battery.json` never leaks into unit tests.
+
 ## [2.1.16] - 2026-12-13
 
 ### Fixed & Hardened / Peripheral Battery Efficiency, OpenRazer Sysfs & Zero Silent Failures (`BP-NEON-20261213-SYSPILOT-PERIPH-F1F3F4`)

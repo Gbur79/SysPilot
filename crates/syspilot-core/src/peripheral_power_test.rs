@@ -55,10 +55,13 @@ fn test_alert_and_tight_polling_predicates_and_formatting() {
         name: "Razer Keyboard".into(),
         kind: PeripheralKind::Keyboard,
         percentage: Some(10),
-        charging: false,
+        charging: Some(false),
         online: true,
         source: PeripheralSource::RazerHidraw,
         last_seen_epoch: Some(100),
+        capacity_level: None,
+        low_battery_threshold_pct: None,
+        idle_timer_secs: None,
     };
     assert!(is_peripheral_low_battery(&p_low));
     assert!(is_peripheral_tight_polling_needed(std::slice::from_ref(
@@ -86,7 +89,7 @@ fn test_alert_and_tight_polling_predicates_and_formatting() {
 
     let p_charging_0 = PeripheralBattery {
         percentage: Some(0),
-        charging: true,
+        charging: Some(true),
         ..p_low.clone()
     };
     assert!(!is_peripheral_low_battery(&p_charging_0));
@@ -116,47 +119,62 @@ fn test_alert_and_tight_polling_predicates_and_formatting() {
             name: "Keyboard".into(),
             kind: PeripheralKind::Keyboard,
             percentage: Some(61),
-            charging: false,
+            charging: Some(false),
             online: true,
             source: PeripheralSource::RazerHidraw,
             last_seen_epoch: Some(100),
+            capacity_level: None,
+            low_battery_threshold_pct: None,
+            idle_timer_secs: None,
         },
         PeripheralBattery {
             name: "Mouse".into(),
             kind: PeripheralKind::Mouse,
             percentage: Some(100),
-            charging: false,
+            charging: Some(false),
             online: false,
             source: PeripheralSource::RazerHidraw,
             last_seen_epoch: Some(90),
+            capacity_level: None,
+            low_battery_threshold_pct: None,
+            idle_timer_secs: None,
         },
         p_charging_0,
         PeripheralBattery {
             name: "Pad".into(),
             kind: PeripheralKind::Gamepad,
             percentage: None,
-            charging: false,
+            charging: Some(false),
             online: true,
             source: PeripheralSource::SysfsPowerSupply,
             last_seen_epoch: Some(90),
+            capacity_level: None,
+            low_battery_threshold_pct: None,
+            idle_timer_secs: None,
         },
         PeripheralBattery {
             name: "OldMouse".into(),
             kind: PeripheralKind::Mouse,
             percentage: None,
-            charging: false,
+            charging: None,
             online: false,
             source: PeripheralSource::RazerHidraw,
             last_seen_epoch: None,
+            capacity_level: None,
+            low_battery_threshold_pct: None,
+            idle_timer_secs: None,
         },
         PeripheralBattery {
             name: "Plugged".into(),
             kind: PeripheralKind::Keyboard,
             percentage: None,
-            charging: true,
+            charging: Some(true),
             online: true,
             source: PeripheralSource::SysfsPowerSupply,
             last_seen_epoch: None,
+            capacity_level: None,
+            low_battery_threshold_pct: None,
+            idle_timer_secs: None,
         },
     ])
     .unwrap();
@@ -265,13 +283,13 @@ fn test_sysfs_peripherals_scope_bounds_and_symlinks() {
     let kbd_dev = devices.iter().find(|d| d.name == "hid-kbd").unwrap();
     assert_eq!(kbd_dev.kind, PeripheralKind::Keyboard);
     assert_eq!(kbd_dev.percentage, Some(100));
-    assert!(kbd_dev.charging);
+    assert_eq!(kbd_dev.charging, Some(true));
     assert!(kbd_dev.online);
 
     let mouse = devices.iter().find(|d| d.name == "MX Master 3S").unwrap();
     assert_eq!(mouse.kind, PeripheralKind::Mouse);
     assert_eq!(mouse.percentage, Some(0));
-    assert!(!mouse.charging);
+    assert_eq!(mouse.charging, Some(false));
     assert!(mouse.online);
     assert!(is_peripheral_low_battery(mouse));
 }
@@ -380,6 +398,8 @@ fn test_razer_probe_retry_dedup_and_lkg_offline() {
         )),
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x80, &[0x00, 0])),
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x84, &[0x00, 0])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x01, 0x07, 0x82, &[0xff])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x83, &[0x03, 0x84])),
         Ok(make_razer_resp(
             0x02,
             0x1f,
@@ -390,6 +410,8 @@ fn test_razer_probe_retry_dedup_and_lkg_offline() {
         )),
         Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x80, &[0x00, 255])),
         Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x84, &[0x00, 1])),
+        Ok(make_razer_resp(0x02, 0x1f, 0x01, 0x07, 0x82, &[0x55])),
+        Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x83, &[0x01, 0x2c])),
     ]);
     let res1 = probe_razer_slots_with_transport(
         &mut transport1,
@@ -402,11 +424,16 @@ fn test_razer_probe_retry_dedup_and_lkg_offline() {
     assert_eq!(res1.len(), 2);
     assert!(res1[0].online);
     assert_eq!(res1[0].percentage, Some(0));
-    assert!(!res1[0].charging);
+    assert_eq!(res1[0].charging, Some(false));
+    assert_eq!(res1[0].low_battery_threshold_pct, None);
+    assert_eq!(res1[0].idle_timer_secs, Some(900));
     assert!(is_peripheral_low_battery(&res1[0]));
     assert!(res1[1].online);
     assert_eq!(res1[1].percentage, Some(100));
-    assert!(res1[1].charging);
+    assert_eq!(res1[1].capacity_level, Some(PeripheralCapacityLevel::Full));
+    assert_eq!(res1[1].charging, Some(true));
+    assert_eq!(res1[1].low_battery_threshold_pct, Some(33));
+    assert_eq!(res1[1].idle_timer_secs, Some(300));
     assert!(!is_peripheral_low_battery(&res1[1]));
 
     // Poll 2: Mouse is switched off (status=0x01 for all 3 attempts) -> LKG offline (last 100%),
@@ -422,6 +449,8 @@ fn test_razer_probe_retry_dedup_and_lkg_offline() {
         )),
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x80, &[0x00, 0])),
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x84, &[0x00, 1])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x01, 0x07, 0x82, &[0xff])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x83, &[0x03, 0x84])),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
@@ -436,7 +465,7 @@ fn test_razer_probe_retry_dedup_and_lkg_offline() {
     );
     assert_eq!(res2.len(), 2);
     assert!(res2[0].online);
-    assert!(res2[0].charging);
+    assert_eq!(res2[0].charging, Some(true));
     assert!(!is_peripheral_low_battery(&res2[0]));
     assert!(!res2[1].online);
     assert_eq!(res2[1].percentage, Some(100));
@@ -561,10 +590,13 @@ fn test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev() {
             name: "Razer Mouse".into(),
             kind: PeripheralKind::Mouse,
             percentage: Some(88),
-            charging: true,
+            charging: Some(true),
             online: true,
             source: PeripheralSource::RazerHidraw,
             last_seen_epoch: Some(100),
+            capacity_level: None,
+            low_battery_threshold_pct: None,
+            idle_timer_secs: None,
         }],
         razer_lkg: BTreeMap::new(),
     };
@@ -579,7 +611,7 @@ fn test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev() {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].percentage, Some(88));
     assert!(!kept[0].online);
-    assert!(!kept[0].charging);
+    assert_eq!(kept[0].charging, None);
 }
 
 #[test]
@@ -662,10 +694,13 @@ fn test_hidraw_ioctl_exchange_and_flock_and_cache_bounds() {
             name: "Kbd".into(),
             kind: PeripheralKind::Keyboard,
             percentage: Some(50),
-            charging: false,
+            charging: Some(false),
             online: true,
             source: PeripheralSource::SysfsPowerSupply,
             last_seen_epoch: Some(123),
+            capacity_level: None,
+            low_battery_threshold_pct: None,
+            idle_timer_secs: None,
         }],
         tier1_devices: vec![],
         tier2_devices: vec![],
@@ -950,10 +985,13 @@ fn test_f1_refresh_skips_write_when_unchanged_and_detects_state_deltas() {
         name: "Kbd".into(),
         kind: PeripheralKind::Keyboard,
         percentage: Some(76),
-        charging: false,
+        charging: Some(false),
         online: true,
         source: PeripheralSource::SysfsPowerSupply,
         last_seen_epoch: Some(100),
+        capacity_level: None,
+        low_battery_threshold_pct: None,
+        idle_timer_secs: None,
     };
     let mut base_lkg = BTreeMap::new();
     base_lkg.insert(
@@ -1056,7 +1094,7 @@ fn test_f3_openrazer_sysfs_keyboard_and_slot_filtering() {
     fs::write(iface3.join("device_serial"), "PM2505F65600067\n").unwrap();
     let kbd0 = read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 500, &mut lkg).unwrap();
     assert_eq!(kbd0.percentage, Some(0));
-    assert!(kbd0.charging);
+    assert_eq!(kbd0.charging, Some(true));
     assert!(kbd0.online);
     assert_eq!(kbd0.name, "Razer DeathStalker V2 Pro (Wireless)");
     assert_eq!(lkg.get("1532:0290:tx9f").unwrap().percentage, 0);
@@ -1067,13 +1105,15 @@ fn test_f3_openrazer_sysfs_keyboard_and_slot_filtering() {
     fs::write(iface3.join("device_type"), "\n").unwrap();
     let kbd254 = read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 501, &mut lkg).unwrap();
     assert_eq!(kbd254.percentage, Some(100));
-    assert!(!kbd254.charging);
+    assert_eq!(kbd254.capacity_level, None);
+    assert_eq!(kbd254.charging, Some(false));
     assert_eq!(kbd254.name, "Razer Keyboard");
 
     fs::write(iface3.join("charge_level"), "255\n").unwrap();
     fs::write(iface3.join("device_serial"), "BAD SERIAL\n").unwrap();
     let kbd255 = read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 502, &mut lkg).unwrap();
     assert_eq!(kbd255.percentage, Some(100));
+    assert_eq!(kbd255.capacity_level, Some(PeripheralCapacityLevel::Full));
     assert_eq!(lkg.get("1532:0290:tx9f").unwrap().serial, "PM2505F65600067");
 
     // Garbage charge_level (>255 or non-numeric) -> None
@@ -1187,4 +1227,179 @@ fn test_f4_hidraw_open_error_emits_lkg_offline_with_and_without_openrazer() {
     assert!(!res_with_or[1].online);
     assert_eq!(res_with_or[1].kind, PeripheralKind::Mouse);
     assert_eq!(res_with_or[1].percentage, Some(80));
+}
+
+#[test]
+fn test_f5_f6_f8_capacity_level_threshold_full_and_serde_compat() {
+    let tmp = TempDir::new().unwrap();
+    let ps = tmp.path().join("sys/class/power_supply");
+    fs::create_dir_all(&ps).unwrap();
+
+    // F5 + F8: sysfs device exposing only capacity_level=Low and unknown status -> online, low-batt, charging=None
+    let bt_low = ps.join("hid_bt_low");
+    fs::create_dir_all(&bt_low).unwrap();
+    fs::write(bt_low.join("scope"), "Device\n").unwrap();
+    fs::write(bt_low.join("capacity_level"), "Low\n").unwrap();
+    fs::write(bt_low.join("status"), "Unknown\n").unwrap();
+    fs::write(bt_low.join("model_name"), "Logitech MX Keys\n").unwrap();
+
+    // F5: capacity_level=Normal -> online, NOT low-batt
+    let bt_norm = ps.join("hid_bt_norm");
+    fs::create_dir_all(&bt_norm).unwrap();
+    fs::write(bt_norm.join("scope"), "Device\n").unwrap();
+    fs::write(bt_norm.join("capacity_level"), "Normal\n").unwrap();
+    fs::write(bt_norm.join("status"), "Not charging\n").unwrap();
+    fs::write(bt_norm.join("model_name"), "BT Mouse\n").unwrap();
+
+    // F5: capacity_level=Unknown without capacity -> offline
+    let bt_unk = ps.join("hid_bt_unk");
+    fs::create_dir_all(&bt_unk).unwrap();
+    fs::write(bt_unk.join("scope"), "Device\n").unwrap();
+    fs::write(bt_unk.join("capacity_level"), "Unknown\n").unwrap();
+    fs::write(bt_unk.join("model_name"), "Unknown Dev\n").unwrap();
+
+    let sysfs_devs = read_sysfs_peripherals_at_epoch(tmp.path(), 500);
+    let low_dev = sysfs_devs
+        .iter()
+        .find(|d| d.name == "Logitech MX Keys")
+        .unwrap();
+    assert!(low_dev.online);
+    assert_eq!(low_dev.percentage, None);
+    assert_eq!(low_dev.charging, None);
+    assert_eq!(low_dev.capacity_level, Some(PeripheralCapacityLevel::Low));
+    assert!(is_peripheral_low_battery(low_dev));
+    assert!(is_peripheral_tight_polling_needed(std::slice::from_ref(
+        low_dev
+    )));
+    assert_eq!(format_peripheral_entry(low_dev), "Logitech MX Keys Low");
+
+    let norm_dev = sysfs_devs.iter().find(|d| d.name == "BT Mouse").unwrap();
+    assert!(norm_dev.online);
+    assert_eq!(norm_dev.charging, Some(false));
+    assert_eq!(
+        norm_dev.capacity_level,
+        Some(PeripheralCapacityLevel::Normal)
+    );
+    assert!(!is_peripheral_low_battery(norm_dev));
+    assert_eq!(format_peripheral_entry(norm_dev), "BT Mouse Normal");
+
+    let unk_dev = sysfs_devs.iter().find(|d| d.name == "Unknown Dev").unwrap();
+    assert!(!unk_dev.online);
+    assert_eq!(unk_dev.capacity_level, None);
+
+    // F6: device-reported low-battery threshold (0x55 ~33% triggers, 0xff ignored, raw 255 -> "Full")
+    let mouse_33 = PeripheralBattery {
+        name: "Razer Mouse".into(),
+        kind: PeripheralKind::Mouse,
+        percentage: Some(33),
+        charging: None,
+        online: true,
+        source: PeripheralSource::RazerHidraw,
+        last_seen_epoch: Some(100),
+        capacity_level: None,
+        low_battery_threshold_pct: Some(33),
+        idle_timer_secs: Some(300),
+    };
+    assert_eq!(effective_low_battery_threshold_pct(&mouse_33), 33);
+    assert!(is_peripheral_low_battery(&mouse_33));
+    assert!(is_peripheral_tight_polling_needed(std::slice::from_ref(
+        &mouse_33
+    )));
+
+    let mouse_34 = PeripheralBattery {
+        percentage: Some(34),
+        ..mouse_33.clone()
+    };
+    assert!(!is_peripheral_low_battery(&mouse_34));
+    assert!(!is_peripheral_tight_polling_needed(std::slice::from_ref(
+        &mouse_34
+    )));
+
+    let mouse_full = PeripheralBattery {
+        percentage: Some(100),
+        capacity_level: Some(PeripheralCapacityLevel::Full),
+        ..mouse_33.clone()
+    };
+    assert_eq!(format_peripheral_entry(&mouse_full), "Razer Mouse Full");
+
+    // F6 parsers: 07/82 and 07/83
+    let thr_33 = make_razer_resp(0x02, 0x1f, 0x01, 0x07, 0x82, &[0x55]);
+    assert_eq!(
+        parse_razer_low_battery_threshold(&thr_33, 0x1f).unwrap(),
+        Some(33)
+    );
+    let thr_ff = make_razer_resp(0x02, 0x9f, 0x01, 0x07, 0x82, &[0xff]);
+    assert_eq!(
+        parse_razer_low_battery_threshold(&thr_ff, 0x9f).unwrap(),
+        None
+    );
+    let thr_0 = make_razer_resp(0x02, 0x1f, 0x01, 0x07, 0x82, &[0x00]);
+    assert_eq!(
+        parse_razer_low_battery_threshold(&thr_0, 0x1f).unwrap(),
+        None
+    );
+    let idle_300 = make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x83, &[0x01, 0x2c]);
+    assert_eq!(parse_razer_idle_timer(&idle_300, 0x1f).unwrap(), 300);
+
+    // F8: backward-compatible JSON deserialization (legacy bool charging + missing new fields)
+    let legacy_json = r#"{
+        "name": "Legacy Mouse",
+        "kind": "mouse",
+        "percentage": 50,
+        "charging": false,
+        "online": true,
+        "source": "razer_hidraw"
+    }"#;
+    let legacy: PeripheralBattery = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.charging, Some(false));
+    assert_eq!(legacy.capacity_level, None);
+    assert_eq!(legacy.low_battery_threshold_pct, None);
+    assert_eq!(legacy.idle_timer_secs, None);
+
+    let missing_chg_json = r#"{
+        "name": "Unknown Charging",
+        "kind": "keyboard",
+        "percentage": 40,
+        "online": true,
+        "source": "sysfs_power_supply"
+    }"#;
+    let unknown_chg: PeripheralBattery = serde_json::from_str(missing_chg_json).unwrap();
+    assert_eq!(unknown_chg.charging, None);
+
+    // Cover remaining capacity_level arms (Critical/High/Full) + tight-polling None/None guard
+    assert_eq!(
+        parse_capacity_level("Critical"),
+        Some(PeripheralCapacityLevel::Critical)
+    );
+    assert_eq!(
+        parse_capacity_level("High"),
+        Some(PeripheralCapacityLevel::High)
+    );
+    assert_eq!(
+        parse_capacity_level("Full"),
+        Some(PeripheralCapacityLevel::Full)
+    );
+    let crit_dev = PeripheralBattery {
+        name: "Crit".into(),
+        kind: PeripheralKind::Mouse,
+        percentage: None,
+        charging: None,
+        online: true,
+        source: PeripheralSource::SysfsPowerSupply,
+        last_seen_epoch: Some(100),
+        capacity_level: Some(PeripheralCapacityLevel::Critical),
+        low_battery_threshold_pct: None,
+        idle_timer_secs: None,
+    };
+    assert!(is_peripheral_low_battery(&crit_dev));
+    assert!(is_peripheral_tight_polling_needed(std::slice::from_ref(
+        &crit_dev
+    )));
+    let none_none_dev = PeripheralBattery {
+        capacity_level: None,
+        ..crit_dev
+    };
+    assert!(!is_peripheral_tight_polling_needed(std::slice::from_ref(
+        &none_none_dev
+    )));
 }

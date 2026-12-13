@@ -1044,9 +1044,18 @@ fn attach_gui_peripherals_at(
     snapshot
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SKIP_LIVE_PERIPHERALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn attach_gui_peripherals(
     snapshot: syspilot_core::SystemSnapshot,
 ) -> syspilot_core::SystemSnapshot {
+    #[cfg(test)]
+    if TEST_SKIP_LIVE_PERIPHERALS.with(|f| f.get()) {
+        return snapshot;
+    }
     let cache_path = syspilot_core::peripheral_battery_cache_path();
     attach_gui_peripherals_at(snapshot, std::path::Path::new("/"), &cache_path)
 }
@@ -4671,6 +4680,15 @@ mod tests {
 
     #[test]
     fn test_headless_watcher_preserves_state_on_transient_read_error() {
+        struct SkipLivePeripheralsGuard;
+        impl Drop for SkipLivePeripheralsGuard {
+            fn drop(&mut self) {
+                TEST_SKIP_LIVE_PERIPHERALS.with(|f| f.set(false));
+            }
+        }
+        TEST_SKIP_LIVE_PERIPHERALS.with(|f| f.set(true));
+        let _guard = SkipLivePeripheralsGuard;
+
         init_headless_platform();
         let ui = AppWindow::new().unwrap();
 
@@ -4916,10 +4934,13 @@ mod tests {
                 name: "Razer Mouse".into(),
                 kind: PeripheralKind::Mouse,
                 percentage: Some(10),
-                charging: false,
+                charging: Some(false),
                 online: true,
                 source: PeripheralSource::RazerHidraw,
                 last_seen_epoch: Some(100),
+                capacity_level: None,
+                low_battery_threshold_pct: None,
+                idle_timer_secs: None,
             }],
             ..Default::default()
         };

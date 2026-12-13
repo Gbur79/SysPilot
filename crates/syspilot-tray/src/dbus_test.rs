@@ -518,10 +518,13 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
                 name: "Mock Keyboard".into(),
                 kind: syspilot_core::PeripheralKind::Keyboard,
                 percentage: Some(8),
-                charging: false,
+                charging: Some(false),
                 online: true,
                 source: syspilot_core::PeripheralSource::RazerHidraw,
                 last_seen_epoch: Some(100),
+                capacity_level: None,
+                low_battery_threshold_pct: None,
+                idle_timer_secs: None,
             }]
         },
     };
@@ -837,6 +840,76 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
         .await
         .expect("close MockGameMode for retry");
     wait_for_name_disappearance(observer_conn, "com.feralinteractive.GameMode").await;
+    run_isolated_notification_test(observer_conn).await;
+}
+
+struct MockNotifications {
+    received: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl MockNotifications {
+    #[allow(clippy::too_many_arguments)]
+    async fn notify(
+        &self,
+        _app_name: &str,
+        _replaces_id: u32,
+        _app_icon: &str,
+        summary: &str,
+        body: &str,
+        _actions: Vec<&str>,
+        _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        _expire_timeout: i32,
+    ) -> zbus::fdo::Result<u32> {
+        self.received
+            .lock()
+            .unwrap()
+            .push((summary.to_string(), body.to_string()));
+        Ok(1)
+    }
+}
+
+async fn run_isolated_notification_test(observer_conn: &Connection) {
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notif_conn = zbus::connection::Builder::session()
+        .expect("session builder for MockNotifications")
+        .serve_at(
+            "/org/freedesktop/Notifications",
+            MockNotifications {
+                received: Arc::clone(&received),
+            },
+        )
+        .expect("serve_at Notifications")
+        .name("org.freedesktop.Notifications")
+        .expect("name Notifications")
+        .build()
+        .await
+        .expect("build MockNotifications");
+
+    let mut conn_slot = Some(observer_conn.clone());
+    let mut notified = std::collections::BTreeSet::new();
+    let low_mouse = vec![syspilot_core::PeripheralBattery {
+        name: "Razer Mouse".into(),
+        kind: syspilot_core::PeripheralKind::Mouse,
+        percentage: Some(33),
+        charging: None,
+        online: true,
+        source: syspilot_core::PeripheralSource::RazerHidraw,
+        last_seen_epoch: Some(100),
+        capacity_level: None,
+        low_battery_threshold_pct: Some(33),
+        idle_timer_secs: Some(300),
+    }];
+    crate::dispatch_low_battery_notifications(&mut conn_slot, &mut notified, &low_mouse).await;
+    crate::dispatch_low_battery_notifications(&mut conn_slot, &mut notified, &low_mouse).await;
+
+    let calls = received.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.contains("Razer Mouse"));
+    assert!(calls[0].1.contains("33%"));
+
+    notif_conn.close().await.expect("close MockNotifications");
+    wait_for_name_disappearance(observer_conn, "org.freedesktop.Notifications").await;
 }
 
 #[test]
@@ -873,5 +946,7 @@ fn test_dbus_session_gamemode_and_sni_resilience() {
         .enable_all()
         .build()
         .expect("build current_thread runtime for isolated D-Bus test");
-    rt.block_on(run_isolated_dbus_suite());
+    rt.block_on(async {
+        run_isolated_dbus_suite().await;
+    });
 }

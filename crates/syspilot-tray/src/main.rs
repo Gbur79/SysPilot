@@ -251,6 +251,135 @@ pub(crate) fn next_adaptive_tier2_interval(
     (desired != current).then_some(desired)
 }
 
+fn is_peripheral_notification_recovered(p: &syspilot_core::PeripheralBattery) -> bool {
+    if p.charging == Some(true) {
+        return true;
+    }
+    if let Some(pct) = p.percentage {
+        let recover_above = syspilot_core::effective_low_battery_threshold_pct(p)
+            .saturating_add(syspilot_core::LOW_BATTERY_HYSTERESIS_PCT)
+            .min(99);
+        return pct > recover_above;
+    }
+    matches!(
+        p.capacity_level,
+        Some(
+            syspilot_core::PeripheralCapacityLevel::Normal
+                | syspilot_core::PeripheralCapacityLevel::High
+                | syspilot_core::PeripheralCapacityLevel::Full
+        )
+    )
+}
+
+pub(crate) fn update_low_battery_notifications(
+    notified: &mut std::collections::BTreeSet<String>,
+    peripherals: &[syspilot_core::PeripheralBattery],
+) -> Vec<(String, String)> {
+    let mut alerts = Vec::new();
+    for p in peripherals {
+        if !p.online {
+            continue;
+        }
+        if syspilot_core::is_peripheral_low_battery(p) {
+            if notified.insert(p.name.clone()) {
+                let level = match (p.percentage, p.capacity_level) {
+                    (Some(pct), _) => format!("{pct}%"),
+                    (None, Some(lvl)) => lvl.as_label().to_string(),
+                    (None, None) => "low".to_string(),
+                };
+                alerts.push((
+                    format!("Low Peripheral Battery: {}", p.name),
+                    format!("{} battery is at {} — charge soon.", p.name, level),
+                ));
+            }
+        } else if is_peripheral_notification_recovered(p) {
+            notified.remove(&p.name);
+        }
+    }
+    alerts
+}
+
+pub(crate) async fn send_desktop_notification(
+    conn: &zbus::Connection,
+    summary: &str,
+    body: &str,
+) -> zbus::Result<()> {
+    let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> =
+        std::collections::HashMap::from([("urgency", zbus::zvariant::Value::U8(1))]);
+    let actions: Vec<&str> = Vec::new();
+    let _: (u32,) = conn
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "SysPilot",
+                0u32,
+                "battery-low",
+                summary,
+                body,
+                actions,
+                hints,
+                8000i32,
+            ),
+        )
+        .await?
+        .body()
+        .deserialize()?;
+    Ok(())
+}
+
+async fn dispatch_low_battery_notifications(
+    notify_conn: &mut Option<zbus::Connection>,
+    notified: &mut std::collections::BTreeSet<String>,
+    devices: &[syspilot_core::PeripheralBattery],
+) {
+    const NOTIFY_DBUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    let alerts = update_low_battery_notifications(notified, devices);
+    if alerts.is_empty() {
+        return;
+    }
+    if notify_conn.is_none() {
+        match tokio::time::timeout(NOTIFY_DBUS_TIMEOUT, zbus::Connection::session()).await {
+            Ok(Ok(c)) => *notify_conn = Some(c),
+            Ok(Err(err)) => {
+                eprintln!("SysPilot: failed to connect session bus for notification: {err}");
+                return;
+            }
+            Err(_) => {
+                eprintln!("SysPilot: timed out connecting session bus for notification");
+                return;
+            }
+        }
+    }
+    let mut reset_conn = false;
+    if let Some(conn) = notify_conn.as_ref() {
+        for (summary, body) in alerts {
+            match tokio::time::timeout(
+                NOTIFY_DBUS_TIMEOUT,
+                send_desktop_notification(conn, &summary, &body),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!("SysPilot: failed to send low-battery notification: {err}");
+                    reset_conn = true;
+                }
+                Err(_) => {
+                    eprintln!("SysPilot: timed out sending low-battery notification");
+                    reset_conn = true;
+                }
+            }
+        }
+    }
+    if reset_conn {
+        *notify_conn = None;
+    }
+}
+
 pub(crate) fn handle_manual_peripheral_refresh(
     last_manual: &mut Option<tokio::time::Instant>,
     now: tokio::time::Instant,
@@ -669,6 +798,8 @@ pub(crate) async fn run_daemon_loop(
     > = None;
     let mut queued_tier2_refresh = false;
     let mut last_manual_peripheral_refresh: Option<tokio::time::Instant> = None;
+    let mut notified_low_peripherals = std::collections::BTreeSet::new();
+    let mut notify_conn: Option<zbus::Connection> = None;
     let mut pkg_retry_deadline: Option<tokio::time::Instant> = None;
     let mut pkg_retry_attempts: u32 = 0;
 
@@ -867,6 +998,12 @@ pub(crate) async fn run_daemon_loop(
                         current_tier2_interval = desired_tier2;
                         peripheral_tier2_timer = make_interval(desired_tier2);
                     }
+                    dispatch_low_battery_notifications(
+                        &mut notify_conn,
+                        &mut notified_low_peripherals,
+                        &devices,
+                    )
+                    .await;
                     if state.snapshot.peripherals != devices {
                         state.snapshot.peripherals = devices.clone();
                         if handle

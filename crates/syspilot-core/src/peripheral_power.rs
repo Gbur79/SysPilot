@@ -14,6 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const MAX_PERIPHERAL_CACHE_BYTES: usize = 65_536;
 pub const MAX_SYSFS_ATTR_BYTES: usize = 4_096;
 pub const LOW_BATTERY_WARN_THRESHOLD_PCT: u8 = 10;
+pub const LOW_BATTERY_HYSTERESIS_PCT: u8 = 5;
+pub const MAX_DEVICE_LOW_BATT_THRESHOLD_PCT: u8 = 50;
 pub const TIGHT_POLLING_THRESHOLD_PCT: u8 = 15;
 const RAZER_VENDOR_ID: u16 = 0x1532;
 const SUPPORTED_RAZER_HYPERSPEED_PIDS: &[u16] = &[0x0290];
@@ -39,6 +41,10 @@ const CMD_ID_GET_SERIAL: u8 = 0x82;
 const CMD_SIZE_GET_SERIAL: u8 = 0x16;
 const CMD_CLASS_POWER: u8 = 0x07;
 const CMD_ID_GET_BATTERY: u8 = 0x80;
+const CMD_ID_GET_LOW_BATT_THRESHOLD: u8 = 0x82;
+const CMD_SIZE_LOW_BATT_THRESHOLD: u8 = 0x01;
+const CMD_ID_GET_IDLE_TIMER: u8 = 0x83;
+const CMD_SIZE_IDLE_TIMER: u8 = 0x02;
 const CMD_ID_GET_CHARGING: u8 = 0x84;
 const CMD_SIZE_POWER: u8 = 0x02;
 
@@ -80,16 +86,45 @@ pub enum PeripheralSource {
     RazerHidraw,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PeripheralCapacityLevel {
+    Critical,
+    Low,
+    Normal,
+    High,
+    Full,
+}
+
+impl PeripheralCapacityLevel {
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Critical => "Critical",
+            Self::Low => "Low",
+            Self::Normal => "Normal",
+            Self::High => "High",
+            Self::Full => "Full",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeripheralBattery {
     pub name: String,
     pub kind: PeripheralKind,
     pub percentage: Option<u8>,
-    pub charging: bool,
+    #[serde(default)]
+    pub charging: Option<bool>,
     pub online: bool,
     pub source: PeripheralSource,
     #[serde(default)]
     pub last_seen_epoch: Option<u64>,
+    #[serde(default)]
+    pub capacity_level: Option<PeripheralCapacityLevel>,
+    #[serde(default)]
+    pub low_battery_threshold_pct: Option<u8>,
+    #[serde(default)]
+    pub idle_timer_secs: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -122,32 +157,61 @@ pub enum RazerResponseError {
     EmptyOrInvalidSerial,
 }
 
+pub fn effective_low_battery_threshold_pct(p: &PeripheralBattery) -> u8 {
+    p.low_battery_threshold_pct
+        .filter(|&t| (1..=MAX_DEVICE_LOW_BATT_THRESHOLD_PCT).contains(&t))
+        .map_or(LOW_BATTERY_WARN_THRESHOLD_PCT, |t| {
+            t.max(LOW_BATTERY_WARN_THRESHOLD_PCT)
+        })
+}
+
 pub fn is_peripheral_low_battery(p: &PeripheralBattery) -> bool {
-    p.online
-        && !p.charging
-        && matches!(p.percentage, Some(pct) if pct <= LOW_BATTERY_WARN_THRESHOLD_PCT)
+    if !p.online || p.charging == Some(true) {
+        return false;
+    }
+    if let Some(pct) = p.percentage {
+        return pct <= effective_low_battery_threshold_pct(p);
+    }
+    matches!(
+        p.capacity_level,
+        Some(PeripheralCapacityLevel::Low | PeripheralCapacityLevel::Critical)
+    )
 }
 
 pub fn is_peripheral_tight_polling_needed(peripherals: &[PeripheralBattery]) -> bool {
     peripherals.iter().any(|p| {
         p.online
-            && !p.charging
-            && matches!(p.percentage, Some(pct) if pct <= TIGHT_POLLING_THRESHOLD_PCT)
+            && p.charging != Some(true)
+            && (p.percentage.is_some_and(|pct| {
+                pct <= effective_low_battery_threshold_pct(p).max(TIGHT_POLLING_THRESHOLD_PCT)
+            }) || (p.percentage.is_none()
+                && matches!(
+                    p.capacity_level,
+                    Some(PeripheralCapacityLevel::Low | PeripheralCapacityLevel::Critical)
+                )))
     })
 }
 
 pub fn format_peripheral_entry(p: &PeripheralBattery) -> String {
     if p.online {
-        match (p.charging, p.percentage) {
-            (true, Some(pct)) => format!("{} {}% (charging)", p.name, pct),
+        let level_label = if p.capacity_level == Some(PeripheralCapacityLevel::Full) {
+            Some("Full".to_string())
+        } else if let Some(pct) = p.percentage {
+            Some(format!("{pct}%"))
+        } else {
+            p.capacity_level.map(|lvl| lvl.as_label().to_string())
+        };
+        match (p.charging == Some(true), level_label) {
+            (true, Some(lvl)) => format!("{} {} (charging)", p.name, lvl),
             (true, None) => format!("{} charging", p.name),
-            (false, Some(pct)) => format!("{} {}%", p.name, pct),
+            (false, Some(lvl)) => format!("{} {}", p.name, lvl),
             (false, None) => format!("{} online", p.name),
         }
     } else {
-        match p.percentage {
-            Some(pct) => format!("{}: offline (last {}%)", p.name, pct),
-            None => format!("{}: offline", p.name),
+        match (p.percentage, p.capacity_level) {
+            (Some(pct), _) => format!("{}: offline (last {}%)", p.name, pct),
+            (None, Some(lvl)) => format!("{}: offline (last {})", p.name, lvl.as_label()),
+            (None, None) => format!("{}: offline", p.name),
         }
     }
 }
@@ -252,6 +316,31 @@ fn infer_peripheral_kind(raw_type: Option<&str>, name: &str) -> PeripheralKind {
     PeripheralKind::Device
 }
 
+fn parse_capacity_level(raw: &str) -> Option<PeripheralCapacityLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "critical" => Some(PeripheralCapacityLevel::Critical),
+        "low" => Some(PeripheralCapacityLevel::Low),
+        "normal" => Some(PeripheralCapacityLevel::Normal),
+        "high" => Some(PeripheralCapacityLevel::High),
+        "full" => Some(PeripheralCapacityLevel::Full),
+        _ => None,
+    }
+}
+
+fn parse_sysfs_charging_status(status: &str) -> Option<bool> {
+    let trimmed = status.trim();
+    if trimmed.eq_ignore_ascii_case("Charging") {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("Discharging")
+        || trimmed.eq_ignore_ascii_case("Not charging")
+        || trimmed.eq_ignore_ascii_case("Full")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 pub fn read_sysfs_peripherals_at(root: &Path) -> Vec<PeripheralBattery> {
     read_sysfs_peripherals_at_epoch(root, current_epoch_secs())
 }
@@ -275,12 +364,14 @@ pub fn read_sysfs_peripherals_at_epoch(root: &Path, now_epoch: u64) -> Vec<Perip
         let percentage = read_sysfs_attr(&dev_dir.join("capacity"))
             .and_then(|s| s.parse::<u8>().ok())
             .filter(|&pct| pct <= 100);
+        let capacity_level =
+            read_sysfs_attr(&dev_dir.join("capacity_level")).and_then(|s| parse_capacity_level(&s));
         let status = read_sysfs_attr(&dev_dir.join("status")).unwrap_or_default();
-        let charging = status.eq_ignore_ascii_case("Charging");
+        let charging = parse_sysfs_charging_status(&status);
 
         let explicit_offline = read_sysfs_attr(&dev_dir.join("online")).as_deref() == Some("0")
             || read_sysfs_attr(&dev_dir.join("present")).as_deref() == Some("0");
-        let online = !explicit_offline && percentage.is_some();
+        let online = !explicit_offline && (percentage.is_some() || capacity_level.is_some());
 
         let fallback_name = dev_dir
             .file_name()
@@ -300,6 +391,9 @@ pub fn read_sysfs_peripherals_at_epoch(root: &Path, now_epoch: u64) -> Vec<Perip
             online,
             source: PeripheralSource::SysfsPowerSupply,
             last_seen_epoch: online.then_some(now_epoch),
+            capacity_level,
+            low_battery_threshold_pct: None,
+            idle_timer_secs: None,
         });
     }
     out
@@ -367,12 +461,21 @@ fn scale_razer_raw_battery(raw: u8) -> u8 {
     scaled.min(100) as u8
 }
 
+pub fn parse_razer_battery_raw(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+) -> Result<(u8, Option<PeripheralCapacityLevel>), RazerResponseError> {
+    validate_razer_response(frame, expected_tx, CMD_CLASS_POWER, CMD_ID_GET_BATTERY)?;
+    let raw = frame[9];
+    let level = (raw == u8::MAX).then_some(PeripheralCapacityLevel::Full);
+    Ok((scale_razer_raw_battery(raw), level))
+}
+
 pub fn parse_razer_battery(
     frame: &[u8; RAZER_REPORT_LEN],
     expected_tx: u8,
 ) -> Result<u8, RazerResponseError> {
-    validate_razer_response(frame, expected_tx, CMD_CLASS_POWER, CMD_ID_GET_BATTERY)?;
-    Ok(scale_razer_raw_battery(frame[9]))
+    parse_razer_battery_raw(frame, expected_tx).map(|(pct, _)| pct)
 }
 
 pub fn parse_razer_charging(
@@ -381,6 +484,29 @@ pub fn parse_razer_charging(
 ) -> Result<bool, RazerResponseError> {
     validate_razer_response(frame, expected_tx, CMD_CLASS_POWER, CMD_ID_GET_CHARGING)?;
     Ok(frame[9] != 0)
+}
+
+pub fn parse_razer_low_battery_threshold(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+) -> Result<Option<u8>, RazerResponseError> {
+    validate_razer_response(
+        frame,
+        expected_tx,
+        CMD_CLASS_POWER,
+        CMD_ID_GET_LOW_BATT_THRESHOLD,
+    )?;
+    // Sentinels 0x00 (0%) and 0xff (100%) are rejected by the 1..=50% bounds check below.
+    let pct = scale_razer_raw_battery(frame[8]);
+    Ok(((1..=MAX_DEVICE_LOW_BATT_THRESHOLD_PCT).contains(&pct)).then_some(pct))
+}
+
+pub fn parse_razer_idle_timer(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+) -> Result<u16, RazerResponseError> {
+    validate_razer_response(frame, expected_tx, CMD_CLASS_POWER, CMD_ID_GET_IDLE_TIMER)?;
+    Ok(u16::from_be_bytes([frame[8], frame[9]]))
 }
 
 pub trait RazerTransport {
@@ -548,10 +674,13 @@ fn lkg_offline_device(lkg: &RazerLkgEntry) -> PeripheralBattery {
         name: lkg.name.clone(),
         kind: lkg.kind,
         percentage: Some(lkg.percentage),
-        charging: false,
+        charging: None,
         online: false,
         source: PeripheralSource::RazerHidraw,
         last_seen_epoch: Some(lkg.last_seen_epoch),
+        capacity_level: None,
+        low_battery_threshold_pct: None,
+        idle_timer_secs: None,
     }
 }
 
@@ -589,9 +718,10 @@ fn read_openrazer_keyboard_with_serial_at(
             continue;
         };
         let pct = scale_razer_raw_battery(raw_level);
+        let capacity_level = (raw_level == u8::MAX).then_some(PeripheralCapacityLevel::Full);
         let charging = read_sysfs_attr(&entry_path.join("charge_status"))
             .and_then(|s| s.parse::<u8>().ok())
-            .is_some_and(|v| v != 0);
+            .map(|v| v != 0);
         let name = read_sysfs_attr(&entry_path.join("device_type"))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Razer Keyboard".to_string());
@@ -618,6 +748,9 @@ fn read_openrazer_keyboard_with_serial_at(
                 online: true,
                 source: PeripheralSource::RazerHidraw,
                 last_seen_epoch: Some(now_epoch),
+                capacity_level,
+                low_battery_threshold_pct: None,
+                idle_timer_secs: None,
             },
             serial,
         ));
@@ -716,9 +849,11 @@ fn probe_razer_slots_with_transport_selected(
         }
 
         let batt_req = build_razer_report(tx, CMD_SIZE_POWER, CMD_CLASS_POWER, CMD_ID_GET_BATTERY);
-        let Ok(pct) = query_razer_with_retries(transport, &batt_req, retry_backoff, |resp| {
-            parse_razer_battery(resp, tx)
-        }) else {
+        let Ok((pct, capacity_level)) =
+            query_razer_with_retries(transport, &batt_req, retry_backoff, |resp| {
+                parse_razer_battery_raw(resp, tx)
+            })
+        else {
             if let Some(lkg) = lkg_map.get(&slot_key) {
                 devices.push(lkg_offline_device(lkg));
             }
@@ -729,7 +864,32 @@ fn probe_razer_slots_with_transport_selected(
         let charging = query_razer_with_retries(transport, &chg_req, retry_backoff, |resp| {
             parse_razer_charging(resp, tx)
         })
-        .unwrap_or(false);
+        .ok();
+
+        let lowthr_req = build_razer_report(
+            tx,
+            CMD_SIZE_LOW_BATT_THRESHOLD,
+            CMD_CLASS_POWER,
+            CMD_ID_GET_LOW_BATT_THRESHOLD,
+        );
+        let low_battery_threshold_pct =
+            query_razer_with_retries(transport, &lowthr_req, retry_backoff, |resp| {
+                parse_razer_low_battery_threshold(resp, tx)
+            })
+            .ok()
+            .flatten();
+
+        let idle_req = build_razer_report(
+            tx,
+            CMD_SIZE_IDLE_TIMER,
+            CMD_CLASS_POWER,
+            CMD_ID_GET_IDLE_TIMER,
+        );
+        let idle_timer_secs =
+            query_razer_with_retries(transport, &idle_req, retry_backoff, |resp| {
+                parse_razer_idle_timer(resp, tx)
+            })
+            .ok();
 
         let name = default_name.to_string();
         lkg_map.insert(
@@ -750,6 +910,9 @@ fn probe_razer_slots_with_transport_selected(
             online: true,
             source: PeripheralSource::RazerHidraw,
             last_seen_epoch: Some(now_epoch),
+            capacity_level,
+            low_battery_threshold_pct,
+            idle_timer_secs,
         });
     }
     devices
@@ -946,24 +1109,31 @@ pub fn write_peripheral_cache_atomic(
     Ok(())
 }
 
-fn peripheral_state_key(
-    p: &PeripheralBattery,
-) -> (
-    &str,
-    PeripheralKind,
-    Option<u8>,
-    bool,
-    bool,
-    PeripheralSource,
-) {
-    (
-        &p.name,
-        p.kind,
-        p.percentage,
-        p.charging,
-        p.online,
-        p.source,
-    )
+#[derive(PartialEq, Eq)]
+struct PeripheralStateKey<'a> {
+    name: &'a str,
+    kind: PeripheralKind,
+    percentage: Option<u8>,
+    charging: Option<bool>,
+    online: bool,
+    source: PeripheralSource,
+    capacity_level: Option<PeripheralCapacityLevel>,
+    low_battery_threshold_pct: Option<u8>,
+    idle_timer_secs: Option<u16>,
+}
+
+fn peripheral_state_key(p: &PeripheralBattery) -> PeripheralStateKey<'_> {
+    PeripheralStateKey {
+        name: &p.name,
+        kind: p.kind,
+        percentage: p.percentage,
+        charging: p.charging,
+        online: p.online,
+        source: p.source,
+        capacity_level: p.capacity_level,
+        low_battery_threshold_pct: p.low_battery_threshold_pct,
+        idle_timer_secs: p.idle_timer_secs,
+    }
 }
 
 fn razer_lkg_state_key(l: &RazerLkgEntry) -> (&str, &str, PeripheralKind, u8) {
@@ -999,7 +1169,7 @@ fn peripheral_cache_state_changed(
 fn mark_retained_devices_offline(devices: &mut [PeripheralBattery]) {
     for dev in devices {
         dev.online = false;
-        dev.charging = false;
+        dev.charging = None;
     }
 }
 

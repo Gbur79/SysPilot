@@ -279,7 +279,7 @@ sysPilot/
 │   └── syspilot.desktop         # XDG autostart entry for background tray sentinel
 ├── packaging/
 │   ├── 65-razer-hyperspeed-uaccess.rules # Control-interface-only uaccess rule for Razer HyperSpeed hidraw
-│   ├── PKGBUILD                 # Pure Rust Arch Linux / AUR package specification (v2.1.16)
+│   ├── PKGBUILD                 # Pure Rust Arch Linux / AUR package specification (v2.1.17)
 │   └── syspilot.desktop         # Application menu desktop launcher (Exec=syspilot --gui)
 └── systemd/
     └── syspilot-tray.service    # User systemd service for 24/7 Rust Sentinel

@@ -496,6 +496,7 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
         true
     });
 
+    let (periph_tx, periph_rx) = mpsc::channel(4);
     let mut state = crate::DaemonState {
         snapshot: SystemSnapshot::default(),
         last_error: None,
@@ -511,6 +512,18 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
         watcher,
         collect_sentinels: mock_collect_sentinels,
         trigger_triage,
+        peripheral_refresh_rx: periph_rx,
+        refresh_peripherals: |_t1, _t2| {
+            vec![syspilot_core::PeripheralBattery {
+                name: "Mock Keyboard".into(),
+                kind: syspilot_core::PeripheralKind::Keyboard,
+                percentage: Some(8),
+                charging: false,
+                online: true,
+                source: syspilot_core::PeripheralSource::RazerHidraw,
+                last_seen_epoch: Some(100),
+            }]
+        },
     };
 
     let gm_count_drv = Arc::clone(&gm_count);
@@ -556,6 +569,11 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
         .expect("write loop status #2");
         tokio::time::sleep(Duration::from_millis(50)).await;
 
+        // Trigger manual peripheral refresh (and immediate debounced repeat)
+        let _ = periph_tx.send(()).await;
+        let _ = periph_tx.send(()).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
         let _ = exit_tx_drv.send(()).await;
     });
 
@@ -568,6 +586,10 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
             updater_interval: Duration::from_millis(60),
             triage_interval: Duration::from_millis(50),
             fs_debounce: Duration::from_millis(10),
+            peripheral_tier1_interval: Duration::from_millis(35),
+            peripheral_tier2_interval: Duration::from_millis(45),
+            peripheral_tier2_adaptive: true,
+            initial_peripheral_probe: true,
         },
         &handle_loop,
         &mut state,
@@ -577,6 +599,8 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
     .await;
 
     driver.await.expect("driver task");
+    assert_eq!(state.snapshot.peripherals.len(), 1);
+    assert_eq!(state.snapshot.peripherals[0].name, "Mock Keyboard");
     assert_eq!(state.snapshot.status, "PRE_FLIGHT_ATTENTION");
     assert_eq!(state.snapshot.updates_total, 3);
     assert!(!state.pending_pkg_check);
@@ -612,6 +636,7 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
             gamemode_active: false,
             pending_pkg_check: false,
         };
+        let (_ptx, prx) = mpsc::channel(1);
         let mut runtime = crate::DaemonRuntime {
             gamemode_watcher: GameModeWatcher::new(),
             exit_rx: erx,
@@ -620,6 +645,8 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
             watcher: w,
             collect_sentinels: mock_collect_sentinels,
             trigger_triage: Arc::new(|_, _, _| true),
+            peripheral_refresh_rx: prx,
+            refresh_peripherals: |_, _| Vec::new(),
         };
         let cfg = crate::DaemonConfig {
             status_path: loop_status_path.clone(),
@@ -629,6 +656,10 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
             updater_interval: Duration::from_secs(60),
             triage_interval: Duration::from_secs(60),
             fs_debounce: Duration::from_millis(5),
+            peripheral_tier1_interval: Duration::from_secs(60),
+            peripheral_tier2_interval: Duration::from_secs(600),
+            peripheral_tier2_adaptive: false,
+            initial_peripheral_probe: false,
         };
         if exit_via_handle {
             let h_clone = h.clone();
@@ -700,6 +731,7 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
         gamemode_active: false,
         pending_pkg_check: false,
     };
+    let (_ptx_retry, prx_retry) = mpsc::channel(1);
     let mut rt_retry = crate::DaemonRuntime {
         gamemode_watcher: GameModeWatcher::new(),
         exit_rx: exit_rx_retry,
@@ -708,6 +740,8 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
         watcher: watcher_retry,
         collect_sentinels: mock_collect_sentinels,
         trigger_triage: trigger_retry,
+        peripheral_refresh_rx: prx_retry,
+        refresh_peripherals: |_, _| Vec::new(),
     };
 
     let gm_retry_drv = Arc::clone(&gm_retry_count);
@@ -776,6 +810,10 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
             updater_interval: Duration::from_secs(60),
             triage_interval: Duration::from_secs(60),
             fs_debounce: Duration::from_millis(5),
+            peripheral_tier1_interval: Duration::from_secs(60),
+            peripheral_tier2_interval: Duration::from_secs(600),
+            peripheral_tier2_adaptive: false,
+            initial_peripheral_probe: false,
         },
         &handle_retry,
         &mut state_retry,

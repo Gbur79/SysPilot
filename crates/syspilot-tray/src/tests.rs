@@ -720,7 +720,7 @@ fn test_stage3_tray_state_machine_and_mutants() {
     }
 
     let items = tray.menu();
-    assert_eq!(items.len(), 8);
+    assert_eq!(items.len(), 9);
 
     // Test activate on action_gui (item index 2)
     if let MenuItem::Standard(ref gui_item) = items[2] {
@@ -758,8 +758,17 @@ fn test_stage3_tray_state_machine_and_mutants() {
         panic!("Expected StandardItem for copilot");
     }
 
-    // Test activate on Exit (item index 7)
-    if let MenuItem::Standard(ref exit_item) = items[7] {
+    // Test activate on Refresh Peripherals (item index 6, disabled when tx is None)
+    if let MenuItem::Standard(ref refresh_item) = items[6] {
+        assert!(refresh_item.label.contains("Refresh Peripherals"));
+        assert!(!refresh_item.enabled);
+        (refresh_item.activate)(&mut tray);
+    } else {
+        panic!("Expected StandardItem for Refresh Peripherals");
+    }
+
+    // Test activate on Exit (item index 8)
+    if let MenuItem::Standard(ref exit_item) = items[8] {
         assert_eq!(exit_item.label, "Exit SysPilot");
         (exit_item.activate)(&mut tray);
         assert_eq!(exit_rx.try_recv().unwrap(), ());
@@ -1995,7 +2004,7 @@ fn test_tray_displays_installed_version_and_app_update_banner() {
             .description
             .contains(&format!("SysPilot: v{}", env!("CARGO_PKG_VERSION")))
     );
-    assert_eq!(tray_cur.menu().len(), 8);
+    assert_eq!(tray_cur.menu().len(), 9);
 
     let upd_snap = SystemSnapshot {
         status: "FLIGHT_READY".into(),
@@ -2036,8 +2045,8 @@ fn test_tray_displays_installed_version_and_app_update_banner() {
             .contains("v99.0.0 available")
     );
     let upd_menu = tray_upd.menu();
-    assert_eq!(upd_menu.len(), 9);
-    if let MenuItem::Standard(ref item) = upd_menu[6] {
+    assert_eq!(upd_menu.len(), 10);
+    if let MenuItem::Standard(ref item) = upd_menu[7] {
         assert!(item.label.contains("Update SysPilot"));
         assert!(item.label.contains("99.0.0"));
     } else {
@@ -2221,4 +2230,215 @@ fn build_tray_runtime_run_triage_stays_within_thread_budget() {
         stdout.contains("SYSPILOT_ISOLATED_THREAD_BUDGET_VERIFIED"),
         "isolated thread budget subprocess ran 0 tests (vacuous --exact filter):\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+}
+
+#[test]
+fn test_tray_peripheral_tooltip_menu_debounce_and_cadence() {
+    use ksni::{MenuItem, Status, Tray};
+    use syspilot_core::{PeripheralBattery, PeripheralKind, PeripheralSource, SystemSnapshot};
+    use tokio::sync::mpsc;
+
+    let (exit_tx, _exit_rx) = mpsc::channel(1);
+    let (periph_tx, mut periph_rx) = mpsc::channel(4);
+
+    // 1. Empty peripherals -> no Peripherals line in tooltip, Active status
+    let snap_empty = SystemSnapshot {
+        status: "FLIGHT_READY".into(),
+        cache_stale: false,
+        ..Default::default()
+    };
+    let tray_empty = crate::tray::SysPilotTray::new(
+        snap_empty,
+        SentinelStatus::default(),
+        None,
+        false,
+        None,
+        exit_tx.clone(),
+    );
+    assert!(!tray_empty.tool_tip().description.contains("Peripherals:"));
+    assert_eq!(tray_empty.status(), Status::Active);
+
+    // 2. Nominal + offline peripherals -> Peripherals line in tooltip, Active status
+    let snap_nominal = SystemSnapshot {
+        status: "FLIGHT_READY".into(),
+        cache_stale: false,
+        peripherals: vec![
+            PeripheralBattery {
+                name: "Keyboard".into(),
+                kind: PeripheralKind::Keyboard,
+                percentage: Some(61),
+                charging: false,
+                online: true,
+                source: PeripheralSource::RazerHidraw,
+                last_seen_epoch: Some(100),
+            },
+            PeripheralBattery {
+                name: "Mouse".into(),
+                kind: PeripheralKind::Mouse,
+                percentage: Some(100),
+                charging: false,
+                online: false,
+                source: PeripheralSource::RazerHidraw,
+                last_seen_epoch: Some(90),
+            },
+        ],
+        ..Default::default()
+    };
+    let mut tray_nominal = crate::tray::SysPilotTray::new(
+        snap_nominal,
+        SentinelStatus::default(),
+        None,
+        false,
+        None,
+        exit_tx.clone(),
+    )
+    .with_peripheral_refresh_tx(periph_tx);
+
+    let tip = tray_nominal.tool_tip();
+    assert!(
+        tip.description
+            .contains("Peripherals: Keyboard 61%, Mouse: offline (last 100%)")
+    );
+    assert_eq!(tray_nominal.status(), Status::Active);
+
+    // 3. Menu includes "Refresh Peripherals" and sends signal on activation
+    let mut menu = tray_nominal.menu();
+    let refresh_item = menu
+        .iter_mut()
+        .find_map(|item| match item {
+            MenuItem::Standard(s) if s.label.contains("Refresh Peripherals") => Some(s),
+            _ => None,
+        })
+        .expect("Refresh Peripherals menu item must exist");
+    assert!(refresh_item.enabled);
+    (refresh_item.activate)(&mut tray_nominal);
+    assert!(periph_rx.try_recv().is_ok());
+
+    // 4. Low battery (<= 10%, online, !charging) elevates status & icon
+    let snap_low = SystemSnapshot {
+        status: "FLIGHT_READY".into(),
+        cache_stale: false,
+        peripherals: vec![PeripheralBattery {
+            name: "Keyboard".into(),
+            kind: PeripheralKind::Keyboard,
+            percentage: Some(9),
+            charging: false,
+            online: true,
+            source: PeripheralSource::RazerHidraw,
+            last_seen_epoch: Some(100),
+        }],
+        ..Default::default()
+    };
+    let tray_low = crate::tray::SysPilotTray::new(
+        snap_low,
+        SentinelStatus::default(),
+        None,
+        false,
+        None,
+        exit_tx,
+    );
+    assert_eq!(tray_low.status(), Status::NeedsAttention);
+    assert_eq!(tray_low.icon_name(), "dialog-warning");
+    assert!(tray_low.tool_tip().description.contains("LOW BATTERY"));
+
+    // 5. Debounce (>= 5s) & adaptive Tier 2 cadence (300s vs 600s) & task mutex
+    let base = tokio::time::Instant::now();
+    assert!(!crate::is_peripheral_refresh_debounced(None, base));
+    assert!(crate::is_peripheral_refresh_debounced(
+        Some(base),
+        base + Duration::from_millis(4999)
+    ));
+    assert!(!crate::is_peripheral_refresh_debounced(
+        Some(base),
+        base + Duration::from_secs(5)
+    ));
+
+    let p_15 = PeripheralBattery {
+        name: "Kbd".into(),
+        kind: PeripheralKind::Keyboard,
+        percentage: Some(15),
+        charging: false,
+        online: true,
+        source: PeripheralSource::RazerHidraw,
+        last_seen_epoch: Some(100),
+    };
+    let p_16 = PeripheralBattery {
+        percentage: Some(16),
+        ..p_15.clone()
+    };
+    assert_eq!(
+        crate::select_tier2_peripheral_interval(std::slice::from_ref(&p_15)),
+        crate::PERIPHERAL_TIER2_TIGHT_INTERVAL
+    );
+    assert_eq!(
+        crate::select_tier2_peripheral_interval(std::slice::from_ref(&p_16)),
+        crate::PERIPHERAL_TIER2_NORMAL_INTERVAL
+    );
+    assert_eq!(
+        crate::next_adaptive_tier2_interval(
+            false,
+            crate::PERIPHERAL_TIER2_NORMAL_INTERVAL,
+            std::slice::from_ref(&p_15),
+        ),
+        None
+    );
+    assert_eq!(
+        crate::next_adaptive_tier2_interval(
+            true,
+            crate::PERIPHERAL_TIER2_NORMAL_INTERVAL,
+            std::slice::from_ref(&p_15),
+        ),
+        Some(crate::PERIPHERAL_TIER2_TIGHT_INTERVAL)
+    );
+    assert_eq!(
+        crate::next_adaptive_tier2_interval(
+            true,
+            crate::PERIPHERAL_TIER2_TIGHT_INTERVAL,
+            std::slice::from_ref(&p_15),
+        ),
+        None
+    );
+    assert_eq!(
+        crate::next_adaptive_tier2_interval(
+            true,
+            crate::PERIPHERAL_TIER2_TIGHT_INTERVAL,
+            std::slice::from_ref(&p_16),
+        ),
+        Some(crate::PERIPHERAL_TIER2_NORMAL_INTERVAL)
+    );
+
+    let rt = crate::build_tray_runtime().unwrap();
+    rt.block_on(async {
+        let mut pending = None;
+        let mut queued = false;
+        let mut last_manual = None;
+        assert!(crate::handle_manual_peripheral_refresh(
+            &mut last_manual,
+            base,
+            &mut pending,
+            &mut queued,
+            |_, _| Vec::new(),
+        ));
+        assert!(pending.is_some());
+        assert!(!queued);
+        assert!(!crate::handle_manual_peripheral_refresh(
+            &mut last_manual,
+            base + Duration::from_millis(4999),
+            &mut pending,
+            &mut queued,
+            |_, _| Vec::new(),
+        ));
+        assert!(!queued);
+        assert!(crate::handle_manual_peripheral_refresh(
+            &mut last_manual,
+            base + Duration::from_secs(5),
+            &mut pending,
+            &mut queued,
+            |_, _| Vec::new(),
+        ));
+        assert!(queued);
+        if let Some(h) = pending {
+            let _ = h.await;
+        }
+    });
 }

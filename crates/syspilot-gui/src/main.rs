@@ -1035,6 +1035,22 @@ fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
     })
 }
 
+fn attach_gui_peripherals_at(
+    mut snapshot: syspilot_core::SystemSnapshot,
+    sys_root: &std::path::Path,
+    cache_path: &std::path::Path,
+) -> syspilot_core::SystemSnapshot {
+    snapshot.peripherals = syspilot_core::read_cached_or_sysfs_peripherals_at(sys_root, cache_path);
+    snapshot
+}
+
+fn attach_gui_peripherals(
+    snapshot: syspilot_core::SystemSnapshot,
+) -> syspilot_core::SystemSnapshot {
+    let cache_path = syspilot_core::peripheral_battery_cache_path();
+    attach_gui_peripherals_at(snapshot, std::path::Path::new("/"), &cache_path)
+}
+
 fn should_reload_watcher(
     last_status_stamp: Option<FileStamp>,
     current_status_stamp: Option<FileStamp>,
@@ -1042,6 +1058,22 @@ fn should_reload_watcher(
     current_summary_stamp: Option<FileStamp>,
 ) -> bool {
     current_status_stamp != last_status_stamp || current_summary_stamp != last_summary_stamp
+}
+
+fn should_reload_watcher_with_peripherals(
+    last_status_stamp: Option<FileStamp>,
+    current_status_stamp: Option<FileStamp>,
+    last_summary_stamp: Option<FileStamp>,
+    current_summary_stamp: Option<FileStamp>,
+    last_periph_stamp: Option<FileStamp>,
+    current_periph_stamp: Option<FileStamp>,
+) -> bool {
+    should_reload_watcher(
+        last_status_stamp,
+        current_status_stamp,
+        last_summary_stamp,
+        current_summary_stamp,
+    ) || current_periph_stamp != last_periph_stamp
 }
 
 enum WatcherUpdate {
@@ -1057,6 +1089,7 @@ fn evaluate_watcher_reload(
     match syspilot_core::read_system_snapshot(status_path) {
         Ok(snapshot) => {
             *has_loaded_snapshot = true;
+            let snapshot = attach_gui_peripherals(snapshot);
             WatcherUpdate::Apply(Box::new(build_dashboard_view_model(&snapshot)))
         }
         Err(err) => {
@@ -1450,6 +1483,7 @@ where
         return false;
     }
     let vm_res = syspilot_core::read_system_snapshot(status_path)
+        .map(attach_gui_peripherals)
         .map(|snapshot| build_dashboard_view_model(&snapshot));
     let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| match vm_res {
         Ok(vm) => apply_dashboard_view_model(&ui_inst, &vm),
@@ -1473,6 +1507,7 @@ where
     let vm_res = match &triage_res {
         Ok(_) => Some(
             syspilot_core::read_system_snapshot(status_path)
+                .map(attach_gui_peripherals)
                 .map(|snapshot| build_dashboard_view_model(&snapshot)),
         ),
         Err(_) => None,
@@ -1841,6 +1876,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let status_path = syspilot_core::get_status_path();
     let initial_snapshot_loaded = match syspilot_core::read_system_snapshot(&status_path) {
         Ok(snapshot) => {
+            let snapshot = attach_gui_peripherals(snapshot);
             let vm = build_dashboard_view_model(&snapshot);
             apply_dashboard_view_model(&ui, &vm);
             true
@@ -2224,8 +2260,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let watcher_handle = std::thread::spawn(move || {
         let status_path = syspilot_core::get_status_path();
         let summary_path = syspilot_core::state_base().join("system-health/summary.json");
+        let periph_path = syspilot_core::peripheral_battery_cache_path();
         let mut last_status_stamp = file_stamp(&status_path);
         let mut last_summary_stamp = file_stamp(&summary_path);
+        let mut last_periph_stamp = file_stamp(&periph_path);
         let mut has_loaded_snapshot = initial_snapshot_loaded;
         while gui_running_watcher.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -2235,14 +2273,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let current_status_stamp = file_stamp(&status_path);
             let current_summary_stamp = file_stamp(&summary_path);
-            if should_reload_watcher(
+            let current_periph_stamp = file_stamp(&periph_path);
+            if should_reload_watcher_with_peripherals(
                 last_status_stamp,
                 current_status_stamp,
                 last_summary_stamp,
                 current_summary_stamp,
+                last_periph_stamp,
+                current_periph_stamp,
             ) {
                 last_status_stamp = current_status_stamp;
                 last_summary_stamp = current_summary_stamp;
+                last_periph_stamp = current_periph_stamp;
                 let update = evaluate_watcher_reload(&status_path, &mut has_loaded_snapshot);
                 let dispatch_res = ui_weak_watcher.upgrade_in_event_loop(move |ui_inst| {
                     apply_watcher_update(&ui_inst, update);
@@ -4860,5 +4902,113 @@ mod tests {
             },
         );
         assert_eq!(captured, vec![("refresh", true), ("post_triage", true)]);
+    }
+
+    #[test]
+    fn test_peripheral_low_battery_pod00_and_watcher_stamp() {
+        use slint::Model;
+        use syspilot_core::{PeripheralBattery, PeripheralKind, PeripheralSource, SystemSnapshot};
+
+        let mut snap = SystemSnapshot {
+            status: "FLIGHT_READY".into(),
+            cache_stale: false,
+            peripherals: vec![PeripheralBattery {
+                name: "Razer Mouse".into(),
+                kind: PeripheralKind::Mouse,
+                percentage: Some(10),
+                charging: false,
+                online: true,
+                source: PeripheralSource::RazerHidraw,
+                last_seen_epoch: Some(100),
+            }],
+            ..Default::default()
+        };
+
+        let vm_warn = DashboardViewModel::from_snapshot_inputs(
+            &snap,
+            &syspilot_core::RebootSafetyStatus::default(),
+            &syspilot_core::SentinelStatus::default(),
+            &syspilot_core::GamingReadinessStatus::default(),
+            "NVIDIA GeForce GTX 970",
+            env!("CARGO_PKG_VERSION"),
+        );
+        assert_eq!(vm_warn.anomalies.len(), 1);
+        assert_eq!(vm_warn.anomalies[0].label, "LOW BATTERY");
+        assert_eq!(vm_warn.anomalies[0].status, "WARN");
+        assert_eq!(vm_warn.pod00_accent_rgb, (255, 153, 0));
+        assert!(vm_warn.has_attention);
+
+        // Verify binding into AppWindow for both LCARS and Classic skins
+        init_headless_platform();
+        let ui = AppWindow::new().unwrap();
+        for is_lcars in [true, false] {
+            ui.set_is_lcars_skin(is_lcars);
+            apply_dashboard_view_model(&ui, &vm_warn);
+            assert_eq!(ui.get_anomalies().row_count(), 1);
+            assert_eq!(
+                ui.get_anomalies().row_data(0).unwrap().label.as_str(),
+                "LOW BATTERY"
+            );
+            assert_eq!(
+                ui.get_anomalies().row_data(0).unwrap().status.as_str(),
+                "WARN"
+            );
+        }
+
+        // 11%, charging, or offline must clear POD 00
+        snap.peripherals[0].percentage = Some(11);
+        assert!(
+            DashboardViewModel::from_snapshot_inputs(
+                &snap,
+                &syspilot_core::RebootSafetyStatus::default(),
+                &syspilot_core::SentinelStatus::default(),
+                &syspilot_core::GamingReadinessStatus::default(),
+                "NVIDIA GeForce GTX 970",
+                env!("CARGO_PKG_VERSION"),
+            )
+            .anomalies
+            .is_empty()
+        );
+
+        // Watcher stamp gate triggers on peripheral cache change
+        let s1 = Some(FileStamp {
+            modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(10),
+            len: 100,
+        });
+        let s2 = Some(FileStamp {
+            modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(11),
+            len: 100,
+        });
+        assert!(!should_reload_watcher_with_peripherals(
+            s1, s1, s1, s1, s1, s1
+        ));
+        assert!(should_reload_watcher_with_peripherals(
+            s1, s1, s1, s1, s1, s2
+        ));
+
+        // attach_gui_peripherals_at reads from cache when present
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!(
+            "syspilot-gui-periph-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let cache_path = tmp_root.join("run/syspilot/peripheral-battery.json");
+        let cache = syspilot_core::PeripheralBatteryCache {
+            schema_version: 1,
+            updated_epoch: 100,
+            devices: snap.peripherals.clone(),
+            tier1_devices: vec![],
+            tier2_devices: snap.peripherals.clone(),
+            razer_lkg: std::collections::BTreeMap::new(),
+        };
+        syspilot_core::write_peripheral_cache_atomic(&cache_path, &cache).unwrap();
+        let attached = attach_gui_peripherals_at(SystemSnapshot::default(), &tmp_root, &cache_path);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        assert_eq!(attached.peripherals.len(), 1);
+        assert_eq!(attached.peripherals[0].name, "Razer Mouse");
     }
 }

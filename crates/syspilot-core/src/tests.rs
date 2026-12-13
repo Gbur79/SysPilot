@@ -2098,6 +2098,47 @@ fn test_release_install_origin_and_upstream_fetch_hermetic() {
     });
 }
 
+#[test]
+fn test_open_regular_nofollow_and_read_bounded_regular_file() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path();
+    let regular = root.join("regular.txt");
+    std::fs::write(&regular, b"hello").unwrap();
+
+    // Regular file checks must precede FIFO so inverted `is_file()` guards fail fast without blocking.
+    assert!(crate::release::open_regular_nofollow(&regular).is_some());
+    let (bytes, _mtime) = crate::release::read_bounded_regular_file(&regular, 5).unwrap();
+    assert_eq!(bytes, b"hello");
+    assert!(crate::release::read_bounded_regular_file(&regular, 4).is_err());
+
+    let empty = root.join("empty.txt");
+    std::fs::write(&empty, b"").unwrap();
+    assert_eq!(
+        crate::release::read_bounded_regular_file(&empty, 0)
+            .unwrap()
+            .0,
+        b""
+    );
+
+    let missing = root.join("missing.txt");
+    assert!(crate::release::open_regular_nofollow(&missing).is_none());
+    assert!(crate::release::read_bounded_regular_file(&missing, 16).is_err());
+
+    let link = root.join("link.txt");
+    std::os::unix::fs::symlink(&regular, &link).unwrap();
+    assert!(crate::release::open_regular_nofollow(&link).is_none());
+    assert!(crate::release::read_bounded_regular_file(&link, 16).is_err());
+
+    assert!(crate::release::open_regular_nofollow(root).is_none());
+    assert!(crate::release::read_bounded_regular_file(root, 16).is_err());
+
+    let fifo = root.join("pipe.fifo");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    assert!(crate::release::open_regular_nofollow(&fifo).is_none());
+    assert!(crate::release::read_bounded_regular_file(&fifo, 16).is_err());
+}
+
 #[cfg(unix)]
 fn write_mock_executable(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -8492,4 +8533,79 @@ fn test_patch049_pcie_link_audit_5_archetypes_and_view_labels() {
             "PCIE LINK"
         ]
     );
+}
+
+#[test]
+fn test_peripheral_low_battery_anomalies_and_attention() {
+    use crate::gaming::GamingReadinessStatus;
+    use crate::models::SystemSnapshot;
+    use crate::peripheral_power::{PeripheralBattery, PeripheralKind, PeripheralSource};
+    use crate::reboot_safety::RebootSafetyStatus;
+    use crate::view::{RowSeverity, build_dashboard_anomalies, compute_attention_view};
+
+    let mut snap = SystemSnapshot {
+        status: "FLIGHT_READY".into(),
+        cache_stale: false,
+        peripherals: vec![
+            PeripheralBattery {
+                name: "Razer Keyboard".into(),
+                kind: PeripheralKind::Keyboard,
+                percentage: Some(10),
+                charging: false,
+                online: true,
+                source: PeripheralSource::RazerHidraw,
+                last_seen_epoch: Some(100),
+            },
+            PeripheralBattery {
+                name: "Razer Mouse".into(),
+                kind: PeripheralKind::Mouse,
+                percentage: Some(11),
+                charging: false,
+                online: true,
+                source: PeripheralSource::RazerHidraw,
+                last_seen_epoch: Some(100),
+            },
+            PeripheralBattery {
+                name: "Charging Pad".into(),
+                kind: PeripheralKind::Gamepad,
+                percentage: Some(5),
+                charging: true,
+                online: true,
+                source: PeripheralSource::SysfsPowerSupply,
+                last_seen_epoch: Some(100),
+            },
+            PeripheralBattery {
+                name: "Sleeping Mouse".into(),
+                kind: PeripheralKind::Mouse,
+                percentage: Some(2),
+                charging: false,
+                online: false,
+                source: PeripheralSource::RazerHidraw,
+                last_seen_epoch: Some(50),
+            },
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(snap.effective_status(), "PRE_FLIGHT_ATTENTION");
+    let anomalies = build_dashboard_anomalies(&snap);
+    assert_eq!(anomalies.len(), 1);
+    assert_eq!(anomalies[0].label, "LOW BATTERY");
+    assert_eq!(anomalies[0].status, "WARN");
+    assert_eq!(anomalies[0].severity, RowSeverity::Warn);
+    assert_eq!(anomalies[0].details, "RAZER KEYBOARD AT 10% — CHARGE SOON");
+
+    let attn = compute_attention_view(
+        &snap,
+        &RebootSafetyStatus::default(),
+        &GamingReadinessStatus::default(),
+    );
+    assert!(attn.visible);
+    assert_eq!(attn.badge_text, "ATTENTION");
+    assert!(attn.message.contains("Razer Keyboard at 10%"));
+
+    // Boundary: 11% -> no anomaly and FLIGHT_READY
+    snap.peripherals[0].percentage = Some(11);
+    assert_eq!(snap.effective_status(), "FLIGHT_READY");
+    assert!(build_dashboard_anomalies(&snap).is_empty());
 }

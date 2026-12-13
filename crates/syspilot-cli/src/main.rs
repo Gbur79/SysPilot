@@ -1,7 +1,5 @@
 use std::ffi::OsString;
-use std::fs::OpenOptions;
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,14 +8,13 @@ use syspilot_core::models::{
     CanonicalSummary, MAX_STATUS_BYTES, STALE_AFTER_SECS, is_pre_boot_modified,
     parse_canonical_summary,
 };
+use syspilot_core::read_bounded_regular_file;
 use syspilot_core::sys_root::sub_path;
 use syspilot_core::terminal::{find_program_at, is_executable};
 use syspilot_core::triage::{parse_proc_stat_btime, read_boot_epoch_secs_at};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_CONFIG_ENV_BYTES: usize = 65_536;
-const READ_NOFOLLOW_NONBLOCK: libc::c_int = 133_120;
-const _: () = assert!(READ_NOFOLLOW_NONBLOCK == (libc::O_NOFOLLOW | libc::O_NONBLOCK));
 
 const USAGE_TEXT: &str = "\
 Usage: syspilot [OPTION]
@@ -38,8 +35,8 @@ Usage: syspilot [OPTION]
   --copilot-shell             Open an interactive Goose SRE session
   --tray                      Start the StatusNotifierItem tray
   --faf-repair, --faf-setup   Setup or repair Forged Alliance Forever runner
-  --enable-autostart          Enable packaged systemd user service
-  --disable-autostart         Disable packaged systemd user service
+  --enable-autostart          Enable systemd user service
+  --disable-autostart         Disable systemd user service
   -v, --version               Print version information and exit
   -h, --help                  Show help
 
@@ -156,27 +153,6 @@ fn parse_config_env(content: &str) -> ConfigOverrides {
         }
     }
     cfg
-}
-
-fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, SystemTime), ()> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(READ_NOFOLLOW_NONBLOCK)
-        .open(path)
-        .map_err(|_| ())?;
-    let meta = file.metadata().map_err(|_| ())?;
-    if !meta.is_file() {
-        return Err(());
-    }
-    let mtime = meta.modified().map_err(|_| ())?;
-    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
-    file.take((max_bytes as u64) + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ())?;
-    if bytes.len() > max_bytes {
-        return Err(());
-    }
-    Ok((bytes, mtime))
 }
 
 fn load_effective_config(env: &CliEnv) -> (u64, Option<String>) {

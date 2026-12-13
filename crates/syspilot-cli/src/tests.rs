@@ -1,5 +1,5 @@
 use super::*;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::UNIX_EPOCH;
 
@@ -126,7 +126,7 @@ fn test_bounded_file_security_and_engine_checks() {
 
     let regular = root.join("ok.txt");
     fs::write(&regular, b"hello").unwrap();
-    assert!(read_bounded_regular_file(&regular, 5).is_ok());
+    assert_eq!(read_bounded_regular_file(&regular, 5).unwrap().0, b"hello");
     assert!(read_bounded_regular_file(&regular, 4).is_err());
 
     let link = root.join("link.txt");

@@ -23,6 +23,7 @@ mutants_diff=0
 mutants_list=0
 run_cov=0
 gui_smoke=0
+skip_footprint=0
 cov_fail_under="${SYSPILOT_COV_FAIL_UNDER:-}"
 while (( $# > 0 )); do
     case "$1" in
@@ -32,6 +33,10 @@ while (( $# > 0 )); do
             ;;
         --gui-smoke)
             gui_smoke=1
+            shift
+            ;;
+        --skip-footprint)
+            skip_footprint=1
             shift
             ;;
         --cov|--coverage)
@@ -78,7 +83,47 @@ fi
 cd -- "$target_dir"
 err_log="/tmp/syspilot-build-err.log"
 
+cargo_target_base="${CARGO_TARGET_DIR:-$target_dir/target}"
+if [[ "$cargo_target_base" != /* ]]; then
+    cargo_target_base="$target_dir/$cargo_target_base"
+fi
+
+probe_target_space() {
+    local probe="$1"
+    while [[ ! -d "$probe" && "$probe" != "/" ]]; do
+        probe=$(dirname -- "$probe")
+    done
+    df -PkT "$probe" 2>/dev/null | awk 'NR==2 {printf "%s\t%s\t%s\n", $2, $5, $7}' || true
+}
+
+low_space_hint() {
+    local log_file="${1:-}"
+    local fs_info fstype avail_kb mount_pt avail_mb
+    fs_info=$(probe_target_space "$cargo_target_base")
+    IFS=$' \t\n' read -r fstype avail_kb mount_pt <<< "$fs_info"
+    if [[ -n "$avail_kb" && "$avail_kb" =~ ^[0-9]+$ ]]; then
+        avail_mb=$((avail_kb / 1024))
+        if (( avail_kb < 1048576 )) || { [[ -n "$log_file" && -f "$log_file" ]] && grep -qiE 'No space left on device|ENOSPC|file truncated' "$log_file"; }; then
+            printf 'low %s space on %s (%sMiB free at %s; use disk-backed CARGO_TARGET_DIR=/var/tmp/syspilot-target)' "${fstype:-fs}" "$cargo_target_base" "$avail_mb" "${mount_pt:-/}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 if (( ! mutants_list )); then
+IFS=$' \t\n' read -r _pre_fs _pre_kb _pre_mp <<< "$(probe_target_space "$cargo_target_base")"
+if [[ -n "${_pre_kb:-}" && "$_pre_kb" =~ ^[0-9]+$ ]] && (( _pre_kb < 262144 )); then
+    _pre_mb=$((_pre_kb / 1024))
+    if (( quiet )); then
+        echo "RUST_VERIFY: FAIL | TESTS: UNTESTED | CLIPPY: UNTESTED | FMT: UNTESTED | TARGET: syspilot-workspace"
+        echo "DIAG_1: STEP=disk_space;EXIT=1;TARGET=$cargo_target_base"
+        echo "DIAG_2: SUMMARY=insufficient ${_pre_fs:-fs} space on ${cargo_target_base} (${_pre_mb}MiB free at ${_pre_mp:-/}; use disk-backed CARGO_TARGET_DIR=/var/tmp/syspilot-target)"
+    else
+        echo "Error: insufficient ${_pre_fs:-fs} space on ${cargo_target_base} (${_pre_mb}MiB free at ${_pre_mp:-/}; use disk-backed CARGO_TARGET_DIR=/var/tmp/syspilot-target)." >&2
+    fi
+    exit 1
+fi
 # 1. Formatting
 fmt_out=""
 if ! fmt_out=$(cargo fmt --check 2>&1); then
@@ -100,14 +145,15 @@ fi
 clippy_out=""
 if ! clippy_out=$(cargo clippy --locked --all-targets -- -D warnings -D clippy::dbg_macro -D clippy::unimplemented -D clippy::await_holding_lock -D clippy::let_underscore_future 2>&1); then
     echo "$clippy_out" > "$err_log"
+    space_hint=$(low_space_hint "$err_log" || true)
     if (( quiet )); then
         echo "RUST_VERIFY: FAIL | TESTS: UNTESTED | CLIPPY: FAIL | FMT: PASS | TARGET: syspilot-workspace"
         echo "DIAG_1: STEP=clippy;EXIT=1;TARGET=syspilot-workspace"
         first_line=$(grep -m1 "error:" <<< "$clippy_out" | tr '|' '_' || true)
-        echo "DIAG_2: SUMMARY=${first_line:-cargo clippy failed}"
+        echo "DIAG_2: SUMMARY=${first_line:-cargo clippy failed}${space_hint:+ (${space_hint})}"
         echo "FULL_LOG: $err_log"
     else
-        echo "cargo clippy failed:" >&2
+        echo "cargo clippy failed${space_hint:+ (${space_hint})}:" >&2
         echo "$clippy_out" >&2
     fi
     exit 1
@@ -134,14 +180,15 @@ fi
 test_out=""
 if ! test_out=$(cargo test --locked 2>&1); then
     echo "$test_out" > "$err_log"
+    space_hint=$(low_space_hint "$err_log" || true)
     if (( quiet )); then
         echo "RUST_VERIFY: FAIL | TESTS: FAIL | CLIPPY: PASS | FMT: PASS | TARGET: syspilot-workspace"
         echo "DIAG_1: STEP=test;EXIT=1;TARGET=syspilot-workspace"
         failed_test=$(grep -m1 "FAILED" <<< "$test_out" | tr '|' '_' || true)
-        echo "DIAG_2: SUMMARY=${failed_test:-cargo test assertions failed}"
+        echo "DIAG_2: SUMMARY=${failed_test:-cargo test assertions failed}${space_hint:+ (${space_hint})}"
         echo "FULL_LOG: $err_log"
     else
-        echo "cargo test failed:" >&2
+        echo "cargo test failed${space_hint:+ (${space_hint})}:" >&2
         echo "$test_out" >&2
     fi
     exit 1
@@ -189,71 +236,101 @@ fi
 footprint_out=""
 footprint_tag=""
 footprint_rc=0
-footprint_out=$("$script_dir/bench-footprint.sh" --smoke -q 2>&1) || footprint_rc=$?
-if (( footprint_rc != 0 )) && [[ "$footprint_out" != *"STALE_RELEASE: YES"* ]]; then
-    echo "$footprint_out" > "$err_log"
-    if (( quiet )); then
-        echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: FAIL | TARGET: syspilot-workspace"
-        echo "DIAG_1: STEP=footprint;EXIT=1;TARGET=syspilot-workspace"
-        first_line=$(echo "$footprint_out" | head -n 1 | tr '|' '_')
-        echo "DIAG_2: SUMMARY=${first_line:-bench-footprint failed}"
-        echo "FULL_LOG: $err_log"
-    else
-        echo "bench-footprint failed:" >&2
-        echo "$footprint_out" >&2
-    fi
-    exit 1
-fi
-if [[ "$footprint_out" == *"STALE_RELEASE: YES"* ]]; then
+if (( skip_footprint )); then
     if [[ "${SYSPILOT_STRICT_FOOTPRINT:-0}" == "1" ]]; then
+        if (( quiet )); then
+            echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: FAIL | TARGET: syspilot-workspace"
+            echo "DIAG_1: STEP=footprint;EXIT=1;TARGET=syspilot-workspace"
+            echo "DIAG_2: SUMMARY=--skip-footprint is forbidden when SYSPILOT_STRICT_FOOTPRINT=1"
+        else
+            echo "Error: --skip-footprint cannot be used while SYSPILOT_STRICT_FOOTPRINT=1." >&2
+        fi
+        exit 1
+    fi
+    footprint_tag=" | FOOTPRINT: SKIP"
+else
+    footprint_out=$("$script_dir/bench-footprint.sh" --smoke -q 2>&1) || footprint_rc=$?
+    stale_release=0
+    no_release=0
+    if [[ "$footprint_out" == *"STALE_RELEASE: YES"* ]]; then
+        stale_release=1
+    elif (( footprint_rc != 0 )) && [[ "$footprint_out" == *"binary not found"* ]]; then
+        no_release=1
+    fi
+    if (( footprint_rc != 0 && !stale_release && !no_release )); then
         echo "$footprint_out" > "$err_log"
         if (( quiet )); then
-            echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: STALE_RELEASE | TARGET: syspilot-workspace"
-            echo "DIAG_1: STEP=footprint;EXIT=1;TARGET=syspilot-tray"
-            echo "DIAG_2: SUMMARY=STALE_RELEASE detected with SYSPILOT_STRICT_FOOTPRINT=1 (run ALLOW_LTO_RELEASE=1 cargo build --release --locked -p syspilot-tray)"
+            echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: FAIL | TARGET: syspilot-workspace"
+            echo "DIAG_1: STEP=footprint;EXIT=1;TARGET=syspilot-workspace"
+            first_line=$(echo "$footprint_out" | head -n 1 | tr '|' '_')
+            echo "DIAG_2: SUMMARY=${first_line:-bench-footprint failed}"
             echo "FULL_LOG: $err_log"
         else
-            echo "Error: STALE_RELEASE detected while SYSPILOT_STRICT_FOOTPRINT=1." >&2
-            echo "DIAG_1: STEP=footprint;EXIT=1;TARGET=syspilot-tray" >&2
-            echo "DIAG_2: SUMMARY=run ALLOW_LTO_RELEASE=1 cargo build --release --locked -p syspilot-tray" >&2
+            echo "bench-footprint failed:" >&2
+            echo "$footprint_out" >&2
         fi
         exit 1
     fi
-    debug_build_out=""
-    if ! debug_build_out=$(cargo build --locked -p syspilot-tray --bin syspilot-tray 2>&1); then
-        echo "$debug_build_out" > "$err_log"
-        if (( quiet )); then
-            echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: FAIL | TARGET: syspilot-tray"
-            echo "DIAG_1: STEP=footprint_debug_build;EXIT=1;TARGET=syspilot-tray"
-            first_line="${debug_build_out%%$'\n'*}"
-            first_line="${first_line//|/_}"
-            echo "DIAG_2: SUMMARY=${first_line:-cargo build debug syspilot-tray failed}"
-            echo "FULL_LOG: $err_log"
-        else
-            echo "cargo build --locked -p syspilot-tray --bin syspilot-tray failed:" >&2
-            echo "$debug_build_out" >&2
+    if (( stale_release || no_release )); then
+        reason_tag="STALE_RELEASE"
+        if (( no_release )); then
+            reason_tag="NO_RELEASE"
         fi
-        exit 1
-    fi
-    ws_root="${SYSPILOT_PROJECT_ROOT:-$(cd -- "$script_dir/.." && pwd -P)}"
-    debug_tray_bin="${CARGO_TARGET_DIR:-$ws_root/target}/debug/syspilot-tray"
-    struct_out=""
-    if ! struct_out=$("$script_dir/bench-footprint.sh" --smoke -q --bin "$debug_tray_bin" --structural-only 2>&1); then
-        echo "$struct_out" > "$err_log"
-        if (( quiet )); then
-            echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: FAIL | TARGET: syspilot-tray"
-            echo "DIAG_1: STEP=footprint_structural;EXIT=1;TARGET=syspilot-tray"
-            first_line="${struct_out%%$'\n'*}"
-            first_line="${first_line//|/_}"
-            echo "DIAG_2: SUMMARY=${first_line:-structural footprint failed}"
-            echo "FULL_LOG: $err_log"
-        else
-            echo "bench-footprint --structural-only failed:" >&2
-            echo "$struct_out" >&2
+        if [[ "${SYSPILOT_STRICT_FOOTPRINT:-0}" == "1" ]]; then
+            echo "$footprint_out" > "$err_log"
+            if (( quiet )); then
+                echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: ${reason_tag} | TARGET: syspilot-workspace"
+                echo "DIAG_1: STEP=footprint;EXIT=1;TARGET=syspilot-tray"
+                echo "DIAG_2: SUMMARY=${reason_tag} detected with SYSPILOT_STRICT_FOOTPRINT=1 (run ALLOW_LTO_RELEASE=1 cargo build --release --locked -p syspilot-tray)"
+                echo "FULL_LOG: $err_log"
+            else
+                echo "Error: ${reason_tag} detected while SYSPILOT_STRICT_FOOTPRINT=1." >&2
+                echo "DIAG_1: STEP=footprint;EXIT=1;TARGET=syspilot-tray" >&2
+                echo "DIAG_2: SUMMARY=run ALLOW_LTO_RELEASE=1 cargo build --release --locked -p syspilot-tray" >&2
+            fi
+            exit 1
         fi
-        exit 1
+        debug_build_out=""
+        if ! debug_build_out=$(cargo build --locked -p syspilot-tray --bin syspilot-tray 2>&1); then
+            echo "$debug_build_out" > "$err_log"
+            space_hint=$(low_space_hint "$err_log" || true)
+            if (( quiet )); then
+                echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: FAIL | TARGET: syspilot-tray"
+                echo "DIAG_1: STEP=footprint_debug_build;EXIT=1;TARGET=syspilot-tray"
+                first_line="${debug_build_out%%$'\n'*}"
+                first_line="${first_line//|/_}"
+                echo "DIAG_2: SUMMARY=${first_line:-cargo build debug syspilot-tray failed}${space_hint:+ (${space_hint})}"
+                echo "FULL_LOG: $err_log"
+            else
+                echo "cargo build --locked -p syspilot-tray --bin syspilot-tray failed${space_hint:+ (${space_hint})}:" >&2
+                echo "$debug_build_out" >&2
+            fi
+            exit 1
+        fi
+        ws_root="${SYSPILOT_PROJECT_ROOT:-$(cd -- "$script_dir/.." && pwd -P)}"
+        ws_target_base="${CARGO_TARGET_DIR:-$ws_root/target}"
+        if [[ "$ws_target_base" != /* ]]; then
+            ws_target_base="$ws_root/$ws_target_base"
+        fi
+        debug_tray_bin="$ws_target_base/debug/syspilot-tray"
+        struct_out=""
+        if ! struct_out=$("$script_dir/bench-footprint.sh" --smoke -q --bin "$debug_tray_bin" --structural-only 2>&1); then
+            echo "$struct_out" > "$err_log"
+            if (( quiet )); then
+                echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: FAIL | TARGET: syspilot-tray"
+                echo "DIAG_1: STEP=footprint_structural;EXIT=1;TARGET=syspilot-tray"
+                first_line="${struct_out%%$'\n'*}"
+                first_line="${first_line//|/_}"
+                echo "DIAG_2: SUMMARY=${first_line:-structural footprint failed}"
+                echo "FULL_LOG: $err_log"
+            else
+                echo "bench-footprint --structural-only failed:" >&2
+                echo "$struct_out" >&2
+            fi
+            exit 1
+        fi
+        footprint_tag=" | FOOTPRINT: ${reason_tag}(STRUCTURAL_PASS)"
     fi
-    footprint_tag=" | FOOTPRINT: STALE_RELEASE(STRUCTURAL_PASS)"
 fi
 
 # 4a. GUI Dual-Skin Smoke Test (--gui-smoke)
@@ -662,8 +739,10 @@ if (( quiet )); then
     echo "RUST_VERIFY: PASS | TESTS: core: ${core_count} | cli: ${cli_count} | tray: ${tray_count} | gui: ${gui_count} | Total: ${total_tests}/${total_tests} | CLIPPY: CLEAN | FMT: CLEAN | LINT: CLEAN${gui_smoke_tag}${footprint_tag}${cov_tag}${mutants_tag} | TARGET: syspilot-workspace"
 else
     echo "✔ All Rust checks passed: fmt, clippy, universalism lint, ${total_tests} tests (core: ${core_count}, cli: ${cli_count}, tray: ${tray_count}, gui: ${gui_count}), and footprint benchmark${gui_smoke_tag}${cov_tag}${mutants_tag}."
-    if [[ -n "$footprint_tag" ]]; then
+    if [[ "$footprint_tag" == *"STALE_RELEASE"* ]]; then
         echo "Warning: target/release/syspilot-tray is older than source files (run 'cargo build --release --bin syspilot-tray' to refresh)." >&2
+    elif [[ "$footprint_tag" == *"NO_RELEASE"* ]]; then
+        echo "Notice: target/release/syspilot-tray not built yet; structural debug footprint check passed." >&2
     fi
 fi
 exit 0

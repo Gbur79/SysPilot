@@ -1,0 +1,909 @@
+use super::*;
+use std::collections::VecDeque;
+use std::os::unix::fs::symlink;
+use tempfile::TempDir;
+
+fn make_razer_resp(
+    status: u8,
+    tx: u8,
+    data_size: u8,
+    cmd_class: u8,
+    cmd_id: u8,
+    args: &[u8],
+) -> [u8; RAZER_REPORT_LEN] {
+    let mut frame = [0u8; RAZER_REPORT_LEN];
+    frame[0] = status;
+    frame[1] = tx;
+    frame[5] = data_size;
+    frame[6] = cmd_class;
+    frame[7] = cmd_id;
+    let copy_len = args.len().min(80);
+    frame[8..8 + copy_len].copy_from_slice(&args[..copy_len]);
+    frame[88] = compute_razer_crc(&frame);
+    frame
+}
+
+struct MockTransport {
+    responses: VecDeque<std::io::Result<[u8; RAZER_REPORT_LEN]>>,
+    requests: Vec<[u8; RAZER_REPORT_LEN]>,
+}
+
+impl MockTransport {
+    fn new(responses: Vec<std::io::Result<[u8; RAZER_REPORT_LEN]>>) -> Self {
+        Self {
+            responses: responses.into(),
+            requests: Vec::new(),
+        }
+    }
+}
+
+impl RazerTransport for MockTransport {
+    fn send_and_recv(
+        &mut self,
+        req: &[u8; RAZER_REPORT_LEN],
+    ) -> std::io::Result<[u8; RAZER_REPORT_LEN]> {
+        self.requests.push(*req);
+        self.responses
+            .pop_front()
+            .unwrap_or_else(|| Err(std::io::Error::other("unexpected mock call")))
+    }
+}
+
+#[test]
+fn test_alert_and_tight_polling_predicates_and_formatting() {
+    let p_low = PeripheralBattery {
+        name: "Razer Keyboard".into(),
+        kind: PeripheralKind::Keyboard,
+        percentage: Some(10),
+        charging: false,
+        online: true,
+        source: PeripheralSource::RazerHidraw,
+        last_seen_epoch: Some(100),
+    };
+    assert!(is_peripheral_low_battery(&p_low));
+    assert!(is_peripheral_tight_polling_needed(std::slice::from_ref(
+        &p_low
+    )));
+
+    let p_11 = PeripheralBattery {
+        percentage: Some(11),
+        ..p_low.clone()
+    };
+    assert!(!is_peripheral_low_battery(&p_11));
+    assert!(is_peripheral_tight_polling_needed(&[p_11]));
+
+    let p_15 = PeripheralBattery {
+        percentage: Some(15),
+        ..p_low.clone()
+    };
+    assert!(is_peripheral_tight_polling_needed(&[p_15]));
+
+    let p_16 = PeripheralBattery {
+        percentage: Some(16),
+        ..p_low.clone()
+    };
+    assert!(!is_peripheral_tight_polling_needed(&[p_16]));
+
+    let p_charging_0 = PeripheralBattery {
+        percentage: Some(0),
+        charging: true,
+        ..p_low.clone()
+    };
+    assert!(!is_peripheral_low_battery(&p_charging_0));
+    assert!(!is_peripheral_tight_polling_needed(std::slice::from_ref(
+        &p_charging_0
+    )));
+
+    let p_offline_5 = PeripheralBattery {
+        percentage: Some(5),
+        online: false,
+        ..p_low.clone()
+    };
+    assert!(!is_peripheral_low_battery(&p_offline_5));
+    assert!(!is_peripheral_tight_polling_needed(std::slice::from_ref(
+        &p_offline_5
+    )));
+
+    let p_none = PeripheralBattery {
+        percentage: None,
+        ..p_low.clone()
+    };
+    assert!(!is_peripheral_low_battery(&p_none));
+
+    assert_eq!(format_peripheral_tooltip_line(&[]), None);
+    let formatted = format_peripheral_tooltip_line(&[
+        PeripheralBattery {
+            name: "Keyboard".into(),
+            kind: PeripheralKind::Keyboard,
+            percentage: Some(61),
+            charging: false,
+            online: true,
+            source: PeripheralSource::RazerHidraw,
+            last_seen_epoch: Some(100),
+        },
+        PeripheralBattery {
+            name: "Mouse".into(),
+            kind: PeripheralKind::Mouse,
+            percentage: Some(100),
+            charging: false,
+            online: false,
+            source: PeripheralSource::RazerHidraw,
+            last_seen_epoch: Some(90),
+        },
+        p_charging_0,
+        PeripheralBattery {
+            name: "Pad".into(),
+            kind: PeripheralKind::Gamepad,
+            percentage: None,
+            charging: false,
+            online: true,
+            source: PeripheralSource::SysfsPowerSupply,
+            last_seen_epoch: Some(90),
+        },
+        PeripheralBattery {
+            name: "OldMouse".into(),
+            kind: PeripheralKind::Mouse,
+            percentage: None,
+            charging: false,
+            online: false,
+            source: PeripheralSource::RazerHidraw,
+            last_seen_epoch: None,
+        },
+        PeripheralBattery {
+            name: "Plugged".into(),
+            kind: PeripheralKind::Keyboard,
+            percentage: None,
+            charging: true,
+            online: true,
+            source: PeripheralSource::SysfsPowerSupply,
+            last_seen_epoch: None,
+        },
+    ])
+    .unwrap();
+    assert_eq!(
+        formatted,
+        "Peripherals: Keyboard 61%, Mouse: offline (last 100%), Razer Keyboard 0% (charging), Pad online, OldMouse: offline, Plugged charging"
+    );
+}
+
+#[test]
+fn test_sysfs_peripherals_scope_bounds_and_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let ps = tmp.path().join("sys/class/power_supply");
+    fs::create_dir_all(&ps).unwrap();
+
+    // Excluded: System scope (laptop BAT0)
+    let bat0 = ps.join("BAT0");
+    fs::create_dir_all(&bat0).unwrap();
+    fs::write(bat0.join("scope"), "System\n").unwrap();
+    fs::write(bat0.join("capacity"), "5\n").unwrap();
+    fs::write(bat0.join("status"), "Discharging\n").unwrap();
+
+    // Excluded: missing scope (AC)
+    let ac = ps.join("AC");
+    fs::create_dir_all(&ac).unwrap();
+    fs::write(ac.join("online"), "1\n").unwrap();
+
+    // Included: real sysfs-style symlinked Device directory (Logitech Mouse)
+    let backing_mouse = tmp
+        .path()
+        .join("sys/devices/hidpp/power_supply/hidpp_battery_0");
+    fs::create_dir_all(&backing_mouse).unwrap();
+    fs::write(backing_mouse.join("scope"), "Device\n").unwrap();
+    fs::write(backing_mouse.join("capacity"), "0\n").unwrap();
+    fs::write(backing_mouse.join("status"), "Discharging\n").unwrap();
+    fs::write(backing_mouse.join("model_name"), "MX Master 3S\n").unwrap();
+    fs::write(backing_mouse.join("type"), "Battery\n").unwrap();
+    symlink(
+        "../../devices/hidpp/power_supply/hidpp_battery_0",
+        ps.join("hidpp_battery_0"),
+    )
+    .unwrap();
+
+    // Included: Charging at 100% Keyboard
+    let kbd = ps.join("hid-kbd");
+    fs::create_dir_all(&kbd).unwrap();
+    fs::write(kbd.join("scope"), "Device\n").unwrap();
+    fs::write(kbd.join("capacity"), "100\n").unwrap();
+    fs::write(kbd.join("status"), "Charging\n").unwrap();
+    fs::write(kbd.join("type"), "Keyboard\n").unwrap();
+
+    // Invalid capacity 101 -> percentage None, online false
+    let bad_cap = ps.join("hid-pad");
+    fs::create_dir_all(&bad_cap).unwrap();
+    fs::write(bad_cap.join("scope"), "Device\n").unwrap();
+    fs::write(bad_cap.join("capacity"), "101\n").unwrap();
+    fs::write(bad_cap.join("model_name"), "Xbox Controller\n").unwrap();
+
+    // Explicit offline via online=0
+    let offline_online = ps.join("hid-off-online");
+    fs::create_dir_all(&offline_online).unwrap();
+    fs::write(offline_online.join("scope"), "Device\n").unwrap();
+    fs::write(offline_online.join("capacity"), "55\n").unwrap();
+    fs::write(offline_online.join("online"), "0\n").unwrap();
+    fs::write(offline_online.join("present"), "1\n").unwrap();
+
+    // Explicit offline via present=0
+    let offline_present = ps.join("hid-off-present");
+    fs::create_dir_all(&offline_present).unwrap();
+    fs::write(offline_present.join("scope"), "Device\n").unwrap();
+    fs::write(offline_present.join("capacity"), "65\n").unwrap();
+    fs::write(offline_present.join("online"), "1\n").unwrap();
+    fs::write(offline_present.join("present"), "0\n").unwrap();
+
+    // Symlinked scope file must be rejected by read_bounded_regular_file
+    let sym_dev = ps.join("sym-dev");
+    fs::create_dir_all(&sym_dev).unwrap();
+    fs::write(tmp.path().join("scope_target"), "Device\n").unwrap();
+    symlink(tmp.path().join("scope_target"), sym_dev.join("scope")).unwrap();
+    fs::write(sym_dev.join("capacity"), "50\n").unwrap();
+
+    let devices = read_sysfs_peripherals_at_epoch(tmp.path(), 1_700_000_000);
+    assert_eq!(devices.len(), 5);
+
+    let off_online = devices.iter().find(|d| d.name == "hid-off-online").unwrap();
+    assert!(!off_online.online);
+    assert_eq!(off_online.percentage, Some(55));
+    assert_eq!(off_online.last_seen_epoch, None);
+
+    let off_present = devices
+        .iter()
+        .find(|d| d.name == "hid-off-present")
+        .unwrap();
+    assert!(!off_present.online);
+    assert_eq!(off_present.percentage, Some(65));
+    assert_eq!(off_present.last_seen_epoch, None);
+
+    let pad = devices
+        .iter()
+        .find(|d| d.name == "Xbox Controller")
+        .unwrap();
+    assert_eq!(pad.kind, PeripheralKind::Gamepad);
+    assert_eq!(pad.percentage, None);
+    assert!(!pad.online);
+
+    let kbd_dev = devices.iter().find(|d| d.name == "hid-kbd").unwrap();
+    assert_eq!(kbd_dev.kind, PeripheralKind::Keyboard);
+    assert_eq!(kbd_dev.percentage, Some(100));
+    assert!(kbd_dev.charging);
+    assert!(kbd_dev.online);
+
+    let mouse = devices.iter().find(|d| d.name == "MX Master 3S").unwrap();
+    assert_eq!(mouse.kind, PeripheralKind::Mouse);
+    assert_eq!(mouse.percentage, Some(0));
+    assert!(!mouse.charging);
+    assert!(mouse.online);
+    assert!(is_peripheral_low_battery(mouse));
+}
+
+#[test]
+fn test_razer_frame_crc_and_parsers() {
+    assert_eq!(HIDIOCSFEATURE_91, 0xc05b_4806);
+    assert_eq!(HIDIOCGFEATURE_91, 0xc05b_4807);
+
+    let req = build_razer_report(0x9f, 0x16, 0x00, 0x82);
+    assert_eq!(req[1], 0x9f);
+    assert_eq!(req[5], 0x16);
+    assert_eq!(req[6], 0x00);
+    assert_eq!(req[7], 0x82);
+    assert_eq!(req[88], 0x94);
+    assert_eq!(compute_razer_crc(&req), 0x94);
+
+    let mut boundary_frame = [0xffu8; RAZER_REPORT_LEN];
+    boundary_frame[2..88].fill(0);
+    boundary_frame[2] = 0x01;
+    boundary_frame[87] = 0x02;
+    assert_eq!(compute_razer_crc(&boundary_frame), 0x03);
+
+    let serial_resp = make_razer_resp(0x02, 0x9f, 0x16, 0x00, 0x82, b"PM2505F65600067\0");
+    assert_eq!(
+        parse_razer_serial(&serial_resp, 0x9f).unwrap(),
+        "PM2505F65600067"
+    );
+
+    let mut bad_crc = serial_resp;
+    bad_crc[88] ^= 0xff;
+    assert_eq!(
+        parse_razer_serial(&bad_crc, 0x9f),
+        Err(RazerResponseError::BadCrc)
+    );
+
+    let wrong_tx = make_razer_resp(0x02, 0x1f, 0x16, 0x00, 0x82, b"PM2505F65600067");
+    assert_eq!(
+        parse_razer_serial(&wrong_tx, 0x9f),
+        Err(RazerResponseError::HeaderMismatch)
+    );
+
+    let wrong_class = make_razer_resp(0x02, 0x9f, 0x16, 0x07, 0x82, b"PM2505F65600067");
+    assert_eq!(
+        parse_razer_serial(&wrong_class, 0x9f),
+        Err(RazerResponseError::HeaderMismatch)
+    );
+
+    let wrong_id = make_razer_resp(0x02, 0x9f, 0x16, 0x00, 0x80, b"PM2505F65600067");
+    assert_eq!(
+        parse_razer_serial(&wrong_id, 0x9f),
+        Err(RazerResponseError::HeaderMismatch)
+    );
+
+    let busy = make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"");
+    assert_eq!(
+        parse_razer_serial(&busy, 0x9f),
+        Err(RazerResponseError::Busy)
+    );
+
+    let timeout = make_razer_resp(0x04, 0x9f, 0x16, 0x00, 0x82, b"");
+    assert_eq!(
+        parse_razer_serial(&timeout, 0x9f),
+        Err(RazerResponseError::Timeout)
+    );
+
+    let failed = make_razer_resp(0x03, 0x9f, 0x16, 0x00, 0x82, b"");
+    assert_eq!(
+        parse_razer_serial(&failed, 0x9f),
+        Err(RazerResponseError::CommandFailed(0x03))
+    );
+
+    let empty_serial = make_razer_resp(0x02, 0x9f, 0x16, 0x00, 0x82, b"\0\0");
+    assert_eq!(
+        parse_razer_serial(&empty_serial, 0x9f),
+        Err(RazerResponseError::EmptyOrInvalidSerial)
+    );
+
+    let batt_0 = make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x80, &[0x00, 0]);
+    let batt_156 = make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x80, &[0x00, 156]);
+    let batt_255 = make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x80, &[0x00, 255]);
+    assert_eq!(parse_razer_battery(&batt_0, 0x1f).unwrap(), 0);
+    assert_eq!(parse_razer_battery(&batt_156, 0x1f).unwrap(), 61);
+    assert_eq!(parse_razer_battery(&batt_255, 0x1f).unwrap(), 100);
+
+    let chg_false = make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x84, &[0x00, 0]);
+    let chg_true = make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x84, &[0x00, 1]);
+    assert!(!parse_razer_charging(&chg_false, 0x1f).unwrap());
+    assert!(parse_razer_charging(&chg_true, 0x1f).unwrap());
+}
+
+#[test]
+fn test_razer_probe_retry_dedup_and_lkg_offline() {
+    let mut lkg = BTreeMap::new();
+    // Poll 1: Keyboard busy once then succeeds (raw=0 && charging=false -> 0% alert!);
+    // Mouse succeeds (raw=255 -> 100%), even though GET_CHARGING fails once then succeeds
+    let mut transport1 = MockTransport::new(vec![
+        Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(
+            0x02,
+            0x9f,
+            0x16,
+            0x00,
+            0x82,
+            b"PM2505F65600067",
+        )),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x80, &[0x00, 0])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x84, &[0x00, 0])),
+        Ok(make_razer_resp(
+            0x02,
+            0x1f,
+            0x16,
+            0x00,
+            0x82,
+            b"PM2517H26600463",
+        )),
+        Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x80, &[0x00, 255])),
+        Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x84, &[0x00, 1])),
+    ]);
+    let res1 = probe_razer_slots_with_transport(
+        &mut transport1,
+        0x1532,
+        0x0290,
+        1000,
+        Duration::ZERO,
+        &mut lkg,
+    );
+    assert_eq!(res1.len(), 2);
+    assert!(res1[0].online);
+    assert_eq!(res1[0].percentage, Some(0));
+    assert!(!res1[0].charging);
+    assert!(is_peripheral_low_battery(&res1[0]));
+    assert!(res1[1].online);
+    assert_eq!(res1[1].percentage, Some(100));
+    assert!(res1[1].charging);
+    assert!(!is_peripheral_low_battery(&res1[1]));
+
+    // Poll 2: Mouse is switched off (status=0x01 for all 3 attempts) -> LKG offline (last 100%),
+    // Keyboard serial responds with duplicate serial on mouse? No, keyboard stays online (raw=0, charging=true)
+    let mut transport2 = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x9f,
+            0x16,
+            0x00,
+            0x82,
+            b"PM2505F65600067",
+        )),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x80, &[0x00, 0])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x84, &[0x00, 1])),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+    ]);
+    let res2 = probe_razer_slots_with_transport(
+        &mut transport2,
+        0x1532,
+        0x0290,
+        2000,
+        Duration::ZERO,
+        &mut lkg,
+    );
+    assert_eq!(res2.len(), 2);
+    assert!(res2[0].online);
+    assert!(res2[0].charging);
+    assert!(!is_peripheral_low_battery(&res2[0]));
+    assert!(!res2[1].online);
+    assert_eq!(res2[1].percentage, Some(100));
+    assert_eq!(res2[1].last_seen_epoch, Some(1000));
+    assert!(!is_peripheral_low_battery(&res2[1]));
+
+    // Poll 3: Duplicate serial across slots is deduplicated; empty serial with raw=255 stays offline
+    let mut lkg_empty = BTreeMap::new();
+    let mut transport3 = MockTransport::new(vec![
+        Ok(make_razer_resp(0x02, 0x9f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x02, 0x1f, 0x16, 0x00, 0x82, b"SAME_SER")),
+        Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x80, &[0x00, 255])),
+        Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x84, &[0x00, 0])),
+    ]);
+    let res3 = probe_razer_slots_with_transport(
+        &mut transport3,
+        0x1532,
+        0x0290,
+        3000,
+        Duration::ZERO,
+        &mut lkg_empty,
+    );
+    assert_eq!(res3.len(), 1);
+    assert_eq!(res3[0].kind, PeripheralKind::Mouse);
+    assert_eq!(res3[0].percentage, Some(100));
+}
+
+#[test]
+fn test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev() {
+    let tmp = TempDir::new().unwrap();
+    let hidraw_cls = tmp.path().join("sys/class/hidraw");
+    let dev_dir = tmp.path().join("dev");
+    fs::create_dir_all(&hidraw_cls).unwrap();
+    fs::create_dir_all(&dev_dir).unwrap();
+
+    // Interface 00 (keyboard input) MUST be excluded
+    let usb_if0 = tmp.path().join("sys/devices/usb/2-6:1.0");
+    let hid_if0 = usb_if0.join("0003:1532:0290.0001");
+    fs::create_dir_all(&hid_if0).unwrap();
+    fs::write(usb_if0.join("bInterfaceNumber"), "00\n").unwrap();
+    fs::write(usb_if0.join("bInterfaceProtocol"), "01\n").unwrap();
+    fs::write(hid_if0.join("uevent"), "HID_ID=0003:00001532:00000290\n").unwrap();
+    fs::create_dir_all(hidraw_cls.join("hidraw0")).unwrap();
+    symlink(&hid_if0, hidraw_cls.join("hidraw0/device")).unwrap();
+
+    // Interface 02 with protocol 01 MUST be excluded
+    let usb_if2_bad = tmp.path().join("sys/devices/usb/2-6:1.9");
+    let hid_if2_bad = usb_if2_bad.join("0003:1532:0290.0009");
+    fs::create_dir_all(&hid_if2_bad).unwrap();
+    fs::write(usb_if2_bad.join("bInterfaceNumber"), "02\n").unwrap();
+    fs::write(usb_if2_bad.join("bInterfaceProtocol"), "01\n").unwrap();
+    fs::write(
+        hid_if2_bad.join("uevent"),
+        "HID_ID=0003:00001532:00000290\n",
+    )
+    .unwrap();
+    fs::create_dir_all(hidraw_cls.join("hidraw1")).unwrap();
+    symlink(&hid_if2_bad, hidraw_cls.join("hidraw1/device")).unwrap();
+
+    // Valid control interface 02 / protocol 02 (1532:0290)
+    let usb_if2 = tmp.path().join("sys/devices/usb/2-6:1.2");
+    let hid_if2 = usb_if2.join("0003:1532:0290.0003");
+    fs::create_dir_all(&hid_if2).unwrap();
+    fs::write(usb_if2.join("bInterfaceNumber"), "02\n").unwrap();
+    fs::write(usb_if2.join("bInterfaceProtocol"), "02\n").unwrap();
+    fs::write(hid_if2.join("uevent"), "HID_ID=0003:00001532:00000290\n").unwrap();
+    fs::create_dir_all(hidraw_cls.join("hidraw2")).unwrap();
+    symlink(&hid_if2, hidraw_cls.join("hidraw2/device")).unwrap();
+
+    // Unsupported PID on Razer VID (1532:9999) MUST be excluded
+    let usb_bad_pid = tmp.path().join("sys/devices/usb/2-6:1.3");
+    let hid_bad_pid = usb_bad_pid.join("0003:1532:9999.0004");
+    fs::create_dir_all(&hid_bad_pid).unwrap();
+    fs::write(usb_bad_pid.join("bInterfaceNumber"), "02\n").unwrap();
+    fs::write(usb_bad_pid.join("bInterfaceProtocol"), "02\n").unwrap();
+    fs::write(
+        hid_bad_pid.join("uevent"),
+        "HID_ID=0003:00001532:00009999\n",
+    )
+    .unwrap();
+    fs::create_dir_all(hidraw_cls.join("hidraw3")).unwrap();
+    symlink(&hid_bad_pid, hidraw_cls.join("hidraw3/device")).unwrap();
+
+    // Non-Razer VID with matching PID (046d:0290) MUST be excluded
+    let usb_bad_vid = tmp.path().join("sys/devices/usb/2-6:1.4");
+    let hid_bad_vid = usb_bad_vid.join("0003:046D:0290.0005");
+    fs::create_dir_all(&hid_bad_vid).unwrap();
+    fs::write(usb_bad_vid.join("bInterfaceNumber"), "02\n").unwrap();
+    fs::write(usb_bad_vid.join("bInterfaceProtocol"), "02\n").unwrap();
+    fs::write(
+        hid_bad_vid.join("uevent"),
+        "HID_ID=0003:0000046D:00000290\n",
+    )
+    .unwrap();
+    fs::create_dir_all(hidraw_cls.join("hidraw4")).unwrap();
+    symlink(&hid_bad_vid, hidraw_cls.join("hidraw4/device")).unwrap();
+
+    let nodes = discover_razer_control_hidraw_nodes(tmp.path(), tmp.path());
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].0, 0x1532);
+    assert_eq!(nodes[0].1, 0x0290);
+    assert_eq!(nodes[0].2, dev_dir.join("hidraw2"));
+
+    // Regular file at /dev/hidraw2 must be rejected as non-char device (fail-soft)
+    fs::write(dev_dir.join("hidraw2"), b"not-char").unwrap();
+    assert!(open_hidraw_char_device(&dev_dir.join("hidraw2")).is_err());
+    assert!(open_hidraw_char_device(Path::new("/dev/null")).is_ok());
+
+    let mut lkg = BTreeMap::new();
+    let lock_path = tmp.path().join("run/razer.lock");
+    let probed = probe_razer_hyperspeed_at(tmp.path(), tmp.path(), &lock_path, &mut lkg);
+    assert_eq!(probed, Some(Vec::new()));
+
+    // Contended flock must return None and preserve cached tier2_devices in refresh_peripherals_state_at
+    let cache_path = tmp.path().join("run/peripheral-battery.json");
+    let seed = PeripheralBatteryCache {
+        schema_version: 1,
+        updated_epoch: 100,
+        devices: vec![],
+        tier1_devices: vec![],
+        tier2_devices: vec![PeripheralBattery {
+            name: "Razer Mouse".into(),
+            kind: PeripheralKind::Mouse,
+            percentage: Some(88),
+            charging: false,
+            online: true,
+            source: PeripheralSource::RazerHidraw,
+            last_seen_epoch: Some(100),
+        }],
+        razer_lkg: BTreeMap::new(),
+    };
+    write_peripheral_cache_atomic(&cache_path, &seed).unwrap();
+    let _held = acquire_razer_flock_with(&lock_path, 0, Duration::ZERO).unwrap();
+    assert_eq!(
+        probe_razer_hyperspeed_at(tmp.path(), tmp.path(), &lock_path, &mut lkg),
+        None
+    );
+    let kept =
+        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, false, true);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].percentage, Some(88));
+}
+
+#[test]
+fn test_hidraw_ioctl_exchange_and_flock_and_cache_bounds() {
+    let tmp = TempDir::new().unwrap();
+    let reg = tmp.path().join("reg");
+    fs::write(&reg, b"x").unwrap();
+    let file = fs::File::open(&reg).unwrap();
+    let req = build_razer_report(0x9f, 0x16, 0x00, 0x82);
+
+    // Real ioctl on regular file returns < 0 (ENOTTY)
+    assert!(raw_hidraw_ioctl(file.as_raw_fd(), HIDIOCSFEATURE_91, std::ptr::null_mut()) < 0);
+    // Real FIONREAD on pipe returns 0
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let mut avail: i32 = -1;
+    let rc = raw_hidraw_ioctl(
+        fds[0],
+        libc::FIONREAD as libc::Ioctl,
+        (&mut avail as *mut i32).cast::<u8>(),
+    );
+    unsafe {
+        libc::close(fds[0]);
+        libc::close(fds[1]);
+    }
+    assert_eq!(rc, 0);
+    assert_eq!(avail, 0);
+
+    // Mock ioctl exchange tests (kills < vs <= and offset mutations)
+    let mut seen_ioctls = Vec::new();
+    let ok_res = hidraw_feature_exchange_with(0, &req, Duration::ZERO, |_fd, ioctl_req, buf| {
+        seen_ioctls.push(ioctl_req);
+        if ioctl_req == HIDIOCGFEATURE_91 {
+            unsafe {
+                *buf.add(1) = 0x02;
+                *buf.add(2) = 0x9f;
+            }
+        }
+        0
+    })
+    .unwrap();
+    assert_eq!(seen_ioctls, vec![HIDIOCSFEATURE_91, HIDIOCGFEATURE_91]);
+    assert_eq!(ok_res[0], 0x02);
+    assert_eq!(ok_res[1], 0x9f);
+
+    // s_rc == -1 && g_rc == 0 must still fail immediately on HIDIOCSFEATURE_91
+    assert!(
+        hidraw_feature_exchange_with(0, &req, Duration::ZERO, |_, r, _| {
+            if r == HIDIOCSFEATURE_91 { -1 } else { 0 }
+        })
+        .is_err()
+    );
+    assert!(
+        hidraw_feature_exchange_with(0, &req, Duration::ZERO, |_, r, _| {
+            if r == HIDIOCGFEATURE_91 { -1 } else { 0 }
+        })
+        .is_err()
+    );
+
+    // Flock test: second non-blocking acquire blocks/fails while first holds lock
+    let lock_path = tmp.path().join("razer-hidraw.lock");
+    let lock1 = acquire_razer_flock_with(&lock_path, 1, Duration::ZERO).unwrap();
+    let err = acquire_razer_flock_with(&lock_path, 1, Duration::ZERO).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    drop(lock1);
+    let _lock2 = acquire_razer_flock_with(&lock_path, 1, Duration::ZERO).unwrap();
+
+    // Symlink lock target must fail
+    let sym_lock = tmp.path().join("sym.lock");
+    symlink(&lock_path, &sym_lock).unwrap();
+    assert!(acquire_razer_flock_with(&sym_lock, 1, Duration::ZERO).is_err());
+
+    // Atomic cache write + bounded read (MAX vs MAX + 1 with trailing whitespace)
+    let cache_dir = tmp.path().join("run/syspilot");
+    let cache_path = cache_dir.join("peripheral-battery.json");
+    let cache = PeripheralBatteryCache {
+        schema_version: 1,
+        updated_epoch: 123,
+        devices: vec![PeripheralBattery {
+            name: "Kbd".into(),
+            kind: PeripheralKind::Keyboard,
+            percentage: Some(50),
+            charging: false,
+            online: true,
+            source: PeripheralSource::SysfsPowerSupply,
+            last_seen_epoch: Some(123),
+        }],
+        tier1_devices: vec![],
+        tier2_devices: vec![],
+        razer_lkg: BTreeMap::new(),
+    };
+    write_peripheral_cache_atomic(&cache_path, &cache).unwrap();
+    let loaded = read_peripheral_cache(&cache_path).unwrap();
+    assert_eq!(loaded, cache);
+    assert_eq!(
+        read_cached_or_sysfs_peripherals_at(tmp.path(), &cache_path),
+        cache.devices
+    );
+
+    let exact_max_path = tmp.path().join("run/syspilot/exact-max.json");
+    let base_json = serde_json::to_vec(&cache).unwrap();
+    let mut at_max = base_json.clone();
+    at_max.resize(MAX_PERIPHERAL_CACHE_BYTES, b' ');
+    fs::write(&exact_max_path, &at_max).unwrap();
+    assert!(read_peripheral_cache(&exact_max_path).is_some());
+
+    let mut over_max = base_json;
+    over_max.resize(MAX_PERIPHERAL_CACHE_BYTES + 1, b' ');
+    fs::write(&exact_max_path, &over_max).unwrap();
+    assert!(read_peripheral_cache(&exact_max_path).is_none());
+}
+
+#[test]
+fn test_refresh_peripherals_state_merges_tiers_and_preserves_on_partial() {
+    let tmp = TempDir::new().unwrap();
+    let ps = tmp.path().join("sys/class/power_supply/hid-kbd");
+    fs::create_dir_all(&ps).unwrap();
+    fs::write(ps.join("scope"), "Device\n").unwrap();
+    fs::write(ps.join("capacity"), "77\n").unwrap();
+    fs::write(ps.join("status"), "Discharging\n").unwrap();
+    fs::write(ps.join("type"), "Keyboard\n").unwrap();
+
+    let cache_path = tmp.path().join("run/syspilot/peripheral-battery.json");
+    let lock_path = tmp.path().join("run/syspilot/razer-hidraw.lock");
+
+    let d1 =
+        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, true, true);
+    assert_eq!(d1.len(), 1);
+    assert_eq!(d1[0].percentage, Some(77));
+
+    // Update capacity and refresh only tier1 (run_tier2=false)
+    fs::write(ps.join("capacity"), "72\n").unwrap();
+    let d2 =
+        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, true, false);
+    assert_eq!(d2.len(), 1);
+    assert_eq!(d2[0].percentage, Some(72));
+
+    // Runtime dir, epoch & thread-local override checks
+    assert!(current_epoch_secs() > 1_700_000_000);
+    assert!(default_runtime_dir().is_absolute());
+    let uid = unsafe { libc::getuid() };
+    assert_eq!(
+        peripheral_runtime_dir_from(Some(Path::new("/run/user/1000")), uid),
+        PathBuf::from("/run/user/1000/syspilot")
+    );
+    assert_eq!(
+        peripheral_runtime_dir_from(Some(Path::new("")), 1000),
+        std::env::temp_dir().join("syspilot-1000")
+    );
+    assert_eq!(
+        peripheral_runtime_dir_from(None, 1000),
+        std::env::temp_dir().join("syspilot-1000")
+    );
+    assert!(peripheral_battery_cache_path().ends_with("peripheral-battery.json"));
+    assert!(peripheral_lock_path().ends_with("razer-hidraw.lock"));
+
+    struct OverrideReset;
+    impl Drop for OverrideReset {
+        fn drop(&mut self) {
+            set_test_peripheral_overrides(None, None);
+        }
+    }
+    let _reset = OverrideReset;
+    set_test_peripheral_overrides(
+        Some(tmp.path().to_path_buf()),
+        Some(tmp.path().join("run/syspilot")),
+    );
+    let refreshed = refresh_peripherals_cache(true, false);
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(refreshed[0].percentage, Some(72));
+    let cached = read_cached_or_sysfs_peripherals();
+    assert_eq!(cached, refreshed);
+}
+
+#[test]
+fn test_peripheral_kind_edge_paths_and_error_guards() {
+    assert_eq!(
+        infer_peripheral_kind(Some("Mouse"), "Generic"),
+        PeripheralKind::Mouse
+    );
+    assert_eq!(
+        infer_peripheral_kind(Some("Gamepad"), "Generic"),
+        PeripheralKind::Gamepad
+    );
+    assert_eq!(
+        infer_peripheral_kind(None, "Keychron K8"),
+        PeripheralKind::Keyboard
+    );
+    assert_eq!(
+        infer_peripheral_kind(None, "Mystery Dongle"),
+        PeripheralKind::Device
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let missing_cache = tmp.path().join("missing/cache.json");
+    let ps = tmp.path().join("sys/class/power_supply/hid-mouse");
+    fs::create_dir_all(&ps).unwrap();
+    fs::write(ps.join("scope"), "Device\n").unwrap();
+    fs::write(ps.join("capacity"), "42\n").unwrap();
+    fs::write(ps.join("type"), "Mouse\n").unwrap();
+    let fallback = read_cached_or_sysfs_peripherals_at(tmp.path(), &missing_cache);
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].kind, PeripheralKind::Mouse);
+
+    // Symlink cache parent and symlink cache target must fail atomic write
+    let real_dir = tmp.path().join("real_dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    let sym_dir = tmp.path().join("sym_dir");
+    symlink(&real_dir, &sym_dir).unwrap();
+    let cache = PeripheralBatteryCache::default();
+    assert!(write_peripheral_cache_atomic(&sym_dir.join("c.json"), &cache).is_err());
+
+    let sym_file = real_dir.join("sym.json");
+    fs::write(real_dir.join("target.json"), b"{}").unwrap();
+    symlink(real_dir.join("target.json"), &sym_file).unwrap();
+    assert!(write_peripheral_cache_atomic(&sym_file, &cache).is_err());
+
+    // HidrawTransport::send_and_recv on regular file returns Err, non-zero settle works
+    let reg_path = tmp.path().join("reg_dev");
+    fs::write(&reg_path, b"x").unwrap();
+    let reg_file = fs::File::open(&reg_path).unwrap();
+    let mut ht = HidrawTransport { file: reg_file };
+    let req = build_razer_report(0x9f, 0x16, 0x00, 0x82);
+    assert!(ht.send_and_recv(&req).is_err());
+    assert!(hidraw_feature_exchange_with(0, &req, Duration::from_millis(1), |_, _, _| 0).is_ok());
+
+    // Flock retry delay path when held
+    let lock_path = tmp.path().join("retry.lock");
+    let l1 = acquire_razer_flock_with(&lock_path, 1, Duration::from_millis(1)).unwrap();
+    assert!(acquire_razer_flock_with(&lock_path, 1, Duration::from_millis(1)).is_err());
+    drop(l1);
+
+    // GET_BATTERY failure falls back to LKG offline entry
+    let mut lkg = BTreeMap::new();
+    lkg.insert(
+        "1532:0290:tx9f".into(),
+        RazerLkgEntry {
+            serial: "SER1".into(),
+            name: "Razer Keyboard".into(),
+            kind: PeripheralKind::Keyboard,
+            percentage: 44,
+            last_seen_epoch: 500,
+        },
+    );
+    let mut tr = MockTransport::new(vec![
+        Ok(make_razer_resp(0x02, 0x9f, 0x16, 0x00, 0x82, b"SER1")),
+        Ok(make_razer_resp(0x04, 0x9f, 0x02, 0x07, 0x80, &[])),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+    ]);
+    let devs =
+        probe_razer_slots_with_transport(&mut tr, 0x1532, 0x0290, 600, Duration::ZERO, &mut lkg);
+    assert_eq!(devs.len(), 1);
+    assert!(!devs[0].online);
+    assert_eq!(devs[0].percentage, Some(44));
+}
+
+#[test]
+fn test_retry_boundaries_and_non_wouldblock_flock_error() {
+    let req = build_razer_report(0x9f, 0x16, 0x00, 0x82);
+
+    // RAZER_MAX_RETRIES == 2: 2 Busy responses -> 3rd attempt succeeds
+    let mut tr_ok_3rd = MockTransport::new(vec![
+        Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x02, 0x9f, 0x16, 0x00, 0x82, b"OK3RD")),
+    ]);
+    let res_ok = query_razer_with_retries(&mut tr_ok_3rd, &req, Duration::ZERO, |r| {
+        parse_razer_serial(r, 0x9f)
+    });
+    assert_eq!(res_ok.as_deref(), Ok("OK3RD"));
+    assert_eq!(tr_ok_3rd.requests.len(), 3);
+
+    // RAZER_MAX_RETRIES == 2: 3 HeaderMismatch responses -> 3rd attempt fails with HeaderMismatch
+    let mut tr_fail_3rd = MockTransport::new(vec![
+        Ok(make_razer_resp(0x02, 0x1f, 0x16, 0x00, 0x82, b"BAD")),
+        Ok(make_razer_resp(0x02, 0x1f, 0x16, 0x00, 0x82, b"BAD")),
+        Ok(make_razer_resp(0x02, 0x1f, 0x16, 0x00, 0x82, b"BAD")),
+    ]);
+    let res_fail = query_razer_with_retries(&mut tr_fail_3rd, &req, Duration::ZERO, |r| {
+        parse_razer_serial(r, 0x9f)
+    });
+    assert_eq!(res_fail, Err(RazerResponseError::HeaderMismatch));
+    assert_eq!(tr_fail_3rd.requests.len(), 3);
+
+    // Non-retryable error (Timeout) does not retry
+    let mut tr_no_retry =
+        MockTransport::new(vec![Ok(make_razer_resp(0x04, 0x9f, 0x16, 0x00, 0x82, b""))]);
+    let res_no_retry = query_razer_with_retries(&mut tr_no_retry, &req, Duration::ZERO, |r| {
+        parse_razer_serial(r, 0x9f)
+    });
+    assert_eq!(res_no_retry, Err(RazerResponseError::Timeout));
+    assert_eq!(tr_no_retry.requests.len(), 1);
+
+    // Flock retry helper: 2 WouldBlock -> 3rd succeeds
+    let mut calls_ok = 0usize;
+    let flock_ok = acquire_razer_flock_retry_with(2, Duration::ZERO, || {
+        calls_ok += 1;
+        if calls_ok < 3 {
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(flock_ok.is_ok());
+    assert_eq!(calls_ok, 3);
+
+    // Flock retry helper: 3 WouldBlock -> fails after 3 attempts
+    let mut calls_wb = 0usize;
+    let flock_wb = acquire_razer_flock_retry_with(2, Duration::ZERO, || {
+        calls_wb += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+    });
+    assert_eq!(flock_wb.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(calls_wb, 3);
+
+    // Flock retry helper: non-WouldBlock error fails immediately without retry
+    let mut calls_perm = 0usize;
+    let flock_perm = acquire_razer_flock_retry_with(2, Duration::ZERO, || {
+        calls_perm += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    });
+    assert_eq!(
+        flock_perm.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(calls_perm, 1);
+}

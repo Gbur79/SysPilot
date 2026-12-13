@@ -1,0 +1,831 @@
+use crate::release::read_bounded_regular_file;
+use crate::sys_root::sub_path;
+use crate::updater::validate_secure_runtime_dir_meta;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const MAX_PERIPHERAL_CACHE_BYTES: usize = 65_536;
+pub const MAX_SYSFS_ATTR_BYTES: usize = 4_096;
+pub const LOW_BATTERY_WARN_THRESHOLD_PCT: u8 = 10;
+pub const TIGHT_POLLING_THRESHOLD_PCT: u8 = 15;
+const RAZER_VENDOR_ID: u16 = 0x1532;
+const SUPPORTED_RAZER_HYPERSPEED_PIDS: &[u16] = &[0x0290];
+const RAZER_CONTROL_INTERFACE_NUM: &str = "02";
+const RAZER_KEYBOARD_PROTOCOL: &str = "01";
+const RAZER_REPORT_LEN: usize = 90;
+const HIDRAW_FEATURE_LEN: usize = 91;
+// <linux/hidraw.h>: _IOC(_IOC_WRITE|_IOC_READ, 'H', 0x06/0x07, 91)
+const HIDIOCSFEATURE_91: libc::Ioctl = 0xc05b_4806;
+const HIDIOCGFEATURE_91: libc::Ioctl = 0xc05b_4807;
+const FLOCK_EX_NB: libc::c_int = 6;
+const _: () = assert!(FLOCK_EX_NB == (libc::LOCK_EX | libc::LOCK_NB));
+const RAZER_IO_SETTLE_DELAY: Duration = Duration::from_millis(25);
+const RAZER_RETRY_BACKOFF: Duration = Duration::from_millis(60);
+const RAZER_MAX_RETRIES: usize = 2;
+const RAZER_FLOCK_MAX_ATTEMPTS: usize = 10;
+const RAZER_FLOCK_RETRY_DELAY: Duration = Duration::from_millis(25);
+const RAZER_STATUS_BUSY: u8 = 0x01;
+const RAZER_STATUS_OK: u8 = 0x02;
+const RAZER_STATUS_TIMEOUT: u8 = 0x04;
+const CMD_CLASS_INFO: u8 = 0x00;
+const CMD_ID_GET_SERIAL: u8 = 0x82;
+const CMD_SIZE_GET_SERIAL: u8 = 0x16;
+const CMD_CLASS_POWER: u8 = 0x07;
+const CMD_ID_GET_BATTERY: u8 = 0x80;
+const CMD_ID_GET_CHARGING: u8 = 0x84;
+const CMD_SIZE_POWER: u8 = 0x02;
+
+static PERIPHERAL_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PERIPHERAL_SYS_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_PERIPHERAL_RUNTIME_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_test_peripheral_overrides(sys_root: Option<PathBuf>, runtime_dir: Option<PathBuf>) {
+    TEST_PERIPHERAL_SYS_ROOT.with(|r| *r.borrow_mut() = sys_root);
+    TEST_PERIPHERAL_RUNTIME_DIR.with(|d| *d.borrow_mut() = runtime_dir);
+}
+
+fn effective_sys_root() -> PathBuf {
+    #[cfg(test)]
+    if let Some(root) = TEST_PERIPHERAL_SYS_ROOT.with(|r| r.borrow().clone()) {
+        return root;
+    }
+    PathBuf::from("/")
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PeripheralKind {
+    Keyboard,
+    Mouse,
+    Gamepad,
+    Device,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PeripheralSource {
+    SysfsPowerSupply,
+    RazerHidraw,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeripheralBattery {
+    pub name: String,
+    pub kind: PeripheralKind,
+    pub percentage: Option<u8>,
+    pub charging: bool,
+    pub online: bool,
+    pub source: PeripheralSource,
+    #[serde(default)]
+    pub last_seen_epoch: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RazerLkgEntry {
+    pub serial: String,
+    pub name: String,
+    pub kind: PeripheralKind,
+    pub percentage: u8,
+    pub last_seen_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct PeripheralBatteryCache {
+    pub schema_version: u32,
+    pub updated_epoch: u64,
+    pub devices: Vec<PeripheralBattery>,
+    pub tier1_devices: Vec<PeripheralBattery>,
+    pub tier2_devices: Vec<PeripheralBattery>,
+    pub razer_lkg: BTreeMap<String, RazerLkgEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RazerResponseError {
+    BadCrc,
+    HeaderMismatch,
+    Busy,
+    Timeout,
+    CommandFailed(u8),
+    EmptyOrInvalidSerial,
+}
+
+pub fn is_peripheral_low_battery(p: &PeripheralBattery) -> bool {
+    p.online
+        && !p.charging
+        && matches!(p.percentage, Some(pct) if pct <= LOW_BATTERY_WARN_THRESHOLD_PCT)
+}
+
+pub fn is_peripheral_tight_polling_needed(peripherals: &[PeripheralBattery]) -> bool {
+    peripherals.iter().any(|p| {
+        p.online
+            && !p.charging
+            && matches!(p.percentage, Some(pct) if pct <= TIGHT_POLLING_THRESHOLD_PCT)
+    })
+}
+
+pub fn format_peripheral_entry(p: &PeripheralBattery) -> String {
+    if p.online {
+        match (p.charging, p.percentage) {
+            (true, Some(pct)) => format!("{} {}% (charging)", p.name, pct),
+            (true, None) => format!("{} charging", p.name),
+            (false, Some(pct)) => format!("{} {}%", p.name, pct),
+            (false, None) => format!("{} online", p.name),
+        }
+    } else {
+        match p.percentage {
+            Some(pct) => format!("{}: offline (last {}%)", p.name, pct),
+            None => format!("{}: offline", p.name),
+        }
+    }
+}
+
+pub fn format_peripheral_tooltip_line(peripherals: &[PeripheralBattery]) -> Option<String> {
+    if peripherals.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = peripherals.iter().map(format_peripheral_entry).collect();
+    Some(format!("Peripherals: {}", parts.join(", ")))
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn peripheral_runtime_dir_from(xdg_runtime_dir: Option<&Path>, uid: u32) -> PathBuf {
+    match xdg_runtime_dir {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join("syspilot"),
+        _ => std::env::temp_dir().join(format!("syspilot-{uid}")),
+    }
+}
+
+pub fn ensure_secure_peripheral_runtime_dir(dir: &Path, uid: u32) -> std::io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if !validate_secure_runtime_dir_meta(
+        meta.is_dir(),
+        meta.file_type().is_symlink(),
+        meta.uid(),
+        uid,
+    ) {
+        return Err(io_perm_denied("insecure peripheral runtime dir"));
+    }
+    Ok(())
+}
+
+fn default_runtime_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_PERIPHERAL_RUNTIME_DIR.with(|d| d.borrow().clone()) {
+        return dir;
+    }
+    let uid = unsafe { libc::getuid() };
+    let env_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    peripheral_runtime_dir_from(env_dir.as_deref(), uid)
+}
+
+pub fn peripheral_battery_cache_path() -> PathBuf {
+    default_runtime_dir().join("peripheral-battery.json")
+}
+
+fn peripheral_lock_path() -> PathBuf {
+    default_runtime_dir().join("razer-hidraw.lock")
+}
+
+fn read_sysfs_attr(path: &Path) -> Option<String> {
+    let (bytes, _) = read_bounded_regular_file(path, MAX_SYSFS_ATTR_BYTES).ok()?;
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    Some(text)
+}
+
+const KIND_KEYWORDS: &[(&[&str], PeripheralKind)] = &[
+    (&["keyboard", "kbd", "keychron"], PeripheralKind::Keyboard),
+    (
+        &[
+            "mouse",
+            "deathadder",
+            "viper",
+            "basilisk",
+            "mx master",
+            "mx vertical",
+        ],
+        PeripheralKind::Mouse,
+    ),
+    (
+        &[
+            "gamepad",
+            "controller",
+            "dualsense",
+            "dualshock",
+            "xbox",
+            "joystick",
+        ],
+        PeripheralKind::Gamepad,
+    ),
+];
+
+fn infer_peripheral_kind(raw_type: Option<&str>, name: &str) -> PeripheralKind {
+    for text in raw_type.into_iter().chain(std::iter::once(name)) {
+        let low = text.to_ascii_lowercase();
+        for &(patterns, kind) in KIND_KEYWORDS {
+            if patterns.iter().any(|pat| low.contains(pat)) {
+                return kind;
+            }
+        }
+    }
+    PeripheralKind::Device
+}
+
+pub fn read_sysfs_peripherals_at(root: &Path) -> Vec<PeripheralBattery> {
+    read_sysfs_peripherals_at_epoch(root, current_epoch_secs())
+}
+
+pub fn read_sysfs_peripherals_at_epoch(root: &Path, now_epoch: u64) -> Vec<PeripheralBattery> {
+    let ps_dir = sub_path(root, "/sys/class/power_supply");
+    let Ok(entries) = fs::read_dir(ps_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    let mut out = Vec::new();
+    for dev_dir in paths {
+        let Some(scope) = read_sysfs_attr(&dev_dir.join("scope")) else {
+            continue;
+        };
+        if scope != "Device" {
+            continue;
+        }
+        let percentage = read_sysfs_attr(&dev_dir.join("capacity"))
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|&pct| pct <= 100);
+        let status = read_sysfs_attr(&dev_dir.join("status")).unwrap_or_default();
+        let charging = status.eq_ignore_ascii_case("Charging");
+
+        let explicit_offline = read_sysfs_attr(&dev_dir.join("online")).as_deref() == Some("0")
+            || read_sysfs_attr(&dev_dir.join("present")).as_deref() == Some("0");
+        let online = !explicit_offline && percentage.is_some();
+
+        let fallback_name = dev_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Wireless Device".to_string());
+        let name = read_sysfs_attr(&dev_dir.join("model_name"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_name);
+        let raw_type = read_sysfs_attr(&dev_dir.join("type"));
+        let kind = infer_peripheral_kind(raw_type.as_deref(), &name);
+
+        out.push(PeripheralBattery {
+            name,
+            kind,
+            percentage,
+            charging,
+            online,
+            source: PeripheralSource::SysfsPowerSupply,
+            last_seen_epoch: online.then_some(now_epoch),
+        });
+    }
+    out
+}
+
+pub fn compute_razer_crc(frame: &[u8; RAZER_REPORT_LEN]) -> u8 {
+    frame[2..88].iter().fold(0u8, |acc, &b| acc ^ b)
+}
+
+pub fn build_razer_report(
+    tx: u8,
+    data_size: u8,
+    cmd_class: u8,
+    cmd_id: u8,
+) -> [u8; RAZER_REPORT_LEN] {
+    let mut frame = [0u8; RAZER_REPORT_LEN];
+    frame[0] = 0x00;
+    frame[1] = tx;
+    frame[5] = data_size;
+    frame[6] = cmd_class;
+    frame[7] = cmd_id;
+    frame[88] = compute_razer_crc(&frame);
+    frame
+}
+
+pub fn validate_razer_response(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+    expected_class: u8,
+    expected_id: u8,
+) -> Result<(), RazerResponseError> {
+    if compute_razer_crc(frame) != frame[88] {
+        return Err(RazerResponseError::BadCrc);
+    }
+    if frame[1] != expected_tx || frame[6] != expected_class || frame[7] != expected_id {
+        return Err(RazerResponseError::HeaderMismatch);
+    }
+    match frame[0] {
+        RAZER_STATUS_OK => Ok(()),
+        RAZER_STATUS_BUSY => Err(RazerResponseError::Busy),
+        RAZER_STATUS_TIMEOUT => Err(RazerResponseError::Timeout),
+        other => Err(RazerResponseError::CommandFailed(other)),
+    }
+}
+
+pub fn parse_razer_serial(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+) -> Result<String, RazerResponseError> {
+    validate_razer_response(frame, expected_tx, CMD_CLASS_INFO, CMD_ID_GET_SERIAL)?;
+    let raw_bytes = &frame[8..30];
+    let end = raw_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_bytes.len());
+    let slice = &raw_bytes[..end];
+    if slice.is_empty() || !slice.iter().all(|&b| b.is_ascii_graphic()) {
+        return Err(RazerResponseError::EmptyOrInvalidSerial);
+    }
+    Ok(String::from_utf8_lossy(slice).into_owned())
+}
+
+pub fn parse_razer_battery(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+) -> Result<u8, RazerResponseError> {
+    validate_razer_response(frame, expected_tx, CMD_CLASS_POWER, CMD_ID_GET_BATTERY)?;
+    let raw = u16::from(frame[9]);
+    let scaled = (raw * 100 + 127) / 255;
+    Ok(scaled.min(100) as u8)
+}
+
+pub fn parse_razer_charging(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+) -> Result<bool, RazerResponseError> {
+    validate_razer_response(frame, expected_tx, CMD_CLASS_POWER, CMD_ID_GET_CHARGING)?;
+    Ok(frame[9] != 0)
+}
+
+pub trait RazerTransport {
+    fn send_and_recv(
+        &mut self,
+        req: &[u8; RAZER_REPORT_LEN],
+    ) -> std::io::Result<[u8; RAZER_REPORT_LEN]>;
+}
+
+fn raw_hidraw_ioctl(fd: RawFd, req: libc::Ioctl, buf: *mut u8) -> i32 {
+    unsafe { libc::ioctl(fd, req, buf) }
+}
+
+fn hidraw_feature_exchange_with<F>(
+    fd: RawFd,
+    req: &[u8; RAZER_REPORT_LEN],
+    settle_delay: Duration,
+    mut ioctl_fn: F,
+) -> std::io::Result<[u8; RAZER_REPORT_LEN]>
+where
+    F: FnMut(RawFd, libc::Ioctl, *mut u8) -> i32,
+{
+    let mut sbuf = [0u8; HIDRAW_FEATURE_LEN];
+    sbuf[1..].copy_from_slice(req);
+    if ioctl_fn(fd, HIDIOCSFEATURE_91, sbuf.as_mut_ptr()) < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    std::thread::sleep(settle_delay);
+    let mut gbuf = [0u8; HIDRAW_FEATURE_LEN];
+    if ioctl_fn(fd, HIDIOCGFEATURE_91, gbuf.as_mut_ptr()) < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut resp = [0u8; RAZER_REPORT_LEN];
+    resp.copy_from_slice(&gbuf[1..]);
+    Ok(resp)
+}
+
+fn open_hidraw_char_device(dev_path: &Path) -> std::io::Result<fs::File> {
+    let meta = fs::symlink_metadata(dev_path)?;
+    if !meta.file_type().is_char_device() {
+        return Err(io_perm_denied("hidraw target is not a char device"));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dev_path)?;
+    if !file.metadata()?.file_type().is_char_device() {
+        return Err(io_perm_denied("opened hidraw fd is not a char device"));
+    }
+    Ok(file)
+}
+
+struct HidrawTransport {
+    file: fs::File,
+}
+
+impl RazerTransport for HidrawTransport {
+    fn send_and_recv(
+        &mut self,
+        req: &[u8; RAZER_REPORT_LEN],
+    ) -> std::io::Result<[u8; RAZER_REPORT_LEN]> {
+        hidraw_feature_exchange_with(
+            self.file.as_raw_fd(),
+            req,
+            RAZER_IO_SETTLE_DELAY,
+            raw_hidraw_ioctl,
+        )
+    }
+}
+
+fn parse_hid_id(uevent: &str) -> Option<(u16, u16)> {
+    for line in uevent.lines() {
+        if let Some(val) = line.strip_prefix("HID_ID=") {
+            let mut parts = val.trim().split(':');
+            let _bus = parts.next()?;
+            let vid = u16::from_str_radix(parts.next()?, 16).ok()?;
+            let pid = u16::from_str_radix(parts.next()?, 16).ok()?;
+            return Some((vid, pid));
+        }
+    }
+    None
+}
+
+fn discover_razer_control_hidraw_nodes(
+    sys_root: &Path,
+    dev_root: &Path,
+) -> Vec<(u16, u16, PathBuf)> {
+    let hidraw_dir = sub_path(sys_root, "/sys/class/hidraw");
+    let Ok(entries) = fs::read_dir(hidraw_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    let mut nodes = Vec::new();
+    for entry_path in paths {
+        let Some(node_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let dev_dir = entry_path.join("device");
+        let Some(uevent) = read_sysfs_attr(&dev_dir.join("uevent")) else {
+            continue;
+        };
+        let Some((vid, pid)) = parse_hid_id(&uevent) else {
+            continue;
+        };
+        if vid != RAZER_VENDOR_ID || !SUPPORTED_RAZER_HYPERSPEED_PIDS.contains(&pid) {
+            continue;
+        }
+        let Some(usb_iface_dir) = fs::canonicalize(&dev_dir)
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        else {
+            continue;
+        };
+        let Some(iface_num) = read_sysfs_attr(&usb_iface_dir.join("bInterfaceNumber")) else {
+            continue;
+        };
+        let Some(iface_proto) = read_sysfs_attr(&usb_iface_dir.join("bInterfaceProtocol")) else {
+            continue;
+        };
+        if iface_num != RAZER_CONTROL_INTERFACE_NUM || iface_proto == RAZER_KEYBOARD_PROTOCOL {
+            continue;
+        }
+        let dev_node = sub_path(dev_root, "/dev").join(node_name);
+        nodes.push((vid, pid, dev_node));
+    }
+    nodes
+}
+
+fn query_razer_with_retries<T, P>(
+    transport: &mut dyn RazerTransport,
+    req: &[u8; RAZER_REPORT_LEN],
+    retry_backoff: Duration,
+    mut parse: P,
+) -> Result<T, RazerResponseError>
+where
+    P: FnMut(&[u8; RAZER_REPORT_LEN]) -> Result<T, RazerResponseError>,
+{
+    for attempt in 0..=RAZER_MAX_RETRIES {
+        let resp = transport
+            .send_and_recv(req)
+            .map_err(|_| RazerResponseError::Timeout)?;
+        match parse(&resp) {
+            Ok(val) => return Ok(val),
+            Err(RazerResponseError::Busy | RazerResponseError::HeaderMismatch)
+                if attempt < RAZER_MAX_RETRIES =>
+            {
+                std::thread::sleep(retry_backoff);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("0..=RAZER_MAX_RETRIES always returns")
+}
+
+fn lkg_offline_device(lkg: &RazerLkgEntry) -> PeripheralBattery {
+    PeripheralBattery {
+        name: lkg.name.clone(),
+        kind: lkg.kind,
+        percentage: Some(lkg.percentage),
+        charging: false,
+        online: false,
+        source: PeripheralSource::RazerHidraw,
+        last_seen_epoch: Some(lkg.last_seen_epoch),
+    }
+}
+
+pub fn probe_razer_slots_with_transport(
+    transport: &mut dyn RazerTransport,
+    vid: u16,
+    pid: u16,
+    now_epoch: u64,
+    retry_backoff: Duration,
+    lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
+) -> Vec<PeripheralBattery> {
+    const SLOTS: &[(u8, PeripheralKind, &str)] = &[
+        (0x9f, PeripheralKind::Keyboard, "Razer Keyboard"),
+        (0x1f, PeripheralKind::Mouse, "Razer Mouse"),
+    ];
+
+    let mut devices = Vec::new();
+    let mut seen_serials = BTreeSet::new();
+
+    for &(tx, kind, default_name) in SLOTS {
+        let slot_key = format!("{vid:04x}:{pid:04x}:tx{tx:02x}");
+        let serial_req =
+            build_razer_report(tx, CMD_SIZE_GET_SERIAL, CMD_CLASS_INFO, CMD_ID_GET_SERIAL);
+        let serial = match query_razer_with_retries(transport, &serial_req, retry_backoff, |resp| {
+            parse_razer_serial(resp, tx)
+        }) {
+            Ok(s) => s,
+            Err(_) => {
+                if let Some(lkg) = lkg_map
+                    .get(&slot_key)
+                    .filter(|l| seen_serials.insert(l.serial.clone()))
+                {
+                    devices.push(lkg_offline_device(lkg));
+                }
+                continue;
+            }
+        };
+
+        if !seen_serials.insert(serial.clone()) {
+            continue;
+        }
+
+        let batt_req = build_razer_report(tx, CMD_SIZE_POWER, CMD_CLASS_POWER, CMD_ID_GET_BATTERY);
+        let Ok(pct) = query_razer_with_retries(transport, &batt_req, retry_backoff, |resp| {
+            parse_razer_battery(resp, tx)
+        }) else {
+            if let Some(lkg) = lkg_map.get(&slot_key) {
+                devices.push(lkg_offline_device(lkg));
+            }
+            continue;
+        };
+
+        let chg_req = build_razer_report(tx, CMD_SIZE_POWER, CMD_CLASS_POWER, CMD_ID_GET_CHARGING);
+        let charging = query_razer_with_retries(transport, &chg_req, retry_backoff, |resp| {
+            parse_razer_charging(resp, tx)
+        })
+        .unwrap_or(false);
+
+        let name = default_name.to_string();
+        lkg_map.insert(
+            slot_key,
+            RazerLkgEntry {
+                serial,
+                name: name.clone(),
+                kind,
+                percentage: pct,
+                last_seen_epoch: now_epoch,
+            },
+        );
+        devices.push(PeripheralBattery {
+            name,
+            kind,
+            percentage: Some(pct),
+            charging,
+            online: true,
+            source: PeripheralSource::RazerHidraw,
+            last_seen_epoch: Some(now_epoch),
+        });
+    }
+    devices
+}
+
+fn acquire_razer_flock_retry_with<F>(
+    max_attempts: usize,
+    retry_delay: Duration,
+    mut try_flock: F,
+) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    for attempt in 0..=max_attempts {
+        match try_flock() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && attempt < max_attempts => {
+                std::thread::sleep(retry_delay);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("0..=max_attempts always returns")
+}
+
+pub fn acquire_razer_flock_with(
+    lock_path: &Path,
+    max_attempts: usize,
+    retry_delay: Duration,
+) -> std::io::Result<fs::File> {
+    if fs::symlink_metadata(lock_path).is_ok_and(|m| !m.is_file()) {
+        return Err(io_perm_denied("refusing symlink or non-regular razer lock"));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(lock_path)?;
+    acquire_razer_flock_retry_with(max_attempts, retry_delay, || {
+        if unsafe { libc::flock(file.as_raw_fd(), FLOCK_EX_NB) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })?;
+    Ok(file)
+}
+
+pub fn probe_razer_hyperspeed_at(
+    sys_root: &Path,
+    dev_root: &Path,
+    lock_path: &Path,
+    lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
+) -> Option<Vec<PeripheralBattery>> {
+    let nodes = discover_razer_control_hidraw_nodes(sys_root, dev_root);
+    if nodes.is_empty() {
+        return Some(Vec::new());
+    }
+    let parent = lock_path.parent()?;
+    ensure_secure_peripheral_runtime_dir(parent, unsafe { libc::getuid() }).ok()?;
+    let _lock =
+        acquire_razer_flock_with(lock_path, RAZER_FLOCK_MAX_ATTEMPTS, RAZER_FLOCK_RETRY_DELAY)
+            .ok()?;
+    let now_epoch = current_epoch_secs();
+    let mut out = Vec::new();
+    for (vid, pid, dev_node) in nodes {
+        let Ok(file) = open_hidraw_char_device(&dev_node) else {
+            continue;
+        };
+        let mut transport = HidrawTransport { file };
+        out.extend(probe_razer_slots_with_transport(
+            &mut transport,
+            vid,
+            pid,
+            now_epoch,
+            RAZER_RETRY_BACKOFF,
+            lkg_map,
+        ));
+    }
+    Some(out)
+}
+
+pub fn read_peripheral_cache(cache_path: &Path) -> Option<PeripheralBatteryCache> {
+    let parent = cache_path.parent()?;
+    let uid = unsafe { libc::getuid() };
+    let parent_ok = fs::symlink_metadata(parent).is_ok_and(|m| {
+        validate_secure_runtime_dir_meta(m.is_dir(), m.file_type().is_symlink(), m.uid(), uid)
+    });
+    if !parent_ok {
+        return None;
+    }
+    let (bytes, _) = read_bounded_regular_file(cache_path, MAX_PERIPHERAL_CACHE_BYTES).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn io_perm_denied(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+}
+
+pub fn write_peripheral_cache_atomic(
+    cache_path: &Path,
+    cache: &PeripheralBatteryCache,
+) -> std::io::Result<()> {
+    let parent = cache_path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent"))?;
+    if fs::symlink_metadata(parent).is_ok_and(|m| !m.is_dir()) {
+        return Err(io_perm_denied("refusing symlink or non-dir cache parent"));
+    }
+    ensure_secure_peripheral_runtime_dir(parent, unsafe { libc::getuid() })?;
+    if fs::symlink_metadata(cache_path).is_ok_and(|m| !m.is_file()) {
+        return Err(io_perm_denied("refusing symlink or non-regular cache file"));
+    }
+    let json_bytes = serde_json::to_vec_pretty(cache)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let seq = PERIPHERAL_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".peripheral-battery.json.tmp.{}.{seq}.{nanos}",
+        std::process::id()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(&json_bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, cache_path)
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+pub fn refresh_peripherals_state_at(
+    sys_root: &Path,
+    dev_root: &Path,
+    cache_path: &Path,
+    lock_path: &Path,
+    run_tier1: bool,
+    run_tier2: bool,
+) -> Vec<PeripheralBattery> {
+    let mut cache = read_peripheral_cache(cache_path).unwrap_or_default();
+    cache.schema_version = 1;
+    cache.updated_epoch = current_epoch_secs();
+    if run_tier1 {
+        cache.tier1_devices = read_sysfs_peripherals_at_epoch(sys_root, cache.updated_epoch);
+    }
+    if let Some(tier2) = run_tier2
+        .then(|| probe_razer_hyperspeed_at(sys_root, dev_root, lock_path, &mut cache.razer_lkg))
+        .flatten()
+    {
+        cache.tier2_devices = tier2;
+    }
+    cache.devices = [
+        cache.tier1_devices.as_slice(),
+        cache.tier2_devices.as_slice(),
+    ]
+    .concat();
+    let _ = write_peripheral_cache_atomic(cache_path, &cache);
+    cache.devices
+}
+
+pub fn refresh_peripherals_cache(run_tier1: bool, run_tier2: bool) -> Vec<PeripheralBattery> {
+    let root = effective_sys_root();
+    refresh_peripherals_state_at(
+        &root,
+        &root,
+        &peripheral_battery_cache_path(),
+        &peripheral_lock_path(),
+        run_tier1,
+        run_tier2,
+    )
+}
+
+pub fn read_cached_or_sysfs_peripherals_at(
+    sys_root: &Path,
+    cache_path: &Path,
+) -> Vec<PeripheralBattery> {
+    read_peripheral_cache(cache_path)
+        .map(|c| c.devices)
+        .unwrap_or_else(|| read_sysfs_peripherals_at(sys_root))
+}
+
+pub fn read_cached_or_sysfs_peripherals() -> Vec<PeripheralBattery> {
+    let root = effective_sys_root();
+    read_cached_or_sysfs_peripherals_at(&root, &peripheral_battery_cache_path())
+}
+
+#[cfg(test)]
+#[path = "peripheral_power_test.rs"]
+mod tests;

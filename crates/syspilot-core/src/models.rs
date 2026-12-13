@@ -443,6 +443,7 @@ pub struct SystemSnapshot {
     pub mirrors: Option<SysHealthMirrors>,
     pub pacnew_files: Vec<String>,
     pub actionable_remediations: Vec<ActionableRemediation>,
+    pub peripherals: Vec<crate::peripheral_power::PeripheralBattery>,
 }
 
 impl Default for SystemSnapshot {
@@ -479,6 +480,7 @@ impl Default for SystemSnapshot {
             mirrors: None,
             pacnew_files: Vec::new(),
             actionable_remediations: Vec::new(),
+            peripherals: Vec::new(),
         }
     }
 }
@@ -520,6 +522,10 @@ impl SystemSnapshot {
             || (self.updates_check_state == UpdateCheckState::Failed
                 && self.updates_consecutive_failures >= 2)
             || crate::view::is_mirrorlist_warning(self.mirrors.as_ref())
+            || self
+                .peripherals
+                .iter()
+                .any(crate::peripheral_power::is_peripheral_low_battery)
         {
             "PRE_FLIGHT_ATTENTION"
         } else {
@@ -809,6 +815,7 @@ pub fn read_system_snapshot(path: &Path) -> Result<SystemSnapshot, String> {
         mirrors,
         pacnew_files,
         actionable_remediations,
+        peripherals: Vec::new(),
     })
 }
 

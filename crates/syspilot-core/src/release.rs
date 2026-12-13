@@ -19,7 +19,7 @@ pub const RELEASE_WAIT_TIMEOUT_SECS: u64 = 5;
 pub const MAX_RELEASE_BYTES: usize = 262_144;
 pub const MAX_SOURCE_REPO_BYTES: usize = 4_096;
 
-fn open_regular_nofollow(path: &Path) -> Option<std::fs::File> {
+pub fn open_regular_nofollow(path: &Path) -> Option<std::fs::File> {
     if !std::fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
@@ -32,6 +32,24 @@ fn open_regular_nofollow(path: &Path) -> Option<std::fs::File> {
         return None;
     }
     Some(file)
+}
+
+#[allow(clippy::result_unit_err)]
+pub fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, SystemTime), ()> {
+    let file = open_regular_nofollow(path).ok_or(())?;
+    let meta = file.metadata().map_err(|_| ())?;
+    let mtime = meta.modified().map_err(|_| ())?;
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if bytes.len() > max_bytes {
+        return Err(());
+    }
+    Ok((bytes, mtime))
 }
 
 #[cfg(test)]
@@ -111,12 +129,7 @@ pub fn get_release_cache_path() -> PathBuf {
 }
 
 pub fn read_cached_release(cache_path: &Path) -> Option<CachedReleaseInfo> {
-    let file = open_regular_nofollow(cache_path)?;
-    let mut bytes = Vec::new();
-    file.take(262_145).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > MAX_RELEASE_BYTES {
-        return None;
-    }
+    let (bytes, _) = read_bounded_regular_file(cache_path, MAX_RELEASE_BYTES).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -279,13 +292,9 @@ fn has_valid_source_repo(state_dir: Option<&Path>) -> bool {
         return false;
     };
     let repo_file = base.join("syspilot/source_repo");
-    let Some(file) = open_regular_nofollow(&repo_file) else {
+    let Ok((bytes, _)) = read_bounded_regular_file(&repo_file, MAX_SOURCE_REPO_BYTES) else {
         return false;
     };
-    let mut bytes = Vec::new();
-    if file.take(4_097).read_to_end(&mut bytes).is_err() || bytes.len() > MAX_SOURCE_REPO_BYTES {
-        return false;
-    }
     let Ok(raw) = std::str::from_utf8(&bytes) else {
         return false;
     };

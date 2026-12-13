@@ -14,6 +14,7 @@ pub struct SysPilotTray {
     pub gamemode_active: bool,
     syspilot: Option<PathBuf>,
     exit_tx: mpsc::Sender<()>,
+    pub(crate) refresh_peripherals_tx: Option<mpsc::Sender<()>>,
     pub(crate) last_gui_spawn: Option<Instant>,
 }
 
@@ -33,8 +34,14 @@ impl SysPilotTray {
             gamemode_active,
             syspilot,
             exit_tx,
+            refresh_peripherals_tx: None,
             last_gui_spawn: None,
         }
+    }
+
+    pub(crate) fn with_peripheral_refresh_tx(mut self, tx: mpsc::Sender<()>) -> Self {
+        self.refresh_peripherals_tx = Some(tx);
+        self
     }
 
     pub fn effective_updates(&self) -> (u32, u32) {
@@ -287,6 +294,12 @@ impl Tray for SysPilotTray {
             description.push_str(&format!("\nMirrors: {} ({})", m.status, m.details));
         }
 
+        if let Some(periph_line) =
+            syspilot_core::format_peripheral_tooltip_line(&self.snapshot.peripherals)
+        {
+            description.push_str(&format!("\n{periph_line}"));
+        }
+
         let (standalone_count, standalone_tools) = self.effective_standalone_updates();
         if standalone_count > 0 {
             let update_word = if standalone_count == 1 {
@@ -397,6 +410,16 @@ impl Tray for SysPilotTray {
             }
         });
 
+        let mut refresh_periph_item = StandardItem::default();
+        refresh_periph_item.label = "🔋 Refresh Peripherals".into();
+        refresh_periph_item.enabled = self.refresh_peripherals_tx.is_some();
+        let refresh_periph_tx = self.refresh_peripherals_tx.clone();
+        refresh_periph_item.activate = Box::new(move |_| {
+            if let Some(tx) = &refresh_periph_tx {
+                let _ = tx.try_send(());
+            }
+        });
+
         let (app_ver, app_latest) =
             resolve_tray_app_versions_with(&self.snapshot, env!("CARGO_PKG_VERSION"));
         let mut items = vec![
@@ -410,6 +433,7 @@ impl Tray for SysPilotTray {
                 &["--copilot-shell"],
                 "SysPilot AI Copilot",
             ),
+            refresh_periph_item.into(),
         ];
         if let Some(latest) = app_latest {
             items.push(self.action(

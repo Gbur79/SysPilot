@@ -133,6 +133,21 @@ pub fn build_dashboard_anomalies(snapshot: &SystemSnapshot) -> Vec<DashboardAnom
         }
     }
 
+    for p in snapshot
+        .peripherals
+        .iter()
+        .filter(|p| crate::peripheral_power::is_peripheral_low_battery(p))
+    {
+        let pct = p.percentage.unwrap_or(0);
+        let details = format!("{} AT {}% — CHARGE SOON", p.name.to_ascii_uppercase(), pct);
+        rows.push(DashboardAnomaly {
+            label: "LOW BATTERY".to_string(),
+            details: truncate_chars(&details, 96),
+            status: "WARN".to_string(),
+            severity: RowSeverity::Warn,
+        });
+    }
+
     rows
 }
 
@@ -480,6 +495,16 @@ pub fn compute_attention_view(
             .unwrap_or_else(|| {
                 "Discrete GPU PCIe link degraded or reporting AER errors".to_string()
             })
+    } else if let Some(low) = snapshot
+        .peripherals
+        .iter()
+        .find(|p| crate::peripheral_power::is_peripheral_low_battery(p))
+    {
+        let pct = low.percentage.unwrap_or(0);
+        format!(
+            "Low peripheral battery: {} at {}% — charge soon",
+            low.name, pct
+        )
     } else if let Some(warn) = gaming.warnings.first().filter(|s| !s.trim().is_empty()) {
         format!("Gaming Readiness: {warn}")
     } else {

@@ -15,7 +15,7 @@ readonly SCRIPT_DIR
 PROJECT_ROOT=$(dirname -- "$SCRIPT_DIR")
 readonly PROJECT_ROOT
 readonly DEFAULT_DATA_ROOT="/usr/share/syspilot"
-readonly VERSION="2.1.14"
+readonly VERSION="2.1.15"
 
 # Source optional user config if present
 if [[ -f "$CONFIG_FILE" && -r "$CONFIG_FILE" ]]; then
@@ -49,8 +49,8 @@ Usage: syspilot [OPTION]
   --copilot-shell             Open an interactive Goose SRE session
   --tray                      Start the StatusNotifierItem tray
   --faf-repair, --faf-setup   Setup or repair Forged Alliance Forever runner
-  --enable-autostart          Enable packaged systemd user service
-  --disable-autostart         Disable packaged systemd user service
+  --enable-autostart          Enable systemd user service
+  --disable-autostart         Disable systemd user service
   -v, --version               Print version information and exit
   -h, --help                  Show help
 
@@ -338,11 +338,111 @@ forward_engine() {
     exec "$engine" "$@"
 }
 
+is_tray_lock_held() {
+    local lock_file=$1
+    [[ -f "$lock_file" && ! -L "$lock_file" ]] || return 1
+    have flock || return 1
+    ! flock -n "$lock_file" true 2>/dev/null
+}
+
+stop_tray_lock_holders() {
+    local lock_file=$1
+    local real_lock comm_file comm pid fd_link target
+    local -a pids=()
+    real_lock=$(readlink -f -- "$lock_file" 2>/dev/null || printf '%s' "$lock_file")
+    for comm_file in /proc/[0-9]*/comm; do
+        [[ -r "$comm_file" ]] || continue
+        IFS= read -r comm < "$comm_file" 2>/dev/null || continue
+        [[ "$comm" == "syspilot-tray" ]] || continue
+        pid=${comm_file#/proc/}
+        pid=${pid%/comm}
+        for fd_link in /proc/"$pid"/fd/*; do
+            [[ -L "$fd_link" ]] || continue
+            target=$(readlink -f -- "$fd_link" 2>/dev/null || true)
+            if [[ "$target" == "$real_lock" ]]; then
+                pids+=("$pid")
+                break
+            fi
+        done
+    done
+    (( ${#pids[@]} > 0 )) || return 0
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    local i=0
+    while (( i < 20 )) && is_tray_lock_held "$lock_file"; do
+        sleep 0.1
+        (( ++i ))
+    done
+}
+
+ensure_user_tray_unit() {
+    local tray_bin="" repo_root="" unit_exec=""
+    local bin_dir="${XDG_BIN_HOME:-$USER_HOME/.local/bin}"
+    local sibling_bin
+    sibling_bin="$(dirname -- "$(dirname -- "$(dirname -- "$SCRIPT_DIR")")")/bin/syspilot-tray"
+    if [[ -x "$bin_dir/syspilot-tray" ]]; then
+        tray_bin="$bin_dir/syspilot-tray"
+    elif [[ -x "$sibling_bin" ]]; then
+        tray_bin="$sibling_bin"
+    fi
+    [[ -n "$tray_bin" ]] || return 1
+
+    local resolved_bin resolved_home
+    resolved_bin=$(readlink -f -- "$tray_bin" 2>/dev/null || printf '%s' "$tray_bin")
+    resolved_home=$(readlink -f -- "$USER_HOME" 2>/dev/null || printf '%s' "$USER_HOME")
+    if [[ "$resolved_bin" == "$resolved_home/.local/bin/syspilot-tray" ]]; then
+        unit_exec='%h/.local/bin/syspilot-tray'
+    else
+        unit_exec="$resolved_bin"
+    fi
+
+    local unit_dir="${XDG_CONFIG_HOME:-$USER_HOME/.config}/systemd/user"
+    local unit_file="$unit_dir/syspilot-tray.service"
+    mkdir -p -- "$unit_dir"
+    local tmp_unit
+    tmp_unit=$(mktemp --tmpdir="$unit_dir" .syspilot-tray.service.XXXXXX)
+    if repo_root=$(resolve_source_repo) && [[ -f "$repo_root/systemd/syspilot-tray.service" ]]; then
+        SYSPILOT_UNIT_EXEC="$unit_exec" awk '/^ExecStart=/ { print "ExecStart=" ENVIRON["SYSPILOT_UNIT_EXEC"]; next } { print }' \
+            "$repo_root/systemd/syspilot-tray.service" > "$tmp_unit" || { rm -f -- "$tmp_unit"; return 1; }
+    else
+        cat > "$tmp_unit" <<EOF || { rm -f -- "$tmp_unit"; return 1; }
+[Unit]
+Description=SysPilot Zero-Waste Rust StatusNotifierItem Tray Sentinel
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=${unit_exec}
+Restart=on-failure
+RestartSec=5s
+Slice=app.slice
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+    fi
+    if ! chmod 0644 -- "$tmp_unit" || ! mv -fT -- "$tmp_unit" "$unit_file"; then
+        rm -f -- "$tmp_unit"
+        return 1
+    fi
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    return 0
+}
+
 user_unit() {
     local verb=$1
     have systemctl || die "systemctl is required"
+    if [[ "$verb" == "enable" ]] && ! pacman_owner_pkg >/dev/null 2>&1; then
+        ensure_user_tray_unit || true
+    fi
     systemctl --user cat syspilot-tray.service >/dev/null 2>&1 || \
-        die "packaged syspilot-tray.service is not installed"
+        die "syspilot-tray.service is not installed; run dev-tools/build-and-install.sh or install the syspilot package"
+    if [[ "$verb" == "enable" ]] && ! systemctl --user is-active --quiet syspilot-tray.service 2>/dev/null; then
+        local tray_lock="$STATE_HOME/syspilot/.tray.lock"
+        if is_tray_lock_held "$tray_lock"; then
+            stop_tray_lock_holders "$tray_lock"
+        fi
+    fi
     exec systemctl --user "$verb" --now syspilot-tray.service
 }
 

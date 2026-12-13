@@ -39,11 +39,47 @@ fail_smoke() {
     exit 1
 }
 
+target_base="${CARGO_TARGET_DIR:-$project_root/target}"
+if [[ "$target_base" != /* ]]; then
+    target_base="$project_root/$target_base"
+fi
+
+probe_target_space() {
+    local probe="$1"
+    while [[ ! -d "$probe" && "$probe" != "/" ]]; do
+        probe=$(dirname -- "$probe")
+    done
+    df -PkT "$probe" 2>/dev/null | awk 'NR==2 {printf "%s\t%s\t%s\n", $2, $5, $7}' || true
+}
+
+low_space_reason() {
+    local log_file="${1:-}"
+    local fs_info fstype avail_kb mount_pt avail_mb
+    fs_info=$(probe_target_space "$target_base")
+    IFS=$' \t\n' read -r fstype avail_kb mount_pt <<< "$fs_info"
+    if [[ -n "$avail_kb" && "$avail_kb" =~ ^[0-9]+$ ]]; then
+        avail_mb=$((avail_kb / 1024))
+        if (( avail_kb < 1048576 )) || { [[ -n "$log_file" && -f "$log_file" ]] && grep -qiE 'No space left on device|ENOSPC|file truncated' "$log_file"; }; then
+            printf 'insufficient %s space on %s (%sMiB free at %s; use disk-backed CARGO_TARGET_DIR=/var/tmp/syspilot-target)' "${fstype:-fs}" "$target_base" "$avail_mb" "${mount_pt:-/}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 if [[ -z "$gui_bin" ]]; then
+    IFS=$' \t\n' read -r _pre_fs _pre_kb _pre_mp <<< "$(probe_target_space "$target_base")"
+    if [[ -n "${_pre_kb:-}" && "$_pre_kb" =~ ^[0-9]+$ ]] && (( _pre_kb < 262144 )); then
+        fail_smoke "disk_space" "insufficient ${_pre_fs:-fs} space on ${target_base} ($((_pre_kb / 1024))MiB free at ${_pre_mp:-/}; use disk-backed CARGO_TARGET_DIR=/var/tmp/syspilot-target)"
+    fi
     if ! (cd -- "$project_root" && cargo build --locked -p syspilot-gui >/tmp/syspilot-gui-smoke-build.log 2>&1); then
+        space_msg=$(low_space_reason /tmp/syspilot-gui-smoke-build.log || true)
+        if [[ -n "$space_msg" ]]; then
+            fail_smoke "build" "cargo build -p syspilot-gui failed: ${space_msg} (see /tmp/syspilot-gui-smoke-build.log)"
+        fi
         fail_smoke "build" "cargo build -p syspilot-gui failed (see /tmp/syspilot-gui-smoke-build.log)"
     fi
-    gui_bin="$project_root/target/debug/syspilot-gui"
+    gui_bin="$target_base/debug/syspilot-gui"
 fi
 
 [[ -x "$gui_bin" ]] || fail_smoke "binary" "syspilot-gui binary not executable at $gui_bin"

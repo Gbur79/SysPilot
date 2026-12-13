@@ -71,6 +71,10 @@ if (( ! smoke )) && [[ -z "$forced_bin" ]]; then
 fi
 
 if [[ -z "$pid" ]]; then
+    target_base="${CARGO_TARGET_DIR:-$project_root/target}"
+    if [[ "$target_base" != /* ]]; then
+        target_base="$project_root/$target_base"
+    fi
     # Locate candidate binary
     candidates=()
     if [[ -n "$forced_bin" ]]; then
@@ -79,13 +83,13 @@ if [[ -z "$pid" ]]; then
         fi
     elif (( smoke )); then
         candidates=(
-            "$project_root/target/release/syspilot-tray"
-            "$project_root/target/debug/syspilot-tray"
+            "$target_base/release/syspilot-tray"
+            "$target_base/debug/syspilot-tray"
         )
     else
         candidates=(
-            "$project_root/target/release/syspilot-tray"
-            "$project_root/target/debug/syspilot-tray"
+            "$target_base/release/syspilot-tray"
+            "$target_base/debug/syspilot-tray"
             "$HOME/.local/bin/syspilot-tray"
         )
     fi
@@ -96,7 +100,7 @@ if [[ -z "$pid" ]]; then
         fi
     done
 
-    if [[ "$tray_bin" == "$project_root/target/release/syspilot-tray" ]]; then
+    if [[ "$tray_bin" == "$target_base/release/syspilot-tray" ]]; then
         watch_paths=()
         for p in \
             "$project_root/crates/syspilot-tray" \

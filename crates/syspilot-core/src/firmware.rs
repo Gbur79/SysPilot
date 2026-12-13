@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::cell::RefCell;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -101,28 +101,10 @@ pub fn read_cached_firmware(cache_path: &Path) -> Option<CachedFirmwareInfo> {
     if !is_non_symlink_dir(parent) {
         return None;
     }
-    let sym_meta = fs::symlink_metadata(cache_path).ok()?;
-    if !sym_meta.is_file() {
-        return None;
-    }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(cache_path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mut data = String::new();
-    let read_bytes = file
-        .take(MAX_FIRMWARE_CACHE_BYTES + 1)
-        .read_to_string(&mut data)
-        .ok()?;
-    if read_bytes as u64 > MAX_FIRMWARE_CACHE_BYTES {
-        return None;
-    }
-    serde_json::from_str(&data).ok()
+    let (bytes, _) =
+        crate::release::read_bounded_regular_file(cache_path, MAX_FIRMWARE_CACHE_BYTES as usize)
+            .ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 pub fn write_cached_firmware_atomic(

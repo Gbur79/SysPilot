@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.15] - 2026-12-13
+
+### Added / Universal Wireless Peripheral Battery Monitoring (`BP-NEON-20261213-PERIPHERAL-BATT-IMPL-R2`)
+- **Tier 1 Universal `sysfs` & Tier 2 Isolated Razer HyperSpeed Fallback (`crates/syspilot-core/src/peripheral_power.rs`):**
+  - Added `read_sysfs_peripherals_at()` scanning `<root>/sys/class/power_supply/*` (`scope == "Device"`, excluding system batteries `BAT0`/`AC`), parsing `capacity` (`0..=100`), `status`, `online`/`present`, `model_name`, and `type` via `read_bounded_regular_file()` (`O_NOFOLLOW`).
+  - Added isolated Razer HyperSpeed `1532:0290` control-interface fallback (`probe_razer_hyperspeed_at()`, `bInterfaceNumber == "02"` and `bInterfaceProtocol != "01"`, excluding keyboard input interfaces) with `open_hidraw_char_device()`, `HIDIOCSFEATURE_91`/`HIDIOCGFEATURE_91` feature reports, XOR CRC validation (`[2..88]`), bounded retries (`0..=2`), advisory `flock`, and atomic `0600` `$XDG_RUNTIME_DIR/syspilot/peripheral-battery.json` cache with Last-Known-Good offline tracking.
+- **Tray Sentinel Tooltip, Refresh Menu & Adaptive Cadence (`crates/syspilot-tray/src/{main.rs,tray.rs}`):**
+  - Added `Peripherals:` summary line in `SysPilotTray::tool_tip()`, `"Refresh Peripherals"` tray menu item with `>= 5s` cooldown (`PERIPHERAL_MANUAL_REFRESH_COOLDOWN`), `60s` Tier 1 sysfs polling, and adaptive Tier 2 cadence (`600s` normal, tightening to `300s` when `<= 15%`), elevating status to `NeedsAttention` with `LOW BATTERY` warning at `<= 10%` (`online && !charging`).
+- **Read-Only GUI Integration & Dual-Skin `POD 00` Alerts (`crates/syspilot-core/src/{models.rs,view.rs}`, `crates/syspilot-gui/src/main.rs`):**
+  - Added `SystemSnapshot.peripherals` (`#[serde(default)]`) populated read-only from the runtime cache or Tier 1 `sysfs` (never opening `/dev/hidraw*` from `syspilot-gui`), surfacing `LOW BATTERY` / `WARN` anomalies in `POD 00 // EXCEPTION TELEMETRY` (LCARS) and `⚠ Exception Telemetry` (Classic) when `online && !charging && percentage <= 10`.
+
+### Added / Packaging & Documentation for Razer HyperSpeed `uaccess` (`BP-NEON-20261213-RAZER-UACCESS-PKG`)
+- **Control-Interface `udev` Rule (`packaging/65-razer-hyperspeed-uaccess.rules`, `packaging/PKGBUILD`):** Shipped `ENV{ID_USB_VENDOR_ID}=="1532"`, `ENV{ID_USB_MODEL_ID}=="0290"`, `ENV{ID_USB_INTERFACE_NUM}=="02"` `TAG+="uaccess"` installed to `/usr/lib/udev/rules.d/65-razer-hyperspeed-uaccess.rules` by `packaging/PKGBUILD` (keeping `dev-tools/build-and-install.sh` rootless and documented in `README.md`, with packaging assertions in `dev-tools/test-cli.sh`).
+
+### Fixed & Hardened / User Systemd Service Sync, Shared Bounded I/O & Dev Tooling
+- **Source-Installed Systemd User Unit Sync (`bin/syspilot`, `dev-tools/build-and-install.sh`):** Added `ensure_user_tray_unit()` and `stop_tray_lock_holders()` so `--enable-autostart` and source rebuilds keep `~/.config/systemd/user/syspilot-tray.service` synchronized cleanly without orphaned `.tray.lock` processes.
+- **Bounded Regular File I/O Unification (`crates/syspilot-cli/src/main.rs`, `crates/syspilot-core/src/{firmware.rs,release.rs}`):** Consolidated CLI/core file reads onto shared `syspilot_core::read_bounded_regular_file()`.
+- **Verification Harness Hardening (`dev-tools/{bench-footprint.sh,smoke-gui.sh,test-cli.sh,verify-rust.sh}`):** Added external `CARGO_TARGET_DIR` support, `NO_RELEASE(STRUCTURAL_PASS)` / `STALE_RELEASE` handling, and clear `ENOSPC` diagnostics.
+
 ## [2.1.14] - 2026-12-12
 
 ### Fixed & Improved / Self-Update, Origin Detection & Version Visibility (`BP-NEON-20261212-SYSPILOT-SELF-UPDATE-A`)

@@ -13,7 +13,11 @@ if [[ -z "$CLI" ]]; then
         echo "Error: cargo build --locked -p syspilot-cli failed (see /tmp/syspilot-cli-test-build.log)" >&2
         exit 1
     }
-    CLI="$project_root/target/debug/syspilot"
+    target_base="${CARGO_TARGET_DIR:-$project_root/target}"
+    if [[ "$target_base" != /* ]]; then
+        target_base="$project_root/$target_base"
+    fi
+    CLI="$target_base/debug/syspilot"
 fi
 
 quiet=0
@@ -32,9 +36,10 @@ export XDG_BIN_HOME="$sandbox/bin"
 mkdir -p "$HOME" "$XDG_STATE_HOME/system-health" "$XDG_CONFIG_HOME/syspilot" "$XDG_BIN_HOME"
 
 unset SYSPILOT_SYS_HEALTH SYSPILOT_MAX_STATUS_AGE SYSPILOT_TERMINAL SYSPILOT_COPILOT_CMD SYSPILOT_GOOSE_RECIPE
+export SYSPILOT_SHELL_FALLBACK_BIN="${SYSPILOT_SHELL_FALLBACK_BIN:-$project_root/bin/syspilot}"
 
 tests_passed=0
-total_tests=20
+total_tests=21
 current_test=""
 
 fail() {
@@ -624,9 +629,9 @@ iso_root="$sandbox/iso"
 mkdir -p "$iso_root/bin"
 cp "$CLI" "$iso_root/bin/syspilot"
 set +e
-out_no_gui=$(env PATH="" HOME="$iso_root/home" "$iso_root/bin/syspilot" --gui 2>&1)
+out_no_gui=$(env -u SYSPILOT_SHELL_FALLBACK_BIN PATH="" HOME="$iso_root/home" "$iso_root/bin/syspilot" --gui 2>&1)
 rc_no_gui=$?
-out_no_tray=$(env PATH="" HOME="$iso_root/home" "$iso_root/bin/syspilot" --tray 2>&1)
+out_no_tray=$(env -u SYSPILOT_SHELL_FALLBACK_BIN PATH="" HOME="$iso_root/home" "$iso_root/bin/syspilot" --tray 2>&1)
 rc_no_tray=$?
 set -e
 (( rc_no_gui == 1 )) || fail "missing --gui returned rc=$rc_no_gui, expected 1"
@@ -637,6 +642,15 @@ set -e
 grep -q -- "-p syspilot-cli" "$project_root/dev-tools/build-and-install.sh" || fail "build-and-install.sh missing -p syspilot-cli"
 grep -q -- "-p syspilot-cli" "$pkgbuild" || fail "PKGBUILD missing -p syspilot-cli"
 grep -q -- "/usr/lib/syspilot/bin/syspilot" "$pkgbuild" || fail "PKGBUILD missing /usr/lib/syspilot/bin/syspilot"
+udev_rule="$project_root/packaging/65-razer-hyperspeed-uaccess.rules"
+[[ -f "$udev_rule" ]] || fail "packaging/65-razer-hyperspeed-uaccess.rules not found"
+grep -q 'SUBSYSTEM=="hidraw"' "$udev_rule" || fail "udev rule must scope to SUBSYSTEM==hidraw"
+grep -q 'ENV{ID_USB_INTERFACE_NUM}=="02"' "$udev_rule" || fail "udev rule must pin ID_USB_INTERFACE_NUM==02"
+grep -q 'TAG+="uaccess"' "$udev_rule" || fail "udev rule missing TAG+=uaccess"
+if grep -Eq 'ATTRS\{idVendor\}.*ATTRS\{bInterfaceNumber\}|ATTRS\{bInterfaceNumber\}.*ATTRS\{idVendor\}' "$udev_rule"; then
+    fail "udev rule must not mix usb_device and usb_interface ATTRS in one rule"
+fi
+grep -q -- "/usr/lib/udev/rules.d/65-razer-hyperspeed-uaccess.rules" "$pkgbuild" || fail "PKGBUILD missing /usr/lib/udev/rules.d/65-razer-hyperspeed-uaccess.rules"
 pass_step
 
 # -----------------------------------------------------------------------------
@@ -672,7 +686,7 @@ sleep 5
 EOF
 chmod +x "$bp_td/bin/pgrep" "$bp_td/bin/dbus-run-session" "$bp_td/target/release/syspilot-tray" "$bp_td/home/.local/bin/syspilot-tray"
 
-bp_out=$(PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke failed: $bp_out"; }
+bp_out=$(env -u CARGO_TARGET_DIR PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke failed: $bp_out"; }
 [[ "$bp_out" == *"FOOTPRINT: PASS"* ]] || { rm -rf "$bp_td"; fail "expected FOOTPRINT: PASS, got: $bp_out"; }
 grep -q "DBUS_RUN:$bp_td/target/release/syspilot-tray" "$bp_td/calls.log" || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke did not launch target/release/syspilot-tray via dbus-run-session"; }
 if grep -q "LOCAL_BIN_CALLED" "$bp_td/calls.log"; then
@@ -680,9 +694,16 @@ if grep -q "LOCAL_BIN_CALLED" "$bp_td/calls.log"; then
     fail "bench-footprint.sh --smoke must not fall back to ~/.local/bin/syspilot-tray"
 fi
 
+mkdir -p "$bp_td/ext-target/release"
+cp "$bp_td/target/release/syspilot-tray" "$bp_td/ext-target/release/syspilot-tray"
+: > "$bp_td/calls.log"
+bp_ext_out=$(PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" CARGO_TARGET_DIR="$bp_td/ext-target" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke with CARGO_TARGET_DIR failed: $bp_ext_out"; }
+[[ "$bp_ext_out" == *"FOOTPRINT: PASS"* ]] || { rm -rf "$bp_td"; fail "expected FOOTPRINT: PASS with CARGO_TARGET_DIR, got: $bp_ext_out"; }
+grep -q "DBUS_RUN:$bp_td/ext-target/release/syspilot-tray" "$bp_td/calls.log" || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke did not launch CARGO_TARGET_DIR binary"; }
+
 rm -f "$bp_td/target/release/syspilot-tray"
 : > "$bp_td/calls.log"
-if PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q >"$bp_td/miss.out" 2>&1; then
+if env -u CARGO_TARGET_DIR PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q >"$bp_td/miss.out" 2>&1; then
     rm -rf "$bp_td"
     fail "bench-footprint.sh --smoke should fail when target/ binary is missing"
 fi
@@ -699,10 +720,10 @@ EOF
 chmod +x "$bp_td/target/release/syspilot-tray"
 touch -d "2025-01-01 00:00:00" "$bp_td/target/release/syspilot-tray"
 touch -d "2026-01-01 00:00:00" "$bp_td/crates/syspilot-tray/src/main.rs"
-bp_stale_out=$(PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke failed on stale release: $bp_stale_out"; }
+bp_stale_out=$(env -u CARGO_TARGET_DIR PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke failed on stale release: $bp_stale_out"; }
 [[ "$bp_stale_out" == *"STALE_RELEASE: YES"* ]] || { rm -rf "$bp_td"; fail "expected STALE_RELEASE: YES, got: $bp_stale_out"; }
 touch -d "2026-02-01 00:00:00" "$bp_td/target/release/syspilot-tray"
-bp_fresh_out=$(PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke failed on fresh release: $bp_fresh_out"; }
+bp_fresh_out=$(env -u CARGO_TARGET_DIR PATH="$bp_td/bin:$PATH" HOME="$bp_td/home" SYSPILOT_PROJECT_ROOT="$bp_td" "$bp_td/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_td"; fail "bench-footprint.sh --smoke failed on fresh release: $bp_fresh_out"; }
 [[ "$bp_fresh_out" != *"STALE_RELEASE: YES"* ]] || { rm -rf "$bp_td"; fail "unexpected STALE_RELEASE: YES on fresh release: $bp_fresh_out"; }
 rm -rf "$bp_td"
 pass_step
@@ -711,9 +732,11 @@ pass_step
 # Test 20: build-and-install.sh sync + systemctl matrix (mocked cargo & systemctl)
 # -----------------------------------------------------------------------------
 current_test="build_and_install_systemctl_matrix"
+unset CARGO_TARGET_DIR
 td="$sandbox/install-matrix"
-mkdir -p "$td/repo/dev-tools" "$td/repo/bin" "$td/mock-bin" "$td/home/.local/bin"
+mkdir -p "$td/repo/dev-tools" "$td/repo/bin" "$td/repo/systemd" "$td/mock-bin" "$td/home/.local/bin" "$td/config"
 cp "$project_root/dev-tools/build-and-install.sh" "$td/repo/dev-tools/build-and-install.sh"
+cp "$project_root/systemd/syspilot-tray.service" "$td/repo/systemd/syspilot-tray.service"
 chmod +x "$td/repo/dev-tools/build-and-install.sh"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$td/repo/bin/syspilot"
 cat > "$td/mock-bin/cargo" <<'EOF'
@@ -731,6 +754,7 @@ cat > "$td/mock-bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$SYSPILOT_MOCK_SYSTEMCTL_LOG"
 case "${2:-}" in
+    daemon-reload) exit 0 ;;
     is-active) [[ "${SYSPILOT_MOCK_ACTIVE:-0}" == "1" ]] ;;
     is-enabled) [[ "${SYSPILOT_MOCK_ENABLED:-0}" == "1" ]] ;;
     start) [[ "${SYSPILOT_MOCK_START_FAIL:-0}" != "1" ]] ;;
@@ -740,15 +764,18 @@ esac
 EOF
 chmod +x "$td/repo/bin/syspilot" "$td/mock-bin/cargo" "$td/mock-bin/systemctl"
 
-# Case 1: active without --start -> restart
+# Case 1: active without --start -> restart + install user systemd unit
 : > "$td/sc.log"
-PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=1 SYSPILOT_MOCK_ENABLED=1 "$td/repo/dev-tools/build-and-install.sh" >/dev/null || fail "build-and-install active case failed"
+PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_CONFIG_HOME="$td/config" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=1 SYSPILOT_MOCK_ENABLED=1 "$td/repo/dev-tools/build-and-install.sh" >/dev/null || fail "build-and-install active case failed"
+grep -q -- "--user daemon-reload" "$td/sc.log" || fail "expected systemctl --user daemon-reload"
 grep -q -- "--user restart syspilot-tray.service" "$td/sc.log" || fail "expected systemctl --user restart for active unit"
+[[ -f "$td/config/systemd/user/syspilot-tray.service" ]] || fail "expected installed user syspilot-tray.service"
+grep -q '^ExecStart=%h/.local/bin/syspilot-tray$' "$td/config/systemd/user/syspilot-tray.service" || fail "expected %h/.local/bin/syspilot-tray ExecStart in user unit"
 [[ -x "$td/home/.local/bin/syspilot-tray" && -x "$td/home/.local/bin/syspilot-gui" && -x "$td/home/.local/bin/syspilot" && -x "$td/home/.local/lib/syspilot/bin/syspilot" ]] || fail "missing installed binaries in active case"
 
 # Case 2: enabled + inactive without --start -> warn stderr, no start/restart, exit 0
 : > "$td/sc.log"
-bi_err2=$(PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=1 "$td/repo/dev-tools/build-and-install.sh" 2>&1 >/dev/null) || fail "build-and-install enabled+inactive without --start should exit 0"
+bi_err2=$(PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_CONFIG_HOME="$td/config" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=1 "$td/repo/dev-tools/build-and-install.sh" 2>&1 >/dev/null) || fail "build-and-install enabled+inactive without --start should exit 0"
 [[ "$bi_err2" == *"Warning: syspilot-tray.service is enabled but inactive"* ]] || fail "expected inactive warning on stderr, got: $bi_err2"
 if grep -qE -- "--user (start|restart)" "$td/sc.log"; then
     fail "enabled+inactive without --start must not call start/restart"
@@ -756,17 +783,17 @@ fi
 
 # Case 3: enabled + inactive with --start -> start (and fail-closed when start fails)
 : > "$td/sc.log"
-bi_out3=$(PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=1 SYSPILOT_MOCK_START_FAIL=0 "$td/repo/dev-tools/build-and-install.sh" --start 2>&1) || fail "build-and-install --start failed: $bi_out3"
+bi_out3=$(PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_CONFIG_HOME="$td/config" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=1 SYSPILOT_MOCK_START_FAIL=0 "$td/repo/dev-tools/build-and-install.sh" --start 2>&1) || fail "build-and-install --start failed: $bi_out3"
 grep -q -- "--user start syspilot-tray.service" "$td/sc.log" || fail "expected systemctl --user start with --start"
 set +e
-PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=1 SYSPILOT_MOCK_START_FAIL=1 "$td/repo/dev-tools/build-and-install.sh" --start >/dev/null 2>&1
+PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_CONFIG_HOME="$td/config" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=1 SYSPILOT_MOCK_START_FAIL=1 "$td/repo/dev-tools/build-and-install.sh" --start >/dev/null 2>&1
 rc_bi_fail=$?
 set -e
 (( rc_bi_fail != 0 )) || fail "build-and-install --start must fail-closed when systemctl start fails"
 
 # Case 4: disabled / missing unit without --start -> install binaries, no start/restart, exit 0
 : > "$td/sc.log"
-PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 "$td/repo/dev-tools/build-and-install.sh" >/dev/null || fail "build-and-install disabled case failed"
+PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_CONFIG_HOME="$td/config" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 "$td/repo/dev-tools/build-and-install.sh" >/dev/null || fail "build-and-install disabled case failed"
 if grep -qE -- "--user (start|restart)" "$td/sc.log"; then
     fail "disabled unit without --start must not call start/restart"
 fi
@@ -774,13 +801,42 @@ fi
 
 # Case 4b: disabled / missing unit with --start -> attempts start and fails closed on failure
 : > "$td/sc.log"
-PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 SYSPILOT_MOCK_START_FAIL=0 "$td/repo/dev-tools/build-and-install.sh" --start >/dev/null || fail "build-and-install disabled --start failed"
+PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_CONFIG_HOME="$td/config" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 SYSPILOT_MOCK_START_FAIL=0 "$td/repo/dev-tools/build-and-install.sh" --start >/dev/null || fail "build-and-install disabled --start failed"
 grep -q -- "--user start syspilot-tray.service" "$td/sc.log" || fail "expected systemctl --user start for disabled unit with --start"
 set +e
-PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 SYSPILOT_MOCK_START_FAIL=1 "$td/repo/dev-tools/build-and-install.sh" --start >/dev/null 2>&1
+PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_CONFIG_HOME="$td/config" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 SYSPILOT_MOCK_START_FAIL=1 "$td/repo/dev-tools/build-and-install.sh" --start >/dev/null 2>&1
 rc_bi_disabled_fail=$?
 set -e
 (( rc_bi_disabled_fail != 0 )) || fail "build-and-install disabled --start must fail-closed when systemctl start fails"
+
+# Case 4c: unsupervised tray holding .tray.lock -> warn without --start, stop holder on --start
+mkdir -p "$td/state/syspilot"
+cat > "$td/mock-bin/syspilot-tray" <<'EOF'
+#!/bin/bash
+exec 9>"$1"
+flock -x 9
+sleep 30 &
+sp=$!
+trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM INT
+wait "$sp"
+EOF
+chmod +x "$td/mock-bin/syspilot-tray"
+"$td/mock-bin/syspilot-tray" "$td/state/syspilot/.tray.lock" &
+unsupervised_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ! flock -n "$td/state/syspilot/.tray.lock" true 2>/dev/null; then
+        break
+    fi
+    sleep 0.1
+done
+bi_err_unsup=$(PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_CONFIG_HOME="$td/config" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 "$td/repo/dev-tools/build-and-install.sh" 2>&1 >/dev/null) || { kill "$unsupervised_pid" 2>/dev/null || true; fail "build-and-install unsupervised tray case failed"; }
+[[ "$bi_err_unsup" == *"running outside syspilot-tray.service"* ]] || { kill "$unsupervised_pid" 2>/dev/null || true; fail "expected unsupervised tray warning, got: $bi_err_unsup"; }
+PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_CONFIG_HOME="$td/config" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 SYSPILOT_MOCK_START_FAIL=0 "$td/repo/dev-tools/build-and-install.sh" --start >/dev/null || { kill "$unsupervised_pid" 2>/dev/null || true; fail "build-and-install --start unsupervised handoff failed"; }
+if kill -0 "$unsupervised_pid" 2>/dev/null; then
+    kill "$unsupervised_pid" 2>/dev/null || true
+    fail "expected unsupervised tray lock-holder to be stopped before --start"
+fi
+wait "$unsupervised_pid" 2>/dev/null || true
 
 # Case 5: --release-only skips clippy/test and records .git source_repo
 mkdir -p "$td/repo/.git"
@@ -825,6 +881,120 @@ printf '%s\n' "$td/not-a-git-repo" > "$td/empty-state/syspilot/source_repo"
 mkdir -p "$td/not-a-git-repo"
 std_bad=$(HOME="$td/home" XDG_STATE_HOME="$td/empty-state" PATH="$td/mock-bin:/usr/bin:/bin" "$td/real-lib/syspilot/bin/syspilot" --self-update 2>&1) || fail "bad source_repo --self-update failed"
 [[ "$std_bad" == *"standalone binary detected"* ]] || fail "invalid source_repo must fall back to standalone, got: $std_bad"
+pass_step
+
+# -----------------------------------------------------------------------------
+# Test 21: Source-install autostart & verify-rust.sh pre-release sandbox modes
+# -----------------------------------------------------------------------------
+current_test="autostart_user_unit_and_verify_rust_sandbox"
+as_td="$sandbox/autostart"
+mkdir -p "$as_td/bin" "$as_td/home/.local/bin" "$as_td/home/.local/lib/syspilot/bin" "$as_td/config" "$as_td/state/syspilot"
+cp "$project_root/bin/syspilot" "$as_td/home/.local/lib/syspilot/bin/syspilot"
+chmod +x "$as_td/home/.local/lib/syspilot/bin/syspilot"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$as_td/home/.local/bin/syspilot-tray"
+chmod +x "$as_td/home/.local/bin/syspilot-tray"
+cat > "$as_td/bin/pacman" <<'EOF'
+#!/usr/bin/env bash
+[[ "${SYSPILOT_MOCK_PACMAN:-0}" == "1" ]] || exit 1
+echo "syspilot 2.1.14-1"
+EOF
+cat > "$as_td/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$SYSPILOT_MOCK_SC_LOG"
+case "${2:-}" in
+    cat) [[ -f "$XDG_CONFIG_HOME/systemd/user/syspilot-tray.service" || "${SYSPILOT_MOCK_PKG_UNIT:-0}" == "1" ]] ;;
+    is-active) exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod +x "$as_td/bin/pacman" "$as_td/bin/systemctl"
+
+# GitClone/user-local install auto-creates user unit and enables it
+: > "$as_td/sc.log"
+PATH="$as_td/bin:/usr/bin:/bin" HOME="$as_td/home" XDG_BIN_HOME="$as_td/home/.local/bin" XDG_CONFIG_HOME="$as_td/config" XDG_STATE_HOME="$as_td/state" SYSPILOT_MOCK_SC_LOG="$as_td/sc.log" "$as_td/home/.local/lib/syspilot/bin/syspilot" --enable-autostart >/dev/null 2>&1 || fail "GitClone --enable-autostart failed"
+[[ -f "$as_td/config/systemd/user/syspilot-tray.service" ]] || fail "expected auto-created user syspilot-tray.service"
+grep -q '^ExecStart=%h/.local/bin/syspilot-tray$' "$as_td/config/systemd/user/syspilot-tray.service" || fail "expected %h/.local/bin/syspilot-tray in auto-created unit"
+grep -q -- "--user enable --now syspilot-tray.service" "$as_td/sc.log" || fail "expected enable --now call"
+
+# Pacman install preserves packaged unit without writing user override
+rm -f "$as_td/config/systemd/user/syspilot-tray.service"
+: > "$as_td/sc.log"
+pacman_as_out=$(PATH="$as_td/bin:/usr/bin:/bin" HOME="$as_td/home" XDG_BIN_HOME="$as_td/home/.local/bin" XDG_CONFIG_HOME="$as_td/config" XDG_STATE_HOME="$as_td/state" SYSPILOT_MOCK_PACMAN=1 SYSPILOT_MOCK_PKG_UNIT=1 SYSPILOT_MOCK_SC_LOG="$as_td/sc.log" "$as_td/home/.local/lib/syspilot/bin/syspilot" --enable-autostart 2>&1) || fail "Pacman --enable-autostart failed: $pacman_as_out"
+[[ -z "$pacman_as_out" ]] || fail "Pacman --enable-autostart leaked output: $pacman_as_out"
+[[ ! -f "$as_td/config/systemd/user/syspilot-tray.service" ]] || fail "Pacman --enable-autostart must not overwrite user unit"
+grep -q -- "--user enable --now syspilot-tray.service" "$as_td/sc.log" || fail "Pacman --enable-autostart did not invoke enable --now"
+
+# verify-rust.sh pre-release sandbox NO_RELEASE structural fallback & --skip-footprint
+vr_td="$sandbox/vr-sandbox"
+mkdir -p "$vr_td/bin" "$vr_td/dev-tools" "$vr_td/crates/syspilot-core/src" "$vr_td/target/debug"
+printf '[workspace]\n' > "$vr_td/Cargo.toml"
+printf 'pub fn ok() {}\n' > "$vr_td/crates/syspilot-core/src/lib.rs"
+printf '#!/usr/bin/env bash\necho "LINT_UNIVERSALISM: PASS"\n' > "$vr_td/dev-tools/lint-universalism.sh"
+cp "$project_root/dev-tools/verify-rust.sh" "$vr_td/dev-tools/verify-rust.sh"
+cat > "$vr_td/dev-tools/bench-footprint.sh" <<'EOF'
+#!/usr/bin/env bash
+if [[ " $* " == *" --structural-only "* ]]; then
+    echo "FOOTPRINT: PASS | PRIVATE_DIRTY: 0KB | PSS: 0KB | THREADS: 4 | FDS: 12"
+    exit 0
+fi
+echo "FOOTPRINT: FAIL | syspilot-tray binary not found and no running process"
+echo "DIAG_1: STEP=bench;EXIT=1;TARGET=syspilot-tray"
+echo "DIAG_2: SUMMARY=binary not found"
+exit 1
+EOF
+chmod +x "$vr_td/dev-tools/lint-universalism.sh" "$vr_td/dev-tools/bench-footprint.sh" "$vr_td/dev-tools/verify-rust.sh"
+cat > "$vr_td/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "test" ]]; then
+    echo "Running unittests (syspilot_core)"
+    echo "test result: ok. 1 passed; 0 failed;"
+    echo "Running unittests (syspilot_tray)"
+    echo "test result: ok. 1 passed; 0 failed;"
+    echo "Running unittests (syspilot_gui)"
+    echo "test result: ok. 1 passed; 0 failed;"
+fi
+exit 0
+EOF
+chmod +x "$vr_td/bin/cargo"
+vr_norel=$(env -u CARGO_TARGET_DIR PATH="$vr_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$vr_td" "$vr_td/dev-tools/verify-rust.sh" -q 2>&1) || fail "verify-rust.sh NO_RELEASE fallback failed: $vr_norel"
+[[ "$vr_norel" == *"FOOTPRINT: NO_RELEASE(STRUCTURAL_PASS)"* ]] || fail "expected NO_RELEASE(STRUCTURAL_PASS), got: $vr_norel"
+if env -u CARGO_TARGET_DIR PATH="$vr_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$vr_td" SYSPILOT_STRICT_FOOTPRINT=1 "$vr_td/dev-tools/verify-rust.sh" -q >"$vr_td/strict.out" 2>&1; then
+    fail "verify-rust.sh with SYSPILOT_STRICT_FOOTPRINT=1 must fail on NO_RELEASE"
+fi
+grep -q "FOOTPRINT: NO_RELEASE" "$vr_td/strict.out" || fail "expected FOOTPRINT: NO_RELEASE under strict mode"
+vr_skip=$(env -u CARGO_TARGET_DIR PATH="$vr_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$vr_td" "$vr_td/dev-tools/verify-rust.sh" --skip-footprint -q 2>&1) || fail "verify-rust.sh --skip-footprint failed: $vr_skip"
+[[ "$vr_skip" == *"FOOTPRINT: SKIP"* ]] || fail "expected FOOTPRINT: SKIP, got: $vr_skip"
+if env -u CARGO_TARGET_DIR PATH="$vr_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$vr_td" SYSPILOT_STRICT_FOOTPRINT=1 "$vr_td/dev-tools/verify-rust.sh" --skip-footprint -q >/dev/null 2>&1; then
+    fail "verify-rust.sh --skip-footprint must fail under SYSPILOT_STRICT_FOOTPRINT=1"
+fi
+
+cat > "$vr_td/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "clippy" || "$1" == "build" ]]; then
+    echo "error: No space left on device (os error 28)" >&2
+    exit 1
+fi
+exit 0
+EOF
+chmod +x "$vr_td/bin/cargo"
+vr_enospc=$(PATH="$vr_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$vr_td" CARGO_TARGET_DIR="$vr_td/ext-target" "$vr_td/dev-tools/verify-rust.sh" -q 2>&1 || true)
+[[ "$vr_enospc" == *"CARGO_TARGET_DIR=/var/tmp/syspilot-target"* ]] || fail "verify-rust.sh ENOSPC diagnostic missing CARGO_TARGET_DIR hint: $vr_enospc"
+
+cp "$project_root/dev-tools/smoke-gui.sh" "$vr_td/dev-tools/smoke-gui.sh"
+chmod +x "$vr_td/dev-tools/smoke-gui.sh"
+sg_enospc=$(PATH="$vr_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$vr_td" CARGO_TARGET_DIR="$vr_td/ext-target" "$vr_td/dev-tools/smoke-gui.sh" -q 2>&1 || true)
+[[ "$sg_enospc" == *"CARGO_TARGET_DIR=/var/tmp/syspilot-target"* ]] || fail "smoke-gui.sh ENOSPC diagnostic missing CARGO_TARGET_DIR hint: $sg_enospc"
+
+cat > "$vr_td/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+mkdir -p "${CARGO_TARGET_DIR}/debug"
+printf '#!/usr/bin/env bash\nexit 0\n' > "${CARGO_TARGET_DIR}/debug/syspilot-gui"
+chmod +x "${CARGO_TARGET_DIR}/debug/syspilot-gui"
+exit 0
+EOF
+chmod +x "$vr_td/bin/cargo"
+sg_ok=$(PATH="$vr_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$vr_td" CARGO_TARGET_DIR="$vr_td/ext-target" WAYLAND_DISPLAY="mock-wayland" "$vr_td/dev-tools/smoke-gui.sh" -q 2>&1) || fail "smoke-gui.sh with CARGO_TARGET_DIR failed: $sg_ok"
+[[ "$sg_ok" == *"GUI_SMOKE: PASS"* ]] || fail "expected GUI_SMOKE: PASS with CARGO_TARGET_DIR, got: $sg_ok"
 pass_step
 
 # -----------------------------------------------------------------------------

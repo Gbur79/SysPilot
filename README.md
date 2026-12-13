@@ -85,6 +85,9 @@ By having the local Rust sentinel and triage engine perform 100% of the heavy li
   - Instant, non-blocking CVE tracking parsing official Arch Linux Security Tracker data (`security.archlinux.org`).
   - Distinguishes benign utility updates from High/Critical remote code execution or privilege escalation zero-days.
   - Automatically escalates Rust Tray Sentinel status and tooltip when actionable security advisories are detected, paired with an interactive `[🔍 INSPECT CVE]` terminal audit.
+- **Wireless Peripheral Battery Monitoring (`syspilot-core::peripheral_power`):**
+  - **Tier 1 (Zero-Config `sysfs`):** Automatically monitors wireless keyboards, mice, and gamepads exposed under `/sys/class/power_supply/*` (`scope == "Device"`, e.g. Logitech Unifying/Bolt, Bluetooth HOGP) in the Tray Sentinel tooltip and low-battery (`<= 10%`) `POD 00` / `Exception Telemetry` alerts.
+  - **Tier 2 (Isolated Razer HyperSpeed Fallback):** Polls Razer `1532:0290` control `hidraw` interface `02` (never keyboard input `00`/`01`/`03`/`04`) with advisory `flock` and Last-Known-Good offline retention (`offline (last X%)`).
 - **Hardware Firmware & Peripherals Telemetry (`fwupd` / LVFS):**
   - Full visibility into firmware status for NVMe/SATA SSDs, wireless dongles (Logitech Unifying), TPMs, and motherboard UEFI.
   - **12h Clean-Only Probe Cache (`firmware_cache.json`):** Caches verified clean (`updates_count == 0`) `fwupdmgr` results in an atomic `0600`, symlink-safe sidecar under `$XDG_STATE_HOME/syspilot/` gated by host `btime` and 12h TTL (`43_200s`) to eliminate redundant cold-start D-Bus waits; bypassed unconditionally by GUI `04 REFRESH DATA` and post-task triage.
@@ -172,6 +175,10 @@ cd SysPilot
 cargo build --release --locked
 cp target/release/syspilot target/release/syspilot-tray target/release/syspilot-gui bin/syspilot-faf-repair ~/.local/bin/
 install -Dm755 bin/syspilot ~/.local/lib/syspilot/bin/syspilot
+
+# Optional (source installs with Razer 1532:0290 HyperSpeed dongle; packaged builds install this automatically):
+sudo install -Dm644 packaging/65-razer-hyperspeed-uaccess.rules /etc/udev/rules.d/65-razer-hyperspeed-uaccess.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw
 ```
 
 ---
@@ -271,7 +278,8 @@ sysPilot/
 ├── autostart/
 │   └── syspilot.desktop         # XDG autostart entry for background tray sentinel
 ├── packaging/
-│   ├── PKGBUILD                 # Pure Rust Arch Linux / AUR package specification (v2.1.14)
+│   ├── 65-razer-hyperspeed-uaccess.rules # Control-interface-only uaccess rule for Razer HyperSpeed hidraw
+│   ├── PKGBUILD                 # Pure Rust Arch Linux / AUR package specification (v2.1.15)
 │   └── syspilot.desktop         # Application menu desktop launcher (Exec=syspilot --gui)
 └── systemd/
     └── syspilot-tray.service    # User systemd service for 24/7 Rust Sentinel

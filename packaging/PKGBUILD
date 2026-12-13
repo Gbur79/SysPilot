@@ -1,6 +1,6 @@
 # Maintainer: Karol Gbur
 pkgname=syspilot
-pkgver=2.1.14
+pkgver=2.1.15
 pkgrel=1
 pkgdesc="Ultra-lean Native Rust SRE Desktop Cockpit & Health Sentinel for Arch Linux"
 arch=('x86_64')
@@ -54,6 +54,9 @@ package() {
 
     # Install systemd user service
     install -Dm644 systemd/syspilot-tray.service "$pkgdir/usr/lib/systemd/user/syspilot-tray.service"
+
+    # Install uaccess rule for Razer HyperSpeed control hidraw interface (02 only; keyboard input stays root-only)
+    install -Dm644 packaging/65-razer-hyperspeed-uaccess.rules "$pkgdir/usr/lib/udev/rules.d/65-razer-hyperspeed-uaccess.rules"
 
     # Install copilot playbooks, quirks, and recipes
     install -dm755 "$pkgdir/usr/share/$pkgname"

@@ -406,7 +406,7 @@ fn test_razer_probe_retry_dedup_and_lkg_offline() {
             0x16,
             0x00,
             0x82,
-            b"PM2517H26600463",
+            b"TESTMOUSE000001",
         )),
         Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x80, &[0x00, 255])),
         Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x84, &[0x00, 1])),
@@ -1429,6 +1429,7 @@ fn test_openrazer_charge_level_zero_cross_checks_tx9f_sleeping_vs_awake_and_nonz
         },
     );
     let mut tr_sleep = MockTransport::new(vec![
+        Ok(make_razer_resp(0x05, 0x80, 0x50, 0x00, 0xBF, b"")),
         Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
         Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
         Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
@@ -1454,6 +1455,7 @@ fn test_openrazer_charge_level_zero_cross_checks_tx9f_sleeping_vs_awake_and_nonz
 
     // 2. OpenRazer charge_level == 0 + 0x9f awake (status=0x02, batt=0x00) -> 0% online
     let mut tr_awake = MockTransport::new(vec![
+        Ok(make_razer_resp(0x05, 0x80, 0x50, 0x00, 0xBF, b"")),
         Ok(make_razer_resp(0x02, 0x9f, 0x16, 0x00, 0x82, b"KBD123")),
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x80, &[0x00, 0x00])),
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x84, &[0x00, 0x00])),
@@ -1481,6 +1483,7 @@ fn test_openrazer_charge_level_zero_cross_checks_tx9f_sleeping_vs_awake_and_nonz
     // 3. OpenRazer charge_level == 125 -> 49% online without extra 0x9f hidraw traffic
     fs::write(iface3.join("charge_level"), "125\n").unwrap();
     let mut tr_nonzero = MockTransport::new(vec![
+        Ok(make_razer_resp(0x05, 0x80, 0x50, 0x00, 0xBF, b"")),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
@@ -1497,5 +1500,430 @@ fn test_openrazer_charge_level_zero_cross_checks_tx9f_sleeping_vs_awake_and_nonz
     assert_eq!(out_nonzero.len(), 1);
     assert!(out_nonzero[0].online);
     assert_eq!(out_nonzero[0].percentage, Some(49));
-    assert!(tr_nonzero.requests.iter().all(|r| r[1] == 0x1f));
+    assert!(tr_nonzero.requests.iter().all(|r| r[1] != 0x9f));
+}
+
+#[test]
+fn test_duallink_ground_truth_vectors_and_tx_routing() {
+    // Ground-truth Test Vector A: 0x00/0xBF
+    let tx_bf = build_razer_report(
+        0x92,
+        CMD_SIZE_DUALLINK_STATUS,
+        CMD_CLASS_INFO,
+        CMD_ID_DUALLINK_STATUS,
+    );
+    assert_eq!(tx_bf[88], 0xEF);
+    let rx_bf = make_razer_resp(
+        0x02,
+        0x92,
+        0x50,
+        0x00,
+        0xBF,
+        &[0x02, 0x00, 0x00, 0xB7, 0x01, 0x02, 0x90],
+    );
+    assert_eq!(rx_bf[88], 0xC9);
+    let entries = parse_razer_duallink_status(&rx_bf, 0x92).unwrap();
+    assert_eq!(
+        entries,
+        vec![
+            DualLinkEntry {
+                pid: 0x00B7,
+                connected: false
+            },
+            DualLinkEntry {
+                pid: 0x0290,
+                connected: true
+            },
+        ]
+    );
+
+    // Ground-truth Test Vector B: 0x00/0xC5
+    let tx_c5 = build_razer_report(
+        0x93,
+        CMD_SIZE_DUALLINK_PRIMARY,
+        CMD_CLASS_INFO,
+        CMD_ID_DUALLINK_PRIMARY,
+    );
+    assert_eq!(tx_c5[88], 0xC6);
+    let rx_c5 = make_razer_resp(0x02, 0x93, 0x03, 0x00, 0xC5, &[0x02, 0x02, 0x90]);
+    assert_eq!(rx_c5[88], 0x56);
+    let primary = parse_razer_duallink_primary(&rx_c5, 0x93).unwrap();
+    assert_eq!(
+        primary,
+        DualLinkPrimary {
+            device_type: 2,
+            pid: 0x0290
+        }
+    );
+
+    // TX sequence wrapping 0..30 across master (bit 7 set) and slave (bit 7 clear)
+    let mut seq = 0u8;
+    assert_eq!(next_duallink_tx(&mut seq, true), 0x80);
+    assert_eq!(next_duallink_tx(&mut seq, false), 0x01);
+    seq = 30;
+    assert_eq!(next_duallink_tx(&mut seq, true), 0x9E);
+    assert_eq!(next_duallink_tx(&mut seq, false), 0x00);
+
+    // Device type enum mapping
+    assert_eq!(device_type_to_peripheral_kind(1), PeripheralKind::Mouse);
+    assert_eq!(device_type_to_peripheral_kind(2), PeripheralKind::Keyboard);
+    assert_eq!(device_type_to_peripheral_kind(4), PeripheralKind::Gamepad);
+    assert_eq!(device_type_to_peripheral_kind(7), PeripheralKind::Gamepad);
+    assert_eq!(device_type_to_peripheral_kind(3), PeripheralKind::Device);
+
+    // Error / edge cases for DualLink parsers
+    let empty_bf = make_razer_resp(0x02, 0x80, 0x00, 0x00, 0xBF, &[]);
+    assert_eq!(
+        parse_razer_duallink_status(&empty_bf, 0x80).unwrap(),
+        vec![]
+    );
+    let short_c5 = make_razer_resp(0x02, 0x81, 0x02, 0x00, 0xC5, &[0x02, 0x02]);
+    assert_eq!(
+        parse_razer_duallink_primary(&short_c5, 0x81),
+        Err(RazerResponseError::HeaderMismatch)
+    );
+    let busy_bf = make_razer_resp(0x01, 0x80, 0x50, 0x00, 0xBF, &[]);
+    assert_eq!(
+        parse_razer_duallink_status(&busy_bf, 0x80),
+        Err(RazerResponseError::Busy)
+    );
+}
+
+#[test]
+fn test_resolve_razer_pid_name_builtin_usb_ids_and_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let usb_ids = tmp.path().join("usr/share/hwdata/usb.ids");
+    fs::create_dir_all(usb_ids.parent().unwrap()).unwrap();
+    fs::write(
+        &usb_ids,
+        "# comment\n046d  Logitech\n046e  T\u{00e9}st Vendor\n\t0099  Wrong Vendor Mouse\n1532  Razer USA, Ltd\n# razer comment\n\t\t0099  Ignored Subclass\n\t0099  Viper V2 Pro\n\t009a  Razer Basilisk V3 Pro\n\t009b  \u{00e9}Mouse\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        resolve_razer_pid_name_at(tmp.path(), 0x00B7),
+        "Razer DeathAdder V3 Pro"
+    );
+    assert_eq!(
+        resolve_razer_pid_name_at(tmp.path(), 0x0290),
+        "Razer DeathStalker V2 Pro"
+    );
+    assert_eq!(
+        resolve_razer_pid_name_at(tmp.path(), 0x0099),
+        "Razer Viper V2 Pro"
+    );
+    assert_eq!(
+        resolve_razer_pid_name_at(tmp.path(), 0x009A),
+        "Razer Basilisk V3 Pro"
+    );
+    assert_eq!(
+        resolve_razer_pid_name_at(tmp.path(), 0x009B),
+        "Razer \u{00e9}Mouse"
+    );
+    assert_eq!(
+        resolve_razer_pid_name_at(tmp.path(), 0x1234),
+        "Razer Device (0x1234)"
+    );
+    assert_eq!(
+        super::infer_razer_pid_kind(0x0290, "Custom"),
+        PeripheralKind::Keyboard
+    );
+    assert_eq!(
+        super::infer_razer_pid_kind(0x9999, "Custom"),
+        PeripheralKind::Device
+    );
+}
+
+#[test]
+fn test_duallink_sleeping_mouse_skips_rf_poll_and_awake_mouse_queries_slave_tx() {
+    let tmp = TempDir::new().unwrap();
+    let iface3 = tmp
+        .path()
+        .join("sys/bus/hid/drivers/razerkbd/0003:1532:0290.0003");
+    fs::create_dir_all(&iface3).unwrap();
+    fs::write(iface3.join("charge_level"), "156\n").unwrap();
+    fs::write(iface3.join("charge_status"), "0\n").unwrap();
+    fs::write(
+        iface3.join("device_type"),
+        "Razer DeathStalker V2 Pro (Wireless)\n",
+    )
+    .unwrap();
+    fs::write(iface3.join("device_serial"), "KBD123\n").unwrap();
+
+    // 1. Mouse sleeping (status=0 in 0x00/0xBF) with LKG -> zero slave RF queries
+    let mut lkg = BTreeMap::new();
+    lkg.insert(
+        "1532:0290:pid00b7".to_string(),
+        RazerLkgEntry {
+            serial: "TESTMOUSE000001".to_string(),
+            name: "Razer DeathAdder V3 Pro".to_string(),
+            kind: PeripheralKind::Mouse,
+            percentage: 88,
+            last_seen_epoch: 500,
+        },
+    );
+    let mut tr_sleep = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x50,
+            0x00,
+            0xBF,
+            &[0x02, 0x00, 0x00, 0xB7, 0x01, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(
+            0x02,
+            0x81,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+    ]);
+    let out_sleep = probe_razer_dongle_with_transport_at(
+        tmp.path(),
+        &mut tr_sleep,
+        0x1532,
+        0x0290,
+        600,
+        Duration::ZERO,
+        &mut lkg,
+    );
+    assert_eq!(out_sleep.len(), 2);
+    assert!(out_sleep[0].online);
+    assert_eq!(out_sleep[1].name, "Razer DeathAdder V3 Pro");
+    assert!(!out_sleep[1].online);
+    assert_eq!(out_sleep[1].percentage, Some(88));
+    assert_eq!(out_sleep[1].kind, PeripheralKind::Mouse);
+    assert!(tr_sleep.requests.iter().all(|r| (r[1] & 0x80) != 0));
+
+    // 2. Mouse awake (status=1 in 0x00/0xBF) -> queried on slave tx (0x02..0x06)
+    let mut tr_awake = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x50,
+            0x00,
+            0xBF,
+            &[0x02, 0x01, 0x00, 0xB7, 0x01, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(
+            0x02,
+            0x81,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(
+            0x02,
+            0x02,
+            0x16,
+            0x00,
+            0x82,
+            b"TESTMOUSE000001",
+        )),
+        Ok(make_razer_resp(0x02, 0x03, 0x02, 0x07, 0x80, &[0x00, 0xCC])),
+        Ok(make_razer_resp(0x02, 0x04, 0x02, 0x07, 0x84, &[0x00, 0x00])),
+        Ok(make_razer_resp(0x02, 0x05, 0x01, 0x07, 0x82, &[0x26])),
+        Ok(make_razer_resp(0x02, 0x06, 0x02, 0x07, 0x83, &[0x01, 0x2C])),
+    ]);
+    let out_awake = probe_razer_dongle_with_transport_at(
+        tmp.path(),
+        &mut tr_awake,
+        0x1532,
+        0x0290,
+        610,
+        Duration::ZERO,
+        &mut lkg,
+    );
+    assert_eq!(out_awake.len(), 2);
+    assert_eq!(out_awake[1].name, "Razer DeathAdder V3 Pro");
+    assert!(out_awake[1].online);
+    assert_eq!(out_awake[1].percentage, Some(80));
+    assert_eq!(out_awake[1].charging, Some(false));
+    assert_eq!(out_awake[1].low_battery_threshold_pct, Some(15));
+    assert_eq!(out_awake[1].idle_timer_secs, Some(300));
+    assert_eq!(lkg.get("1532:0290:pid00b7").unwrap().percentage, 80);
+}
+
+#[test]
+fn test_duallink_cold_sleep_legacy_lkg_and_zero_unplugged_guard() {
+    let tmp = TempDir::new().unwrap();
+    let iface3 = tmp
+        .path()
+        .join("sys/bus/hid/drivers/razerkbd/0003:1532:0290.0003");
+    fs::create_dir_all(&iface3).unwrap();
+    fs::write(iface3.join("charge_level"), "156\n").unwrap();
+    fs::write(iface3.join("charge_status"), "0\n").unwrap();
+    fs::write(
+        iface3.join("device_type"),
+        "Razer DeathStalker V2 Pro (Wireless)\n",
+    )
+    .unwrap();
+    fs::write(iface3.join("device_serial"), "KBD123\n").unwrap();
+
+    // 1. Cold sleep (empty LKG, status=0) -> online=false, percentage=None, zero slave RF requests
+    let mut empty_lkg = BTreeMap::new();
+    let mut tr_cold = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x50,
+            0x00,
+            0xBF,
+            &[0x02, 0x00, 0x00, 0xB7, 0x01, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(
+            0x02,
+            0x81,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+    ]);
+    let out_cold = probe_razer_dongle_with_transport_at(
+        tmp.path(),
+        &mut tr_cold,
+        0x1532,
+        0x0290,
+        700,
+        Duration::ZERO,
+        &mut empty_lkg,
+    );
+    assert_eq!(out_cold.len(), 2);
+    assert!(!out_cold[1].online);
+    assert_eq!(out_cold[1].percentage, None);
+    assert_eq!(out_cold[1].name, "Razer DeathAdder V3 Pro");
+    assert!(tr_cold.requests.iter().all(|r| (r[1] & 0x80) != 0));
+
+    // 2. Legacy 1532:0290:tx1f LKG migration when sleeping -> preserves 72%, upgrades name
+    let mut legacy_lkg = BTreeMap::new();
+    legacy_lkg.insert(
+        "1532:0290:tx1f".to_string(),
+        RazerLkgEntry {
+            serial: "TESTMOUSE000001".to_string(),
+            name: "Razer Wireless Mouse".to_string(),
+            kind: PeripheralKind::Mouse,
+            percentage: 72,
+            last_seen_epoch: 500,
+        },
+    );
+    let mut tr_legacy = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x50,
+            0x00,
+            0xBF,
+            &[0x02, 0x00, 0x00, 0xB7, 0x01, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(
+            0x02,
+            0x81,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+    ]);
+    let out_legacy = probe_razer_dongle_with_transport_at(
+        tmp.path(),
+        &mut tr_legacy,
+        0x1532,
+        0x0290,
+        705,
+        Duration::ZERO,
+        &mut legacy_lkg,
+    );
+    assert_eq!(out_legacy.len(), 2);
+    assert!(!out_legacy[1].online);
+    assert_eq!(out_legacy[1].percentage, Some(72));
+    assert_eq!(out_legacy[1].name, "Razer DeathAdder V3 Pro");
+
+    // 3. Connected secondary returning pct==0 && charging==Some(false) -> offline/asleep guard
+    let mut tr_zero = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x50,
+            0x00,
+            0xBF,
+            &[0x02, 0x01, 0x00, 0xB7, 0x01, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(
+            0x02,
+            0x81,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(
+            0x02,
+            0x02,
+            0x16,
+            0x00,
+            0x82,
+            b"TESTMOUSE000001",
+        )),
+        Ok(make_razer_resp(0x02, 0x03, 0x02, 0x07, 0x80, &[0x00, 0x00])),
+        Ok(make_razer_resp(0x02, 0x04, 0x02, 0x07, 0x84, &[0x00, 0x00])),
+    ]);
+    let out_zero = probe_razer_dongle_with_transport_at(
+        tmp.path(),
+        &mut tr_zero,
+        0x1532,
+        0x0290,
+        710,
+        Duration::ZERO,
+        &mut legacy_lkg,
+    );
+    assert_eq!(out_zero.len(), 2);
+    assert!(!out_zero[1].online);
+    assert_eq!(out_zero[1].percentage, Some(72));
+    assert_eq!(out_zero[1].name, "Razer DeathAdder V3 Pro");
+
+    // 4. No OpenRazer sysfs -> DualLink probes primary 0x0290 on master tx (0x82..0x86)
+    let tmp_no_or = TempDir::new().unwrap();
+    let mut tr_primary = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x50,
+            0x00,
+            0xBF,
+            &[0x02, 0x00, 0x00, 0xB7, 0x01, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(
+            0x02,
+            0x81,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(0x02, 0x82, 0x16, 0x00, 0x82, b"KBD999")),
+        Ok(make_razer_resp(0x02, 0x83, 0x02, 0x07, 0x80, &[0x00, 0x99])),
+        Ok(make_razer_resp(0x02, 0x84, 0x02, 0x07, 0x84, &[0x00, 0x00])),
+        Ok(make_razer_resp(0x02, 0x85, 0x01, 0x07, 0x82, &[0x19])),
+        Ok(make_razer_resp(0x02, 0x86, 0x02, 0x07, 0x83, &[0x01, 0x2C])),
+    ]);
+    let mut lkg_no_or = BTreeMap::new();
+    let out_primary = probe_razer_dongle_with_transport_at(
+        tmp_no_or.path(),
+        &mut tr_primary,
+        0x1532,
+        0x0290,
+        720,
+        Duration::ZERO,
+        &mut lkg_no_or,
+    );
+    assert_eq!(out_primary.len(), 2);
+    assert!(!out_primary[0].online);
+    assert_eq!(out_primary[0].name, "Razer DeathAdder V3 Pro");
+    assert!(out_primary[1].online);
+    assert_eq!(out_primary[1].name, "Razer DeathStalker V2 Pro");
+    assert_eq!(out_primary[1].percentage, Some(60));
 }

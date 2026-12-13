@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added / Razer HyperSpeed DualLink Discovery, PID Resolution & Sleep Guardrail (`BP-NEON-20261213-DUALLINK-CORE`)
+- **DualLink Discovery & Dynamic `tx_id` Routing (`crates/syspilot-core/src/peripheral_power.rs`):** Added `0x00/0xBF` (`parse_razer_duallink_status`) and `0x00/0xC5` (`parse_razer_duallink_primary`) queries with per-command sequence wrapping (`next_duallink_tx`: `slot + 0x80` master `0x80..0x9E`, `slot` slave `0x00..0x1E`), falling back cleanly to legacy `RAZER_SLOTS` when `0x00/0xBF` is unsupported.
+- **Sleep Guardrail (`crates/syspilot-core/src/peripheral_power.rs`):** When `0x00/0xBF` reports `status == 0` (`connected == false`), slave RF queries are skipped completely and the device is emitted as `online: false` using LKG (`pid{:04x}` with legacy `tx9f`/`tx1f` migration) or `percentage: None`; connected secondary devices returning `0%` while not charging are also classified offline.
+- **PID-to-Name Resolution (`crates/syspilot-core/src/peripheral_power.rs`):** Added `resolve_razer_pid_name_at()` with built-in Razer HyperSpeed PIDs (`0x00B6`/`0x00B7` DeathAdder V3 Pro, `0x0290`–`0x0292` DeathStalker V2 Pro), bounded `/usr/share/{hwdata,misc}/usb.ids` lookup, and `Razer Device (0xXXXX)` fallback.
+
 ## [2.1.18] - 2026-12-13
 
 ### Fixed / OpenRazer Sleep `charge_level == 0` Cross-Check & Hermetic GUI Test Isolation (`BP-NEON-20261213-OPENRAZER-ZERO`)

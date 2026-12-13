@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const MAX_PERIPHERAL_CACHE_BYTES: usize = 65_536;
 pub const MAX_SYSFS_ATTR_BYTES: usize = 4_096;
+pub const MAX_USB_IDS_BYTES: usize = 2_097_152;
 pub const LOW_BATTERY_WARN_THRESHOLD_PCT: u8 = 10;
 pub const LOW_BATTERY_HYSTERESIS_PCT: u8 = 5;
 pub const MAX_DEVICE_LOW_BATT_THRESHOLD_PCT: u8 = 50;
@@ -39,6 +40,11 @@ const RAZER_STATUS_TIMEOUT: u8 = 0x04;
 const CMD_CLASS_INFO: u8 = 0x00;
 const CMD_ID_GET_SERIAL: u8 = 0x82;
 const CMD_SIZE_GET_SERIAL: u8 = 0x16;
+const CMD_ID_DUALLINK_STATUS: u8 = 0xBF;
+const CMD_SIZE_DUALLINK_STATUS: u8 = 0x50;
+const CMD_ID_DUALLINK_PRIMARY: u8 = 0xC5;
+const CMD_SIZE_DUALLINK_PRIMARY: u8 = 0x03;
+const RAZER_TX_MODULUS: u8 = 31;
 const CMD_CLASS_POWER: u8 = 0x07;
 const CMD_ID_GET_BATTERY: u8 = 0x80;
 const CMD_ID_GET_LOW_BATT_THRESHOLD: u8 = 0x82;
@@ -509,6 +515,143 @@ pub fn parse_razer_idle_timer(
     Ok(u16::from_be_bytes([frame[8], frame[9]]))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualLinkEntry {
+    pub pid: u16,
+    pub connected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualLinkPrimary {
+    pub device_type: u8,
+    pub pid: u16,
+}
+
+pub fn next_duallink_tx(seq: &mut u8, is_master: bool) -> u8 {
+    let slot = *seq % RAZER_TX_MODULUS;
+    *seq = slot + 1;
+    if is_master { slot + 0x80 } else { slot }
+}
+
+pub fn device_type_to_peripheral_kind(dev_type: u8) -> PeripheralKind {
+    match dev_type {
+        1 => PeripheralKind::Mouse,
+        2 => PeripheralKind::Keyboard,
+        4..=7 => PeripheralKind::Gamepad,
+        _ => PeripheralKind::Device,
+    }
+}
+
+pub fn parse_razer_duallink_status(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+) -> Result<Vec<DualLinkEntry>, RazerResponseError> {
+    validate_razer_response(frame, expected_tx, CMD_CLASS_INFO, CMD_ID_DUALLINK_STATUS)?;
+    let data_len = usize::from(frame[5]).min(80);
+    if data_len == 0 {
+        return Ok(Vec::new());
+    }
+    let count = usize::from(frame[8]);
+    let entries = frame[9..8 + data_len]
+        .chunks_exact(3)
+        .take(count)
+        .map(|chunk| DualLinkEntry {
+            pid: u16::from_be_bytes([chunk[1], chunk[2]]),
+            connected: chunk[0] == 1,
+        })
+        .collect();
+    Ok(entries)
+}
+
+pub fn parse_razer_duallink_primary(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+) -> Result<DualLinkPrimary, RazerResponseError> {
+    validate_razer_response(frame, expected_tx, CMD_CLASS_INFO, CMD_ID_DUALLINK_PRIMARY)?;
+    if frame[5] < 3 {
+        return Err(RazerResponseError::HeaderMismatch);
+    }
+    Ok(DualLinkPrimary {
+        device_type: frame[8],
+        pid: u16::from_be_bytes([frame[9], frame[10]]),
+    })
+}
+
+const KNOWN_RAZER_PIDS: &[(u16, &str, PeripheralKind)] = &[
+    (0x00B6, "Razer DeathAdder V3 Pro", PeripheralKind::Mouse),
+    (0x00B7, "Razer DeathAdder V3 Pro", PeripheralKind::Mouse),
+    (
+        0x0290,
+        "Razer DeathStalker V2 Pro",
+        PeripheralKind::Keyboard,
+    ),
+    (
+        0x0291,
+        "Razer DeathStalker V2 Pro",
+        PeripheralKind::Keyboard,
+    ),
+    (
+        0x0292,
+        "Razer DeathStalker V2 Pro",
+        PeripheralKind::Keyboard,
+    ),
+];
+
+fn lookup_usb_ids_razer_name(path: &Path, pid: u16) -> Option<String> {
+    let (bytes, _) = read_bounded_regular_file(path, MAX_USB_IDS_BYTES).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut in_razer = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('\t') {
+            if in_razer && !rest.starts_with('\t') {
+                if let Some((hex_pid, model)) = rest.split_once(char::is_whitespace) {
+                    if u16::from_str_radix(hex_pid, 16) == Ok(pid) {
+                        let trimmed = model.trim();
+                        if !trimmed.is_empty() {
+                            return Some(
+                                if trimmed
+                                    .as_bytes()
+                                    .get(..5)
+                                    .is_some_and(|p| p.eq_ignore_ascii_case(b"razer"))
+                                {
+                                    trimmed.to_string()
+                                } else {
+                                    format!("Razer {trimmed}")
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        } else if !line.starts_with('#') {
+            in_razer = line
+                .as_bytes()
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"1532 "));
+        }
+    }
+    None
+}
+
+pub fn resolve_razer_pid_name_at(sys_root: &Path, pid: u16) -> String {
+    if let Some(&(_, name, _)) = KNOWN_RAZER_PIDS.iter().find(|&&(p, _, _)| p == pid) {
+        return name.to_string();
+    }
+    for rel in ["/usr/share/hwdata/usb.ids", "/usr/share/misc/usb.ids"] {
+        if let Some(name) = lookup_usb_ids_razer_name(&sub_path(sys_root, rel), pid) {
+            return name;
+        }
+    }
+    format!("Razer Device (0x{pid:04X})")
+}
+
+fn infer_razer_pid_kind(pid: u16, name: &str) -> PeripheralKind {
+    if let Some(&(_, _, kind)) = KNOWN_RAZER_PIDS.iter().find(|&&(p, _, _)| p == pid) {
+        return kind;
+    }
+    infer_peripheral_kind(None, name)
+}
+
 pub trait RazerTransport {
     fn send_and_recv(
         &mut self,
@@ -809,6 +952,163 @@ pub fn probe_razer_slots_with_transport(
     )
 }
 
+struct RazerDeviceQuery<'a> {
+    kind: PeripheralKind,
+    name: &'a str,
+    lkg_key: &'a str,
+    legacy_lkg_key: Option<&'a str>,
+    is_master: bool,
+    reject_zero_unplugged: bool,
+    emit_without_lkg: bool,
+    override_lkg_metadata: bool,
+}
+
+struct RazerProbeCtx<'a> {
+    now_epoch: u64,
+    retry_backoff: Duration,
+    lkg_map: &'a mut BTreeMap<String, RazerLkgEntry>,
+    seen_serials: &'a mut BTreeSet<String>,
+    out: &'a mut Vec<PeripheralBattery>,
+}
+
+fn emit_offline_device_entry(
+    spec: &RazerDeviceQuery<'_>,
+    lkg_map: &BTreeMap<String, RazerLkgEntry>,
+    dedup_serials: Option<&mut BTreeSet<String>>,
+    out: &mut Vec<PeripheralBattery>,
+) {
+    let lkg_opt = lkg_map
+        .get(spec.lkg_key)
+        .or_else(|| spec.legacy_lkg_key.and_then(|k| lkg_map.get(k)));
+    if let Some(lkg) = lkg_opt {
+        if dedup_serials.is_none_or(|seen| seen.insert(lkg.serial.clone())) {
+            let mut offline = lkg_offline_device(lkg);
+            if spec.override_lkg_metadata {
+                offline.name = spec.name.to_string();
+                offline.kind = spec.kind;
+            }
+            out.push(offline);
+        }
+    } else if spec.emit_without_lkg {
+        out.push(PeripheralBattery {
+            name: spec.name.to_string(),
+            kind: spec.kind,
+            percentage: None,
+            charging: None,
+            online: false,
+            source: PeripheralSource::RazerHidraw,
+            last_seen_epoch: None,
+            capacity_level: None,
+            low_battery_threshold_pct: None,
+            idle_timer_secs: None,
+        });
+    }
+}
+
+fn query_connected_razer_device<F>(
+    ctx: &mut RazerProbeCtx<'_>,
+    transport: &mut dyn RazerTransport,
+    spec: &RazerDeviceQuery<'_>,
+    mut next_tx: F,
+) where
+    F: FnMut(bool) -> u8,
+{
+    let tx_serial = next_tx(spec.is_master);
+    let serial_req = build_razer_report(
+        tx_serial,
+        CMD_SIZE_GET_SERIAL,
+        CMD_CLASS_INFO,
+        CMD_ID_GET_SERIAL,
+    );
+    let serial = match query_razer_with_retries(transport, &serial_req, ctx.retry_backoff, |resp| {
+        parse_razer_serial(resp, tx_serial)
+    }) {
+        Ok(s) => s,
+        Err(_) => {
+            emit_offline_device_entry(spec, ctx.lkg_map, Some(ctx.seen_serials), ctx.out);
+            return;
+        }
+    };
+
+    if !ctx.seen_serials.insert(serial.clone()) {
+        return;
+    }
+
+    let tx_batt = next_tx(spec.is_master);
+    let batt_req = build_razer_report(tx_batt, CMD_SIZE_POWER, CMD_CLASS_POWER, CMD_ID_GET_BATTERY);
+    let Ok((pct, capacity_level)) =
+        query_razer_with_retries(transport, &batt_req, ctx.retry_backoff, |resp| {
+            parse_razer_battery_raw(resp, tx_batt)
+        })
+    else {
+        emit_offline_device_entry(spec, ctx.lkg_map, None, ctx.out);
+        return;
+    };
+
+    let tx_chg = next_tx(spec.is_master);
+    let chg_req = build_razer_report(tx_chg, CMD_SIZE_POWER, CMD_CLASS_POWER, CMD_ID_GET_CHARGING);
+    let charging = query_razer_with_retries(transport, &chg_req, ctx.retry_backoff, |resp| {
+        parse_razer_charging(resp, tx_chg)
+    })
+    .ok();
+
+    if spec.reject_zero_unplugged && pct == 0 && charging == Some(false) {
+        emit_offline_device_entry(spec, ctx.lkg_map, None, ctx.out);
+        return;
+    }
+
+    let tx_lowthr = next_tx(spec.is_master);
+    let lowthr_req = build_razer_report(
+        tx_lowthr,
+        CMD_SIZE_LOW_BATT_THRESHOLD,
+        CMD_CLASS_POWER,
+        CMD_ID_GET_LOW_BATT_THRESHOLD,
+    );
+    let low_battery_threshold_pct =
+        query_razer_with_retries(transport, &lowthr_req, ctx.retry_backoff, |resp| {
+            parse_razer_low_battery_threshold(resp, tx_lowthr)
+        })
+        .ok()
+        .flatten();
+
+    let tx_idle = next_tx(spec.is_master);
+    let idle_req = build_razer_report(
+        tx_idle,
+        CMD_SIZE_IDLE_TIMER,
+        CMD_CLASS_POWER,
+        CMD_ID_GET_IDLE_TIMER,
+    );
+    let idle_timer_secs =
+        query_razer_with_retries(transport, &idle_req, ctx.retry_backoff, |resp| {
+            parse_razer_idle_timer(resp, tx_idle)
+        })
+        .ok();
+
+    let name = spec.name.to_string();
+    ctx.lkg_map.insert(
+        spec.lkg_key.to_string(),
+        RazerLkgEntry {
+            serial,
+            name: name.clone(),
+            kind: spec.kind,
+            percentage: pct,
+            last_seen_epoch: ctx.now_epoch,
+        },
+    );
+    ctx.out.push(PeripheralBattery {
+        name,
+        kind: spec.kind,
+        percentage: Some(pct),
+        charging,
+        online: true,
+        source: PeripheralSource::RazerHidraw,
+        last_seen_epoch: Some(ctx.now_epoch),
+        capacity_level,
+        low_battery_threshold_pct,
+        idle_timer_secs,
+    });
+}
+
 fn probe_razer_slots_with_transport_selected(
     transport: &mut dyn RazerTransport,
     vid: u16,
@@ -825,98 +1125,29 @@ fn probe_razer_slots_with_transport_selected(
         seen_serials.insert(serial.to_string());
     }
 
+    let mut ctx = RazerProbeCtx {
+        now_epoch,
+        retry_backoff,
+        lkg_map,
+        seen_serials: &mut seen_serials,
+        out: &mut devices,
+    };
     for &(tx, kind, default_name) in RAZER_SLOTS {
         if tx == 0x9f && !include_keyboard {
             continue;
         }
         let slot_key = format!("{vid:04x}:{pid:04x}:tx{tx:02x}");
-        let serial_req =
-            build_razer_report(tx, CMD_SIZE_GET_SERIAL, CMD_CLASS_INFO, CMD_ID_GET_SERIAL);
-        let serial = match query_razer_with_retries(transport, &serial_req, retry_backoff, |resp| {
-            parse_razer_serial(resp, tx)
-        }) {
-            Ok(s) => s,
-            Err(_) => {
-                if let Some(lkg) = lkg_map
-                    .get(&slot_key)
-                    .filter(|l| seen_serials.insert(l.serial.clone()))
-                {
-                    devices.push(lkg_offline_device(lkg));
-                }
-                continue;
-            }
-        };
-
-        if !seen_serials.insert(serial.clone()) {
-            continue;
-        }
-
-        let batt_req = build_razer_report(tx, CMD_SIZE_POWER, CMD_CLASS_POWER, CMD_ID_GET_BATTERY);
-        let Ok((pct, capacity_level)) =
-            query_razer_with_retries(transport, &batt_req, retry_backoff, |resp| {
-                parse_razer_battery_raw(resp, tx)
-            })
-        else {
-            if let Some(lkg) = lkg_map.get(&slot_key) {
-                devices.push(lkg_offline_device(lkg));
-            }
-            continue;
-        };
-
-        let chg_req = build_razer_report(tx, CMD_SIZE_POWER, CMD_CLASS_POWER, CMD_ID_GET_CHARGING);
-        let charging = query_razer_with_retries(transport, &chg_req, retry_backoff, |resp| {
-            parse_razer_charging(resp, tx)
-        })
-        .ok();
-
-        let lowthr_req = build_razer_report(
-            tx,
-            CMD_SIZE_LOW_BATT_THRESHOLD,
-            CMD_CLASS_POWER,
-            CMD_ID_GET_LOW_BATT_THRESHOLD,
-        );
-        let low_battery_threshold_pct =
-            query_razer_with_retries(transport, &lowthr_req, retry_backoff, |resp| {
-                parse_razer_low_battery_threshold(resp, tx)
-            })
-            .ok()
-            .flatten();
-
-        let idle_req = build_razer_report(
-            tx,
-            CMD_SIZE_IDLE_TIMER,
-            CMD_CLASS_POWER,
-            CMD_ID_GET_IDLE_TIMER,
-        );
-        let idle_timer_secs =
-            query_razer_with_retries(transport, &idle_req, retry_backoff, |resp| {
-                parse_razer_idle_timer(resp, tx)
-            })
-            .ok();
-
-        let name = default_name.to_string();
-        lkg_map.insert(
-            slot_key,
-            RazerLkgEntry {
-                serial,
-                name: name.clone(),
-                kind,
-                percentage: pct,
-                last_seen_epoch: now_epoch,
-            },
-        );
-        devices.push(PeripheralBattery {
-            name,
+        let spec = RazerDeviceQuery {
             kind,
-            percentage: Some(pct),
-            charging,
-            online: true,
-            source: PeripheralSource::RazerHidraw,
-            last_seen_epoch: Some(now_epoch),
-            capacity_level,
-            low_battery_threshold_pct,
-            idle_timer_secs,
-        });
+            name: default_name,
+            lkg_key: &slot_key,
+            legacy_lkg_key: None,
+            is_master: false,
+            reject_zero_unplugged: false,
+            emit_without_lkg: false,
+            override_lkg_metadata: false,
+        };
+        query_connected_razer_device(&mut ctx, transport, &spec, |_| tx);
     }
     devices
 }
@@ -977,18 +1208,96 @@ pub fn probe_razer_dongle_with_transport_at(
     lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
 ) -> Vec<PeripheralBattery> {
     let mut out = Vec::new();
-    let (include_keyboard, openrazer_serial) =
+    let mut seen_serials = BTreeSet::new();
+    let include_keyboard =
         match read_openrazer_keyboard_with_serial_at(sys_root, vid, pid, now_epoch, lkg_map) {
             Some((kbd, serial)) => {
+                if let Some(s) = serial {
+                    seen_serials.insert(s);
+                }
                 out.push(kbd);
-                (false, serial)
+                false
             }
-            None => (true, None),
+            None => true,
         };
+
+    let mut seq: u8 = 0;
+    let tx_bf = next_duallink_tx(&mut seq, true);
+    let bf_req = build_razer_report(
+        tx_bf,
+        CMD_SIZE_DUALLINK_STATUS,
+        CMD_CLASS_INFO,
+        CMD_ID_DUALLINK_STATUS,
+    );
+    let duallink_entries = query_razer_with_retries(transport, &bf_req, retry_backoff, |resp| {
+        parse_razer_duallink_status(resp, tx_bf)
+    });
+
+    if let Some(entries) = duallink_entries.ok().filter(|e| !e.is_empty()) {
+        let tx_c5 = next_duallink_tx(&mut seq, true);
+        let c5_req = build_razer_report(
+            tx_c5,
+            CMD_SIZE_DUALLINK_PRIMARY,
+            CMD_CLASS_INFO,
+            CMD_ID_DUALLINK_PRIMARY,
+        );
+        let primary = query_razer_with_retries(transport, &c5_req, retry_backoff, |resp| {
+            parse_razer_duallink_primary(resp, tx_c5)
+        })
+        .ok();
+        let primary_pid = primary.map_or(pid, |p| p.pid);
+
+        let mut ctx = RazerProbeCtx {
+            now_epoch,
+            retry_backoff,
+            lkg_map,
+            seen_serials: &mut seen_serials,
+            out: &mut out,
+        };
+        for entry in entries {
+            let is_primary = entry.pid == primary_pid;
+            if is_primary && !include_keyboard {
+                continue;
+            }
+            let name = resolve_razer_pid_name_at(sys_root, entry.pid);
+            let kind = if is_primary {
+                primary.map_or_else(
+                    || infer_razer_pid_kind(entry.pid, &name),
+                    |p| device_type_to_peripheral_kind(p.device_type),
+                )
+            } else {
+                infer_razer_pid_kind(entry.pid, &name)
+            };
+            let pid_key = format!("{vid:04x}:{pid:04x}:pid{:04x}", entry.pid);
+            let legacy_key = format!(
+                "{vid:04x}:{pid:04x}:tx{}",
+                if is_primary { "9f" } else { "1f" }
+            );
+            let spec = RazerDeviceQuery {
+                kind,
+                name: &name,
+                lkg_key: &pid_key,
+                legacy_lkg_key: Some(&legacy_key),
+                is_master: is_primary,
+                reject_zero_unplugged: !is_primary,
+                emit_without_lkg: true,
+                override_lkg_metadata: true,
+            };
+            if !entry.connected {
+                emit_offline_device_entry(&spec, ctx.lkg_map, Some(ctx.seen_serials), ctx.out);
+                continue;
+            }
+            query_connected_razer_device(&mut ctx, transport, &spec, |master| {
+                next_duallink_tx(&mut seq, master)
+            });
+        }
+        return out;
+    }
+
     let keyboard_mode = if include_keyboard {
         KeyboardSlotMode::Probe
     } else {
-        KeyboardSlotMode::CoveredByOpenRazer(openrazer_serial.as_deref())
+        KeyboardSlotMode::CoveredByOpenRazer(seen_serials.iter().next().map(String::as_str))
     };
     out.extend(probe_razer_slots_with_transport_selected(
         transport,

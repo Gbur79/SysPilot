@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added / Read-Only Peripheral Mode & Topology Telemetry (`BP-NEON-20261213-SYSPILOT-PERIPHERAL-TELEMETRY`)
+- **Read-Only Razer HID Mode & Firmware Probes (`crates/syspilot-core/src/peripheral_power.rs`):** Added strictly read-only (`cmd_id >= 0x80`) `GET_POLLING_RATE` (`0x01, 0x00, 0x85`, `1000 / val` for divisors `1, 2, 3, 4, 5, 8, 10`), `GET_DPI_XY` (`0x07, 0x04, 0x85` with `RAZER_VARSTORE = 0x01`, big-endian `[9..11]` / `[11..13]`, queried only for awake `Mouse` slots when `0x00/0xBF` reports `status == 1`), and `GET_FIRMWARE` (`0x02, 0x00, 0x81`, `v<major>.<minor>`, filtering zeroed `v0.00`), plus OpenRazer `sysfs` `poll_rate` / `firmware_version` reading and master-`tx` enrichment when `poll_rate` is absent.
+- **Backward-Compatible Schema & Topology (`crates/syspilot-core/src/peripheral_power.rs`):** Extended `PeripheralBattery` (`#[serde(default)]`) and `PeripheralStateKey` with `polling_hz`, `dpi_xy`, `firmware_version`, `shared_dongle`, and `dongle_pid`.
+- **Tray Hover Tooltip Formatting (`crates/syspilot-core/src/peripheral_power.rs`, `crates/syspilot-tray/src/tray.rs`):** Updated `format_peripheral_entry()` to render online mode telemetry cleanly (e.g. `Razer DeathAdder V3 Pro 98% (500Hz · 800 DPI)`, `Razer DeathStalker V2 Pro 61% (1000Hz)`), omitting unavailable fields and offline telemetry.
+
 ### Added / Razer HyperSpeed DualLink Discovery, PID Resolution & Sleep Guardrail (`BP-NEON-20261213-DUALLINK-CORE`)
 - **DualLink Discovery & Dynamic `tx_id` Routing (`crates/syspilot-core/src/peripheral_power.rs`):** Added `0x00/0xBF` (`parse_razer_duallink_status`) and `0x00/0xC5` (`parse_razer_duallink_primary`) queries with per-command sequence wrapping (`next_duallink_tx`: `slot + 0x80` master `0x80..0x9E`, `slot` slave `0x00..0x1E`), falling back cleanly to legacy `RAZER_SLOTS` when `0x00/0xBF` is unsupported.
 - **Sleep Guardrail (`crates/syspilot-core/src/peripheral_power.rs`):** When `0x00/0xBF` reports `status == 0` (`connected == false`), slave RF queries are skipped completely and the device is emitted as `online: false` using LKG (`pid{:04x}` with legacy `tx9f`/`tx1f` migration) or `percentage: None`; connected secondary devices returning `0%` while not charging are also classified offline.

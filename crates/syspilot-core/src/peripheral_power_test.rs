@@ -62,6 +62,11 @@ fn test_alert_and_tight_polling_predicates_and_formatting() {
         capacity_level: None,
         low_battery_threshold_pct: None,
         idle_timer_secs: None,
+        polling_hz: None,
+        dpi_xy: None,
+        firmware_version: None,
+        shared_dongle: false,
+        dongle_pid: None,
     };
     assert!(is_peripheral_low_battery(&p_low));
     assert!(is_peripheral_tight_polling_needed(std::slice::from_ref(
@@ -126,6 +131,11 @@ fn test_alert_and_tight_polling_predicates_and_formatting() {
             capacity_level: None,
             low_battery_threshold_pct: None,
             idle_timer_secs: None,
+            polling_hz: None,
+            dpi_xy: None,
+            firmware_version: None,
+            shared_dongle: false,
+            dongle_pid: None,
         },
         PeripheralBattery {
             name: "Mouse".into(),
@@ -138,6 +148,11 @@ fn test_alert_and_tight_polling_predicates_and_formatting() {
             capacity_level: None,
             low_battery_threshold_pct: None,
             idle_timer_secs: None,
+            polling_hz: None,
+            dpi_xy: None,
+            firmware_version: None,
+            shared_dongle: false,
+            dongle_pid: None,
         },
         p_charging_0,
         PeripheralBattery {
@@ -151,6 +166,11 @@ fn test_alert_and_tight_polling_predicates_and_formatting() {
             capacity_level: None,
             low_battery_threshold_pct: None,
             idle_timer_secs: None,
+            polling_hz: None,
+            dpi_xy: None,
+            firmware_version: None,
+            shared_dongle: false,
+            dongle_pid: None,
         },
         PeripheralBattery {
             name: "OldMouse".into(),
@@ -163,6 +183,11 @@ fn test_alert_and_tight_polling_predicates_and_formatting() {
             capacity_level: None,
             low_battery_threshold_pct: None,
             idle_timer_secs: None,
+            polling_hz: None,
+            dpi_xy: None,
+            firmware_version: None,
+            shared_dongle: false,
+            dongle_pid: None,
         },
         PeripheralBattery {
             name: "Plugged".into(),
@@ -175,6 +200,11 @@ fn test_alert_and_tight_polling_predicates_and_formatting() {
             capacity_level: None,
             low_battery_threshold_pct: None,
             idle_timer_secs: None,
+            polling_hz: None,
+            dpi_xy: None,
+            firmware_version: None,
+            shared_dongle: false,
+            dongle_pid: None,
         },
     ])
     .unwrap();
@@ -400,6 +430,8 @@ fn test_razer_probe_retry_dedup_and_lkg_offline() {
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x84, &[0x00, 0])),
         Ok(make_razer_resp(0x02, 0x9f, 0x01, 0x07, 0x82, &[0xff])),
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x83, &[0x03, 0x84])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x01, 0x00, 0x85, &[0x01])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x00, 0x81, &[0x01, 0x05])),
         Ok(make_razer_resp(
             0x02,
             0x1f,
@@ -412,6 +444,16 @@ fn test_razer_probe_retry_dedup_and_lkg_offline() {
         Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x84, &[0x00, 1])),
         Ok(make_razer_resp(0x02, 0x1f, 0x01, 0x07, 0x82, &[0x55])),
         Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x83, &[0x01, 0x2c])),
+        Ok(make_razer_resp(0x02, 0x1f, 0x01, 0x00, 0x85, &[0x02])),
+        Ok(make_razer_resp(
+            0x02,
+            0x1f,
+            0x07,
+            0x04,
+            0x85,
+            &[0x00, 0x03, 0x20, 0x03, 0x20, 0x00, 0x00],
+        )),
+        Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x00, 0x81, &[0x02, 0x01])),
     ]);
     let res1 = probe_razer_slots_with_transport(
         &mut transport1,
@@ -451,6 +493,8 @@ fn test_razer_probe_retry_dedup_and_lkg_offline() {
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x84, &[0x00, 1])),
         Ok(make_razer_resp(0x02, 0x9f, 0x01, 0x07, 0x82, &[0xff])),
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x83, &[0x03, 0x84])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x01, 0x00, 0x85, &[0x01])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x00, 0x81, &[0x01, 0x05])),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
@@ -597,6 +641,11 @@ fn test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev() {
             capacity_level: None,
             low_battery_threshold_pct: None,
             idle_timer_secs: None,
+            polling_hz: None,
+            dpi_xy: None,
+            firmware_version: None,
+            shared_dongle: false,
+            dongle_pid: None,
         }],
         razer_lkg: BTreeMap::new(),
     };
@@ -701,6 +750,11 @@ fn test_hidraw_ioctl_exchange_and_flock_and_cache_bounds() {
             capacity_level: None,
             low_battery_threshold_pct: None,
             idle_timer_secs: None,
+            polling_hz: None,
+            dpi_xy: None,
+            firmware_version: None,
+            shared_dongle: false,
+            dongle_pid: None,
         }],
         tier1_devices: vec![],
         tier2_devices: vec![],
@@ -992,6 +1046,11 @@ fn test_f1_refresh_skips_write_when_unchanged_and_detects_state_deltas() {
         capacity_level: None,
         low_battery_threshold_pct: None,
         idle_timer_secs: None,
+        polling_hz: None,
+        dpi_xy: None,
+        firmware_version: None,
+        shared_dongle: false,
+        dongle_pid: None,
     };
     let mut base_lkg = BTreeMap::new();
     base_lkg.insert(
@@ -1295,6 +1354,11 @@ fn test_f5_f6_f8_capacity_level_threshold_full_and_serde_compat() {
         capacity_level: None,
         low_battery_threshold_pct: Some(33),
         idle_timer_secs: Some(300),
+        polling_hz: None,
+        dpi_xy: None,
+        firmware_version: None,
+        shared_dongle: false,
+        dongle_pid: None,
     };
     assert_eq!(effective_low_battery_threshold_pct(&mouse_33), 33);
     assert!(is_peripheral_low_battery(&mouse_33));
@@ -1386,6 +1450,11 @@ fn test_f5_f6_f8_capacity_level_threshold_full_and_serde_compat() {
         capacity_level: Some(PeripheralCapacityLevel::Critical),
         low_battery_threshold_pct: None,
         idle_timer_secs: None,
+        polling_hz: None,
+        dpi_xy: None,
+        firmware_version: None,
+        shared_dongle: false,
+        dongle_pid: None,
     };
     assert!(is_peripheral_low_battery(&crit_dev));
     assert!(is_peripheral_tight_polling_needed(std::slice::from_ref(
@@ -1461,6 +1530,8 @@ fn test_openrazer_charge_level_zero_cross_checks_tx9f_sleeping_vs_awake_and_nonz
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x84, &[0x00, 0x00])),
         Ok(make_razer_resp(0x02, 0x9f, 0x01, 0x07, 0x82, &[0xff])),
         Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x83, &[0x03, 0x84])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x01, 0x00, 0x85, &[0x01])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x00, 0x81, &[0x01, 0x05])),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
         Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
@@ -1697,7 +1768,7 @@ fn test_duallink_sleeping_mouse_skips_rf_poll_and_awake_mouse_queries_slave_tx()
     assert_eq!(out_sleep[1].kind, PeripheralKind::Mouse);
     assert!(tr_sleep.requests.iter().all(|r| (r[1] & 0x80) != 0));
 
-    // 2. Mouse awake (status=1 in 0x00/0xBF) -> queried on slave tx (0x02..0x06)
+    // 2. Mouse awake (status=1 in 0x00/0xBF) -> queried on slave tx (0x04..0x0B)
     let mut tr_awake = MockTransport::new(vec![
         Ok(make_razer_resp(
             0x02,
@@ -1715,18 +1786,30 @@ fn test_duallink_sleeping_mouse_skips_rf_poll_and_awake_mouse_queries_slave_tx()
             0xC5,
             &[0x02, 0x02, 0x90],
         )),
+        Ok(make_razer_resp(0x02, 0x82, 0x01, 0x00, 0x85, &[0x01])),
+        Ok(make_razer_resp(0x02, 0x83, 0x02, 0x00, 0x81, &[0x01, 0x05])),
         Ok(make_razer_resp(
             0x02,
-            0x02,
+            0x04,
             0x16,
             0x00,
             0x82,
             b"TESTMOUSE000001",
         )),
-        Ok(make_razer_resp(0x02, 0x03, 0x02, 0x07, 0x80, &[0x00, 0xCC])),
-        Ok(make_razer_resp(0x02, 0x04, 0x02, 0x07, 0x84, &[0x00, 0x00])),
-        Ok(make_razer_resp(0x02, 0x05, 0x01, 0x07, 0x82, &[0x26])),
-        Ok(make_razer_resp(0x02, 0x06, 0x02, 0x07, 0x83, &[0x01, 0x2C])),
+        Ok(make_razer_resp(0x02, 0x05, 0x02, 0x07, 0x80, &[0x00, 0xCC])),
+        Ok(make_razer_resp(0x02, 0x06, 0x02, 0x07, 0x84, &[0x00, 0x00])),
+        Ok(make_razer_resp(0x02, 0x07, 0x01, 0x07, 0x82, &[0x26])),
+        Ok(make_razer_resp(0x02, 0x08, 0x02, 0x07, 0x83, &[0x01, 0x2C])),
+        Ok(make_razer_resp(0x02, 0x09, 0x01, 0x00, 0x85, &[0x02])),
+        Ok(make_razer_resp(
+            0x02,
+            0x0A,
+            0x07,
+            0x04,
+            0x85,
+            &[0x00, 0x03, 0x20, 0x03, 0x20, 0x00, 0x00],
+        )),
+        Ok(make_razer_resp(0x02, 0x0B, 0x02, 0x00, 0x81, &[0x02, 0x01])),
     ]);
     let out_awake = probe_razer_dongle_with_transport_at(
         tmp.path(),
@@ -1738,12 +1821,28 @@ fn test_duallink_sleeping_mouse_skips_rf_poll_and_awake_mouse_queries_slave_tx()
         &mut lkg,
     );
     assert_eq!(out_awake.len(), 2);
+    assert_eq!(out_awake[0].polling_hz, Some(1000));
+    assert_eq!(out_awake[0].firmware_version.as_deref(), Some("v1.05"));
+    assert!(out_awake[0].shared_dongle);
+    assert_eq!(out_awake[0].dongle_pid, Some(0x0290));
     assert_eq!(out_awake[1].name, "Razer DeathAdder V3 Pro");
     assert!(out_awake[1].online);
     assert_eq!(out_awake[1].percentage, Some(80));
     assert_eq!(out_awake[1].charging, Some(false));
     assert_eq!(out_awake[1].low_battery_threshold_pct, Some(15));
     assert_eq!(out_awake[1].idle_timer_secs, Some(300));
+    assert_eq!(out_awake[1].polling_hz, Some(500));
+    assert_eq!(out_awake[1].dpi_xy, Some((800, 800)));
+    let dpi_req = tr_awake
+        .requests
+        .iter()
+        .find(|r| r[6] == 0x04 && r[7] == 0x85)
+        .unwrap();
+    assert_eq!(dpi_req[8], 0x01);
+    assert_eq!(dpi_req[88], compute_razer_crc(dpi_req));
+    assert_eq!(out_awake[1].firmware_version.as_deref(), Some("v2.01"));
+    assert!(out_awake[1].shared_dongle);
+    assert_eq!(out_awake[1].dongle_pid, Some(0x0290));
     assert_eq!(lkg.get("1532:0290:pid00b7").unwrap().percentage, 80);
 }
 
@@ -1926,4 +2025,280 @@ fn test_duallink_cold_sleep_legacy_lkg_and_zero_unplugged_guard() {
     assert!(out_primary[1].online);
     assert_eq!(out_primary[1].name, "Razer DeathStalker V2 Pro");
     assert_eq!(out_primary[1].percentage, Some(60));
+}
+
+#[test]
+fn test_peripheral_mode_and_topology_telemetry() {
+    // 1. parse_razer_polling_rate: all valid divisors + unsupported + error
+    for (divisor, expected_hz) in [
+        (1u8, 1000u16),
+        (2, 500),
+        (3, 333),
+        (4, 250),
+        (5, 200),
+        (8, 125),
+        (10, 100),
+    ] {
+        let resp = make_razer_resp(0x02, 0x1f, 0x01, 0x00, 0x85, &[divisor]);
+        assert_eq!(
+            parse_razer_polling_rate(&resp, 0x1f).unwrap(),
+            Some(expected_hz)
+        );
+    }
+    for bad_div in [0u8, 6, 255] {
+        let resp = make_razer_resp(0x02, 0x1f, 0x01, 0x00, 0x85, &[bad_div]);
+        assert_eq!(parse_razer_polling_rate(&resp, 0x1f).unwrap(), None);
+    }
+    let bad_tx = make_razer_resp(0x02, 0x9f, 0x01, 0x00, 0x85, &[1]);
+    assert_eq!(
+        parse_razer_polling_rate(&bad_tx, 0x1f),
+        Err(RazerResponseError::HeaderMismatch)
+    );
+
+    // 2. parse_razer_dpi_xy: symmetric, asymmetric, zero-X, zero-Y, error
+    let dpi_800 = make_razer_resp(
+        0x02,
+        0x1f,
+        0x07,
+        0x04,
+        0x85,
+        &[0x00, 0x03, 0x20, 0x03, 0x20, 0x00, 0x00],
+    );
+    assert_eq!(
+        parse_razer_dpi_xy(&dpi_800, 0x1f).unwrap(),
+        Some((800, 800))
+    );
+    let dpi_asym = make_razer_resp(
+        0x02,
+        0x1f,
+        0x07,
+        0x04,
+        0x85,
+        &[0x00, 0x03, 0x20, 0x04, 0xB0, 0x00, 0x00],
+    );
+    assert_eq!(
+        parse_razer_dpi_xy(&dpi_asym, 0x1f).unwrap(),
+        Some((800, 1200))
+    );
+    let dpi_zero_x = make_razer_resp(
+        0x02,
+        0x1f,
+        0x07,
+        0x04,
+        0x85,
+        &[0x00, 0x00, 0x00, 0x03, 0x20, 0x00, 0x00],
+    );
+    assert_eq!(parse_razer_dpi_xy(&dpi_zero_x, 0x1f).unwrap(), None);
+    let dpi_zero_y = make_razer_resp(
+        0x02,
+        0x1f,
+        0x07,
+        0x04,
+        0x85,
+        &[0x00, 0x03, 0x20, 0x00, 0x00, 0x00, 0x00],
+    );
+    assert_eq!(parse_razer_dpi_xy(&dpi_zero_y, 0x1f).unwrap(), None);
+    assert_eq!(
+        parse_razer_dpi_xy(&dpi_800, 0x9f),
+        Err(RazerResponseError::HeaderMismatch)
+    );
+
+    // 3. parse_razer_firmware
+    let fw_kbd = make_razer_resp(0x02, 0x9f, 0x02, 0x00, 0x81, &[0x01, 0x05]);
+    assert_eq!(
+        parse_razer_firmware(&fw_kbd, 0x9f).unwrap().as_deref(),
+        Some("v1.05")
+    );
+    let fw_mouse = make_razer_resp(0x02, 0x1f, 0x02, 0x00, 0x81, &[0x02, 0x01]);
+    assert_eq!(
+        parse_razer_firmware(&fw_mouse, 0x1f).unwrap().as_deref(),
+        Some("v2.01")
+    );
+    let fw_zero = make_razer_resp(0x02, 0x9f, 0x02, 0x00, 0x81, &[0x00, 0x00]);
+    assert_eq!(parse_razer_firmware(&fw_zero, 0x9f).unwrap(), None);
+    let fw_zero_major = make_razer_resp(0x02, 0x9f, 0x02, 0x00, 0x81, &[0x00, 0x05]);
+    assert_eq!(
+        parse_razer_firmware(&fw_zero_major, 0x9f)
+            .unwrap()
+            .as_deref(),
+        Some("v0.05")
+    );
+    let fw_zero_minor = make_razer_resp(0x02, 0x9f, 0x02, 0x00, 0x81, &[0x01, 0x00]);
+    assert_eq!(
+        parse_razer_firmware(&fw_zero_minor, 0x9f)
+            .unwrap()
+            .as_deref(),
+        Some("v1.00")
+    );
+    assert_eq!(
+        parse_razer_firmware(&fw_mouse, 0x9f),
+        Err(RazerResponseError::HeaderMismatch)
+    );
+
+    // 4. format_peripheral_entry with telemetry
+    let mut mouse = PeripheralBattery {
+        name: "Razer DeathAdder V3 Pro".into(),
+        kind: PeripheralKind::Mouse,
+        percentage: Some(98),
+        charging: Some(false),
+        online: true,
+        source: PeripheralSource::RazerHidraw,
+        last_seen_epoch: Some(100),
+        capacity_level: None,
+        low_battery_threshold_pct: None,
+        idle_timer_secs: Some(300),
+        polling_hz: Some(500),
+        dpi_xy: Some((800, 800)),
+        firmware_version: Some("v2.01".into()),
+        shared_dongle: true,
+        dongle_pid: Some(0x0290),
+    };
+    assert_eq!(
+        format_peripheral_entry(&mouse),
+        "Razer DeathAdder V3 Pro 98% (500Hz · 800 DPI)"
+    );
+    mouse.dpi_xy = Some((800, 1200));
+    assert_eq!(
+        format_peripheral_entry(&mouse),
+        "Razer DeathAdder V3 Pro 98% (500Hz · 800x1200 DPI)"
+    );
+    mouse.charging = Some(true);
+    mouse.dpi_xy = Some((800, 800));
+    assert_eq!(
+        format_peripheral_entry(&mouse),
+        "Razer DeathAdder V3 Pro 98% (charging · 500Hz · 800 DPI)"
+    );
+    mouse.online = false;
+    assert_eq!(
+        format_peripheral_entry(&mouse),
+        "Razer DeathAdder V3 Pro: offline (last 98%)"
+    );
+
+    let kbd = PeripheralBattery {
+        name: "Razer DeathStalker V2 Pro".into(),
+        kind: PeripheralKind::Keyboard,
+        percentage: Some(61),
+        charging: Some(false),
+        online: true,
+        source: PeripheralSource::RazerHidraw,
+        last_seen_epoch: Some(100),
+        capacity_level: None,
+        low_battery_threshold_pct: None,
+        idle_timer_secs: None,
+        polling_hz: Some(1000),
+        dpi_xy: None,
+        firmware_version: Some("v1.05".into()),
+        shared_dongle: true,
+        dongle_pid: Some(0x0290),
+    };
+    assert_eq!(
+        format_peripheral_entry(&kbd),
+        "Razer DeathStalker V2 Pro 61% (1000Hz)"
+    );
+
+    // 5. OpenRazer sysfs poll_rate & firmware_version (v0.0 ignored, valid accepted)
+    let tmp = TempDir::new().unwrap();
+    let iface = tmp
+        .path()
+        .join("sys/bus/hid/drivers/razerkbd/0003:1532:0290.0004");
+    fs::create_dir_all(&iface).unwrap();
+    fs::write(iface.join("charge_level"), "156\n").unwrap();
+    fs::write(iface.join("charge_status"), "0\n").unwrap();
+    fs::write(iface.join("device_type"), "Razer DeathStalker V2 Pro\n").unwrap();
+    fs::write(iface.join("device_serial"), "KBD123\n").unwrap();
+    fs::write(iface.join("poll_rate"), "500\n").unwrap();
+    fs::write(iface.join("firmware_version"), "v0.0\n").unwrap();
+    let mut lkg = BTreeMap::new();
+    let or_kbd = read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 800, &mut lkg).unwrap();
+    assert_eq!(or_kbd.polling_hz, Some(500));
+    assert_eq!(or_kbd.firmware_version, None);
+    assert_eq!(or_kbd.dongle_pid, Some(0x0290));
+
+    fs::write(iface.join("poll_rate"), "8001\n").unwrap();
+    fs::write(iface.join("firmware_version"), "v1.05\n").unwrap();
+    let or_kbd2 = read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 801, &mut lkg).unwrap();
+    assert_eq!(or_kbd2.polling_hz, None);
+    assert_eq!(or_kbd2.firmware_version.as_deref(), Some("v1.05"));
+
+    fs::write(iface.join("poll_rate"), "8000\n").unwrap();
+    fs::write(iface.join("firmware_version"), "v0.00\n").unwrap();
+    let or_kbd3 = read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 802, &mut lkg).unwrap();
+    assert_eq!(or_kbd3.polling_hz, Some(8000));
+    assert_eq!(or_kbd3.firmware_version, None);
+
+    // 6. Serde backward compatibility without new fields
+    let legacy_json = r#"{
+        "name": "Legacy",
+        "kind": "mouse",
+        "percentage": 75,
+        "online": true,
+        "source": "razer_hidraw"
+    }"#;
+    let parsed: PeripheralBattery = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.polling_hz, None);
+    assert_eq!(parsed.dpi_xy, None);
+    assert_eq!(parsed.firmware_version, None);
+    assert!(!parsed.shared_dongle);
+    assert_eq!(parsed.dongle_pid, None);
+
+    // 7. Cache state delta detection on new telemetry fields
+    let base_cache = PeripheralBatteryCache {
+        schema_version: 1,
+        updated_epoch: 100,
+        devices: vec![kbd.clone()],
+        ..Default::default()
+    };
+    let mut changed_kbd = kbd;
+    changed_kbd.polling_hz = Some(500);
+    let next_cache = PeripheralBatteryCache {
+        schema_version: 1,
+        updated_epoch: 101,
+        devices: vec![changed_kbd],
+        ..Default::default()
+    };
+    assert!(peripheral_cache_state_changed(
+        Some(&base_cache),
+        &next_cache
+    ));
+
+    // 8. Single-device DualLink dongle reports shared_dongle = false
+    let tmp_single = TempDir::new().unwrap();
+    let mut tr_single = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x50,
+            0x00,
+            0xBF,
+            &[0x01, 0x01, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(
+            0x02,
+            0x81,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(0x02, 0x82, 0x16, 0x00, 0x82, b"KBD111")),
+        Ok(make_razer_resp(0x02, 0x83, 0x02, 0x07, 0x80, &[0x00, 0x99])),
+        Ok(make_razer_resp(0x02, 0x84, 0x02, 0x07, 0x84, &[0x00, 0x00])),
+        Ok(make_razer_resp(0x02, 0x85, 0x01, 0x07, 0x82, &[0xff])),
+        Ok(make_razer_resp(0x02, 0x86, 0x02, 0x07, 0x83, &[0x03, 0x84])),
+        Ok(make_razer_resp(0x02, 0x87, 0x01, 0x00, 0x85, &[0x01])),
+        Ok(make_razer_resp(0x02, 0x88, 0x02, 0x00, 0x81, &[0x01, 0x05])),
+    ]);
+    let mut lkg_single = BTreeMap::new();
+    let out_single = probe_razer_dongle_with_transport_at(
+        tmp_single.path(),
+        &mut tr_single,
+        0x1532,
+        0x0290,
+        900,
+        Duration::ZERO,
+        &mut lkg_single,
+    );
+    assert_eq!(out_single.len(), 1);
+    assert!(!out_single[0].shared_dongle);
+    assert_eq!(out_single[0].dongle_pid, Some(0x0290));
 }

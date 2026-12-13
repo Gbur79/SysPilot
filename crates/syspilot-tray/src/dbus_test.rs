@@ -525,6 +525,11 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
                 capacity_level: None,
                 low_battery_threshold_pct: None,
                 idle_timer_secs: None,
+                polling_hz: None,
+                dpi_xy: None,
+                firmware_version: None,
+                shared_dongle: false,
+                dongle_pid: None,
             }]
         },
     };
@@ -899,6 +904,11 @@ async fn run_isolated_notification_test(observer_conn: &Connection) {
         capacity_level: None,
         low_battery_threshold_pct: Some(33),
         idle_timer_secs: Some(300),
+        polling_hz: None,
+        dpi_xy: None,
+        firmware_version: None,
+        shared_dongle: false,
+        dongle_pid: None,
     }];
     crate::dispatch_low_battery_notifications(&mut conn_slot, &mut notified, &low_mouse).await;
     crate::dispatch_low_battery_notifications(&mut conn_slot, &mut notified, &low_mouse).await;

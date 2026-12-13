@@ -38,12 +38,20 @@ const RAZER_STATUS_BUSY: u8 = 0x01;
 const RAZER_STATUS_OK: u8 = 0x02;
 const RAZER_STATUS_TIMEOUT: u8 = 0x04;
 const CMD_CLASS_INFO: u8 = 0x00;
+const CMD_ID_GET_FIRMWARE: u8 = 0x81;
+const CMD_SIZE_GET_FIRMWARE: u8 = 0x02;
 const CMD_ID_GET_SERIAL: u8 = 0x82;
 const CMD_SIZE_GET_SERIAL: u8 = 0x16;
+const CMD_ID_GET_POLLING_RATE: u8 = 0x85;
+const CMD_SIZE_GET_POLLING_RATE: u8 = 0x01;
 const CMD_ID_DUALLINK_STATUS: u8 = 0xBF;
 const CMD_SIZE_DUALLINK_STATUS: u8 = 0x50;
 const CMD_ID_DUALLINK_PRIMARY: u8 = 0xC5;
 const CMD_SIZE_DUALLINK_PRIMARY: u8 = 0x03;
+const CMD_CLASS_DPI: u8 = 0x04;
+const CMD_ID_GET_DPI_XY: u8 = 0x85;
+const CMD_SIZE_GET_DPI_XY: u8 = 0x07;
+const RAZER_VARSTORE: u8 = 0x01;
 const RAZER_TX_MODULUS: u8 = 31;
 const CMD_CLASS_POWER: u8 = 0x07;
 const CMD_ID_GET_BATTERY: u8 = 0x80;
@@ -131,6 +139,16 @@ pub struct PeripheralBattery {
     pub low_battery_threshold_pct: Option<u8>,
     #[serde(default)]
     pub idle_timer_secs: Option<u16>,
+    #[serde(default)]
+    pub polling_hz: Option<u16>,
+    #[serde(default)]
+    pub dpi_xy: Option<(u16, u16)>,
+    #[serde(default)]
+    pub firmware_version: Option<String>,
+    #[serde(default)]
+    pub shared_dongle: bool,
+    #[serde(default)]
+    pub dongle_pid: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -207,11 +225,30 @@ pub fn format_peripheral_entry(p: &PeripheralBattery) -> String {
         } else {
             p.capacity_level.map(|lvl| lvl.as_label().to_string())
         };
-        match (p.charging == Some(true), level_label) {
-            (true, Some(lvl)) => format!("{} {} (charging)", p.name, lvl),
+        let base = match (p.charging == Some(true), &level_label) {
+            (true, Some(lvl)) => format!("{} {}", p.name, lvl),
             (true, None) => format!("{} charging", p.name),
             (false, Some(lvl)) => format!("{} {}", p.name, lvl),
             (false, None) => format!("{} online", p.name),
+        };
+        let mut extras = Vec::new();
+        if p.charging == Some(true) && level_label.is_some() {
+            extras.push("charging".to_string());
+        }
+        if let Some(hz) = p.polling_hz {
+            extras.push(format!("{hz}Hz"));
+        }
+        if let Some((x, y)) = p.dpi_xy {
+            if x == y {
+                extras.push(format!("{x} DPI"));
+            } else {
+                extras.push(format!("{x}x{y} DPI"));
+            }
+        }
+        if extras.is_empty() {
+            base
+        } else {
+            format!("{base} ({})", extras.join(" \u{00b7} "))
         }
     } else {
         match (p.percentage, p.capacity_level) {
@@ -400,6 +437,11 @@ pub fn read_sysfs_peripherals_at_epoch(root: &Path, now_epoch: u64) -> Vec<Perip
             capacity_level,
             low_battery_threshold_pct: None,
             idle_timer_secs: None,
+            polling_hz: None,
+            dpi_xy: None,
+            firmware_version: None,
+            shared_dongle: false,
+            dongle_pid: None,
         });
     }
     out
@@ -513,6 +555,39 @@ pub fn parse_razer_idle_timer(
 ) -> Result<u16, RazerResponseError> {
     validate_razer_response(frame, expected_tx, CMD_CLASS_POWER, CMD_ID_GET_IDLE_TIMER)?;
     Ok(u16::from_be_bytes([frame[8], frame[9]]))
+}
+
+pub fn parse_razer_firmware(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+) -> Result<Option<String>, RazerResponseError> {
+    validate_razer_response(frame, expected_tx, CMD_CLASS_INFO, CMD_ID_GET_FIRMWARE)?;
+    if frame[8] == 0 && frame[9] == 0 {
+        return Ok(None);
+    }
+    Ok(Some(format!("v{}.{:02}", frame[8], frame[9])))
+}
+
+pub fn parse_razer_polling_rate(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+) -> Result<Option<u16>, RazerResponseError> {
+    validate_razer_response(frame, expected_tx, CMD_CLASS_INFO, CMD_ID_GET_POLLING_RATE)?;
+    let hz = match frame[8] {
+        1 | 2 | 3 | 4 | 5 | 8 | 10 => Some(1000 / u16::from(frame[8])),
+        _ => None,
+    };
+    Ok(hz)
+}
+
+pub fn parse_razer_dpi_xy(
+    frame: &[u8; RAZER_REPORT_LEN],
+    expected_tx: u8,
+) -> Result<Option<(u16, u16)>, RazerResponseError> {
+    validate_razer_response(frame, expected_tx, CMD_CLASS_DPI, CMD_ID_GET_DPI_XY)?;
+    let x = u16::from_be_bytes([frame[9], frame[10]]);
+    let y = u16::from_be_bytes([frame[11], frame[12]]);
+    Ok((x > 0 && y > 0).then_some((x, y)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -824,6 +899,11 @@ fn lkg_offline_device(lkg: &RazerLkgEntry) -> PeripheralBattery {
         capacity_level: None,
         low_battery_threshold_pct: None,
         idle_timer_secs: None,
+        polling_hz: None,
+        dpi_xy: None,
+        firmware_version: None,
+        shared_dongle: false,
+        dongle_pid: None,
     }
 }
 
@@ -873,6 +953,16 @@ fn read_openrazer_keyboard_with_serial_at(
             .unwrap_or_else(|| "Razer Keyboard".to_string());
         let serial = read_sysfs_attr(&entry_path.join("device_serial"))
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()));
+        let polling_hz = read_sysfs_attr(&entry_path.join("poll_rate"))
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&hz| (100..=8000).contains(&hz));
+        let firmware_version = read_sysfs_attr(&entry_path.join("firmware_version")).filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s != "v0.0"
+                && s != "v0.00"
+                && s.bytes().all(|b| b.is_ascii_graphic())
+        });
         if let Some(ref serial) = serial {
             lkg_map.insert(
                 format!("{vid:04x}:{pid:04x}:tx9f"),
@@ -897,6 +987,11 @@ fn read_openrazer_keyboard_with_serial_at(
                 capacity_level,
                 low_battery_threshold_pct: None,
                 idle_timer_secs: None,
+                polling_hz,
+                dpi_xy: None,
+                firmware_version,
+                shared_dongle: false,
+                dongle_pid: Some(pid),
             },
             serial,
         ));
@@ -961,6 +1056,8 @@ struct RazerDeviceQuery<'a> {
     reject_zero_unplugged: bool,
     emit_without_lkg: bool,
     override_lkg_metadata: bool,
+    shared_dongle: bool,
+    dongle_pid: Option<u16>,
 }
 
 struct RazerProbeCtx<'a> {
@@ -987,6 +1084,8 @@ fn emit_offline_device_entry(
                 offline.name = spec.name.to_string();
                 offline.kind = spec.kind;
             }
+            offline.shared_dongle = spec.shared_dongle;
+            offline.dongle_pid = spec.dongle_pid;
             out.push(offline);
         }
     } else if spec.emit_without_lkg {
@@ -1001,8 +1100,64 @@ fn emit_offline_device_entry(
             capacity_level: None,
             low_battery_threshold_pct: None,
             idle_timer_secs: None,
+            polling_hz: None,
+            dpi_xy: None,
+            firmware_version: None,
+            shared_dongle: spec.shared_dongle,
+            dongle_pid: spec.dongle_pid,
         });
     }
+}
+
+fn query_razer_polling_rate(
+    transport: &mut dyn RazerTransport,
+    tx: u8,
+    retry_backoff: Duration,
+) -> Option<u16> {
+    let req = build_razer_report(
+        tx,
+        CMD_SIZE_GET_POLLING_RATE,
+        CMD_CLASS_INFO,
+        CMD_ID_GET_POLLING_RATE,
+    );
+    query_razer_with_retries(transport, &req, retry_backoff, |resp| {
+        parse_razer_polling_rate(resp, tx)
+    })
+    .ok()
+    .flatten()
+}
+
+fn query_razer_firmware(
+    transport: &mut dyn RazerTransport,
+    tx: u8,
+    retry_backoff: Duration,
+) -> Option<String> {
+    let req = build_razer_report(
+        tx,
+        CMD_SIZE_GET_FIRMWARE,
+        CMD_CLASS_INFO,
+        CMD_ID_GET_FIRMWARE,
+    );
+    query_razer_with_retries(transport, &req, retry_backoff, |resp| {
+        parse_razer_firmware(resp, tx)
+    })
+    .ok()
+    .flatten()
+}
+
+fn query_razer_dpi_xy(
+    transport: &mut dyn RazerTransport,
+    tx: u8,
+    retry_backoff: Duration,
+) -> Option<(u16, u16)> {
+    let mut req = build_razer_report(tx, CMD_SIZE_GET_DPI_XY, CMD_CLASS_DPI, CMD_ID_GET_DPI_XY);
+    req[8] = RAZER_VARSTORE;
+    req[88] = compute_razer_crc(&req);
+    query_razer_with_retries(transport, &req, retry_backoff, |resp| {
+        parse_razer_dpi_xy(resp, tx)
+    })
+    .ok()
+    .flatten()
 }
 
 fn query_connected_razer_device<F>(
@@ -1084,6 +1239,19 @@ fn query_connected_razer_device<F>(
         })
         .ok();
 
+    let tx_poll = next_tx(spec.is_master);
+    let polling_hz = query_razer_polling_rate(transport, tx_poll, ctx.retry_backoff);
+
+    let dpi_xy = if spec.kind == PeripheralKind::Mouse {
+        let tx_dpi = next_tx(spec.is_master);
+        query_razer_dpi_xy(transport, tx_dpi, ctx.retry_backoff)
+    } else {
+        None
+    };
+
+    let tx_fw = next_tx(spec.is_master);
+    let firmware_version = query_razer_firmware(transport, tx_fw, ctx.retry_backoff);
+
     let name = spec.name.to_string();
     ctx.lkg_map.insert(
         spec.lkg_key.to_string(),
@@ -1106,6 +1274,11 @@ fn query_connected_razer_device<F>(
         capacity_level,
         low_battery_threshold_pct,
         idle_timer_secs,
+        polling_hz,
+        dpi_xy,
+        firmware_version,
+        shared_dongle: spec.shared_dongle,
+        dongle_pid: spec.dongle_pid,
     });
 }
 
@@ -1146,6 +1319,8 @@ fn probe_razer_slots_with_transport_selected(
             reject_zero_unplugged: false,
             emit_without_lkg: false,
             override_lkg_metadata: false,
+            shared_dongle: false,
+            dongle_pid: Some(pid),
         };
         query_connected_razer_device(&mut ctx, transport, &spec, |_| tx);
     }
@@ -1209,16 +1384,17 @@ pub fn probe_razer_dongle_with_transport_at(
 ) -> Vec<PeripheralBattery> {
     let mut out = Vec::new();
     let mut seen_serials = BTreeSet::new();
-    let include_keyboard =
+    let (include_keyboard, openrazer_kbd_idx) =
         match read_openrazer_keyboard_with_serial_at(sys_root, vid, pid, now_epoch, lkg_map) {
             Some((kbd, serial)) => {
                 if let Some(s) = serial {
                     seen_serials.insert(s);
                 }
+                let idx = out.len();
                 out.push(kbd);
-                false
+                (false, Some(idx))
             }
-            None => true,
+            None => (true, None),
         };
 
     let mut seq: u8 = 0;
@@ -1246,6 +1422,25 @@ pub fn probe_razer_dongle_with_transport_at(
         })
         .ok();
         let primary_pid = primary.map_or(pid, |p| p.pid);
+        let shared_dongle = entries.len() > 1;
+        let dongle_pid = Some(pid);
+
+        if let Some(kbd_idx) = openrazer_kbd_idx {
+            out[kbd_idx].shared_dongle = shared_dongle;
+            out[kbd_idx].dongle_pid = dongle_pid;
+            if out[kbd_idx].online {
+                if out[kbd_idx].polling_hz.is_none() {
+                    let tx_poll = next_duallink_tx(&mut seq, true);
+                    out[kbd_idx].polling_hz =
+                        query_razer_polling_rate(transport, tx_poll, retry_backoff);
+                }
+                if out[kbd_idx].firmware_version.is_none() {
+                    let tx_fw = next_duallink_tx(&mut seq, true);
+                    out[kbd_idx].firmware_version =
+                        query_razer_firmware(transport, tx_fw, retry_backoff);
+                }
+            }
+        }
 
         let mut ctx = RazerProbeCtx {
             now_epoch,
@@ -1282,6 +1477,8 @@ pub fn probe_razer_dongle_with_transport_at(
                 reject_zero_unplugged: !is_primary,
                 emit_without_lkg: true,
                 override_lkg_metadata: true,
+                shared_dongle,
+                dongle_pid,
             };
             if !entry.connected {
                 emit_offline_device_entry(&spec, ctx.lkg_map, Some(ctx.seen_serials), ctx.out);
@@ -1459,6 +1656,11 @@ struct PeripheralStateKey<'a> {
     capacity_level: Option<PeripheralCapacityLevel>,
     low_battery_threshold_pct: Option<u8>,
     idle_timer_secs: Option<u16>,
+    polling_hz: Option<u16>,
+    dpi_xy: Option<(u16, u16)>,
+    firmware_version: Option<&'a str>,
+    shared_dongle: bool,
+    dongle_pid: Option<u16>,
 }
 
 fn peripheral_state_key(p: &PeripheralBattery) -> PeripheralStateKey<'_> {
@@ -1472,6 +1674,11 @@ fn peripheral_state_key(p: &PeripheralBattery) -> PeripheralStateKey<'_> {
         capacity_level: p.capacity_level,
         low_battery_threshold_pct: p.low_battery_threshold_pct,
         idle_timer_secs: p.idle_timer_secs,
+        polling_hz: p.polling_hz,
+        dpi_xy: p.dpi_xy,
+        firmware_version: p.firmware_version.as_deref(),
+        shared_dongle: p.shared_dongle,
+        dongle_pid: p.dongle_pid,
     }
 }
 

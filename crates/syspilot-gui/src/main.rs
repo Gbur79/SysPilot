@@ -4932,6 +4932,11 @@ mod tests {
                 capacity_level: None,
                 low_battery_threshold_pct: None,
                 idle_timer_secs: None,
+                polling_hz: None,
+                dpi_xy: None,
+                firmware_version: None,
+                shared_dongle: false,
+                dongle_pid: None,
             }],
             ..Default::default()
         };

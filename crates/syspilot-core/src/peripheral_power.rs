@@ -717,6 +717,9 @@ fn read_openrazer_keyboard_with_serial_at(
         else {
             continue;
         };
+        if raw_level == 0 {
+            continue;
+        }
         let pct = scale_razer_raw_battery(raw_level);
         let capacity_level = (raw_level == u8::MAX).then_some(PeripheralCapacityLevel::Full);
         let charging = read_sysfs_attr(&entry_path.join("charge_status"))
@@ -964,6 +967,41 @@ pub fn acquire_razer_flock_with(
     Ok(file)
 }
 
+pub fn probe_razer_dongle_with_transport_at(
+    sys_root: &Path,
+    transport: &mut dyn RazerTransport,
+    vid: u16,
+    pid: u16,
+    now_epoch: u64,
+    retry_backoff: Duration,
+    lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
+) -> Vec<PeripheralBattery> {
+    let mut out = Vec::new();
+    let (include_keyboard, openrazer_serial) =
+        match read_openrazer_keyboard_with_serial_at(sys_root, vid, pid, now_epoch, lkg_map) {
+            Some((kbd, serial)) => {
+                out.push(kbd);
+                (false, serial)
+            }
+            None => (true, None),
+        };
+    let keyboard_mode = if include_keyboard {
+        KeyboardSlotMode::Probe
+    } else {
+        KeyboardSlotMode::CoveredByOpenRazer(openrazer_serial.as_deref())
+    };
+    out.extend(probe_razer_slots_with_transport_selected(
+        transport,
+        vid,
+        pid,
+        now_epoch,
+        retry_backoff,
+        lkg_map,
+        keyboard_mode,
+    ));
+    out
+}
+
 pub fn probe_razer_hyperspeed_at(
     sys_root: &Path,
     dev_root: &Path,
@@ -1005,15 +1043,6 @@ pub fn probe_razer_hyperspeed_at(
     let now_epoch = current_epoch_secs();
     let mut out = Vec::new();
     for (vid, pid, dev_node) in nodes {
-        let openrazer_kbd =
-            read_openrazer_keyboard_with_serial_at(sys_root, vid, pid, now_epoch, lkg_map);
-        let include_keyboard = openrazer_kbd.is_none();
-        let openrazer_serial = if let Some((kbd, serial)) = openrazer_kbd {
-            out.push(kbd);
-            serial
-        } else {
-            None
-        };
         let file = match open_hidraw_char_device(&dev_node) {
             Ok(file) => file,
             Err(err) => {
@@ -1021,24 +1050,25 @@ pub fn probe_razer_hyperspeed_at(
                     "SysPilot: failed to open hidraw device {}: {err}",
                     dev_node.display()
                 );
+                let openrazer_kbd =
+                    read_openrazer_keyboard_with_serial_at(sys_root, vid, pid, now_epoch, lkg_map);
+                let include_keyboard = openrazer_kbd.is_none();
+                if let Some((kbd, _)) = openrazer_kbd {
+                    out.push(kbd);
+                }
                 emit_lkg_offline_for_slots(vid, pid, include_keyboard, lkg_map, &mut out);
                 continue;
             }
         };
         let mut transport = HidrawTransport { file };
-        let keyboard_mode = if include_keyboard {
-            KeyboardSlotMode::Probe
-        } else {
-            KeyboardSlotMode::CoveredByOpenRazer(openrazer_serial.as_deref())
-        };
-        out.extend(probe_razer_slots_with_transport_selected(
+        out.extend(probe_razer_dongle_with_transport_at(
+            sys_root,
             &mut transport,
             vid,
             pid,
             now_epoch,
             RAZER_RETRY_BACKOFF,
             lkg_map,
-            keyboard_mode,
         ));
     }
     Some(out)

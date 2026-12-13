@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.18] - 2026-12-13
+
+### Fixed / OpenRazer Sleep `charge_level == 0` Cross-Check & Hermetic GUI Test Isolation (`BP-NEON-20261213-OPENRAZER-ZERO`)
+- **OpenRazer `charge_level == 0` Sleep False Low-Battery (`crates/syspilot-core/src/peripheral_power.rs`):** `read_openrazer_keyboard_with_serial_at()` now skips `charge_level == 0` entries so `lkg_map` is preserved and `probe_razer_dongle_with_transport_at()` cross-checks `tx 0x9f` `GET_SERIAL` (`0x00/0x82`) over the locked `hidraw` transport. Sleeping keyboards (`status != 0x02`) emit LKG `online: false` with `charging: None` instead of false `0% online`, true `0% online` is emitted only when `0x9f` responds `0x02` with battery `0x00`, and `charge_level > 0` continues skipping `0x9f` `hidraw` traffic.
+- **Hermetic GUI Test Isolation (`crates/syspilot-gui/src/main.rs`):** Replaced the per-test `TEST_SKIP_LIVE_PERIPHERALS` guard with `#[cfg(test)]` isolation in `attach_gui_peripherals()`, ensuring all GUI tests calling `evaluate_watcher_reload` / `load_and_apply_snapshot` are isolated from live `$XDG_RUNTIME_DIR/syspilot/peripheral-battery.json`.
+- **Udev Documentation (`packaging/65-razer-hyperspeed-uaccess.rules`):** Documented that interface `02` is both the raw mouse HID and Razer feature-report command surface.
+
 ## [2.1.17] - 2026-12-13
 
 ### Added & Improved / Peripheral `capacity_level`, Device Low-Battery Threshold, `Option<bool>` Charging & Tray Notifications (`BP-NEON-20261213-SYSPILOT-F5F6F8`)

@@ -1044,20 +1044,18 @@ fn attach_gui_peripherals_at(
     snapshot
 }
 
-#[cfg(test)]
-thread_local! {
-    static TEST_SKIP_LIVE_PERIPHERALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 fn attach_gui_peripherals(
     snapshot: syspilot_core::SystemSnapshot,
 ) -> syspilot_core::SystemSnapshot {
     #[cfg(test)]
-    if TEST_SKIP_LIVE_PERIPHERALS.with(|f| f.get()) {
-        return snapshot;
+    {
+        snapshot
     }
-    let cache_path = syspilot_core::peripheral_battery_cache_path();
-    attach_gui_peripherals_at(snapshot, std::path::Path::new("/"), &cache_path)
+    #[cfg(not(test))]
+    {
+        let cache_path = syspilot_core::peripheral_battery_cache_path();
+        attach_gui_peripherals_at(snapshot, std::path::Path::new("/"), &cache_path)
+    }
 }
 
 fn should_reload_watcher(
@@ -4680,15 +4678,6 @@ mod tests {
 
     #[test]
     fn test_headless_watcher_preserves_state_on_transient_read_error() {
-        struct SkipLivePeripheralsGuard;
-        impl Drop for SkipLivePeripheralsGuard {
-            fn drop(&mut self) {
-                TEST_SKIP_LIVE_PERIPHERALS.with(|f| f.set(false));
-            }
-        }
-        TEST_SKIP_LIVE_PERIPHERALS.with(|f| f.set(true));
-        let _guard = SkipLivePeripheralsGuard;
-
         init_headless_platform();
         let ui = AppWindow::new().unwrap();
 
@@ -4726,6 +4715,7 @@ mod tests {
         assert_eq!(ui.get_overall_status().as_str(), "ALL_CLEAR");
         assert_eq!(ui.get_kernel_status().as_str(), "PASS");
         assert_eq!(ui.get_firewall_status().as_str(), "PASS");
+        assert_eq!(ui.get_anomalies().row_count(), 0);
 
         // 3. Transient read error after valid snapshot -> PreserveWithError keeps last-known-good metrics
         std::fs::write(&status_path, "{corrupt_mid_write").unwrap();
@@ -4741,6 +4731,7 @@ mod tests {
         assert_eq!(ui.get_overall_status().as_str(), "ALL_CLEAR");
         assert_eq!(ui.get_kernel_status().as_str(), "PASS");
         assert_eq!(ui.get_firewall_status().as_str(), "PASS");
+        assert_eq!(ui.get_anomalies().row_count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

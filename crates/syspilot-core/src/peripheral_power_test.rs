@@ -1083,7 +1083,7 @@ fn test_f3_openrazer_sysfs_keyboard_and_slot_filtering() {
     fs::write(decoy_pid.join("charge_level"), "10\n").unwrap();
     fs::write(decoy_utf8.join("charge_level"), "10\n").unwrap();
 
-    // Boundary 0 -> 0%, charging=true
+    // Boundary 0 -> None (sleeping keyboard cannot be trusted as 0% online without 0x9f cross-check)
     fs::write(iface3.join("charge_level"), "0\n").unwrap();
     fs::write(iface3.join("charge_status"), "1\n").unwrap();
     fs::write(
@@ -1092,12 +1092,8 @@ fn test_f3_openrazer_sysfs_keyboard_and_slot_filtering() {
     )
     .unwrap();
     fs::write(iface3.join("device_serial"), "PM2505F65600067\n").unwrap();
-    let kbd0 = read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 500, &mut lkg).unwrap();
-    assert_eq!(kbd0.percentage, Some(0));
-    assert_eq!(kbd0.charging, Some(true));
-    assert!(kbd0.online);
-    assert_eq!(kbd0.name, "Razer DeathStalker V2 Pro (Wireless)");
-    assert_eq!(lkg.get("1532:0290:tx9f").unwrap().percentage, 0);
+    assert!(read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 500, &mut lkg).is_none());
+    assert!(!lkg.contains_key("1532:0290:tx9f"));
 
     // Boundary 254 and 255 -> 100%, charging=false, fallback name when device_type empty
     fs::write(iface3.join("charge_level"), "254\n").unwrap();
@@ -1402,4 +1398,104 @@ fn test_f5_f6_f8_capacity_level_threshold_full_and_serde_compat() {
     assert!(!is_peripheral_tight_polling_needed(std::slice::from_ref(
         &none_none_dev
     )));
+}
+
+#[test]
+fn test_openrazer_charge_level_zero_cross_checks_tx9f_sleeping_vs_awake_and_nonzero() {
+    let tmp = TempDir::new().unwrap();
+    let iface3 = tmp
+        .path()
+        .join("sys/bus/hid/drivers/razerkbd/0003:1532:0290.0003");
+    fs::create_dir_all(&iface3).unwrap();
+    fs::write(iface3.join("charge_status"), "0\n").unwrap();
+    fs::write(
+        iface3.join("device_type"),
+        "Razer DeathStalker V2 Pro (Wireless)\n",
+    )
+    .unwrap();
+    fs::write(iface3.join("device_serial"), "KBD123\n").unwrap();
+
+    // 1. OpenRazer charge_level == 0 + 0x9f sleeping (status=0x01) -> LKG offline, charging=None
+    fs::write(iface3.join("charge_level"), "0\n").unwrap();
+    let mut lkg = BTreeMap::new();
+    lkg.insert(
+        "1532:0290:tx9f".to_string(),
+        RazerLkgEntry {
+            serial: "KBD123".to_string(),
+            name: "Razer DeathStalker V2 Pro (Wireless)".to_string(),
+            kind: PeripheralKind::Keyboard,
+            percentage: 74,
+            last_seen_epoch: 100,
+        },
+    );
+    let mut tr_sleep = MockTransport::new(vec![
+        Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+    ]);
+    let out_sleep = probe_razer_dongle_with_transport_at(
+        tmp.path(),
+        &mut tr_sleep,
+        0x1532,
+        0x0290,
+        200,
+        Duration::ZERO,
+        &mut lkg,
+    );
+    assert_eq!(out_sleep.len(), 1);
+    assert!(!out_sleep[0].online);
+    assert_eq!(out_sleep[0].percentage, Some(74));
+    assert_eq!(out_sleep[0].charging, None);
+    assert_eq!(lkg.get("1532:0290:tx9f").unwrap().percentage, 74);
+    assert!(tr_sleep.requests.iter().any(|r| r[1] == 0x9f));
+
+    // 2. OpenRazer charge_level == 0 + 0x9f awake (status=0x02, batt=0x00) -> 0% online
+    let mut tr_awake = MockTransport::new(vec![
+        Ok(make_razer_resp(0x02, 0x9f, 0x16, 0x00, 0x82, b"KBD123")),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x80, &[0x00, 0x00])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x84, &[0x00, 0x00])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x01, 0x07, 0x82, &[0xff])),
+        Ok(make_razer_resp(0x02, 0x9f, 0x02, 0x07, 0x83, &[0x03, 0x84])),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+    ]);
+    let out_awake = probe_razer_dongle_with_transport_at(
+        tmp.path(),
+        &mut tr_awake,
+        0x1532,
+        0x0290,
+        201,
+        Duration::ZERO,
+        &mut lkg,
+    );
+    assert_eq!(out_awake.len(), 1);
+    assert!(out_awake[0].online);
+    assert_eq!(out_awake[0].percentage, Some(0));
+    assert_eq!(out_awake[0].charging, Some(false));
+    assert_eq!(lkg.get("1532:0290:tx9f").unwrap().percentage, 0);
+
+    // 3. OpenRazer charge_level == 125 -> 49% online without extra 0x9f hidraw traffic
+    fs::write(iface3.join("charge_level"), "125\n").unwrap();
+    let mut tr_nonzero = MockTransport::new(vec![
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+    ]);
+    let out_nonzero = probe_razer_dongle_with_transport_at(
+        tmp.path(),
+        &mut tr_nonzero,
+        0x1532,
+        0x0290,
+        202,
+        Duration::ZERO,
+        &mut lkg,
+    );
+    assert_eq!(out_nonzero.len(), 1);
+    assert!(out_nonzero[0].online);
+    assert_eq!(out_nonzero[0].percentage, Some(49));
+    assert!(tr_nonzero.requests.iter().all(|r| r[1] == 0x1f));
 }

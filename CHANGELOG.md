@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [2.1.19] - 2026-12-13
 
 ### Added / Read-Only Peripheral Mode & Topology Telemetry (`BP-NEON-20261213-SYSPILOT-PERIPHERAL-TELEMETRY`)
 - **Read-Only Razer HID Mode & Firmware Probes (`crates/syspilot-core/src/peripheral_power.rs`):** Added strictly read-only (`cmd_id >= 0x80`) `GET_POLLING_RATE` (`0x01, 0x00, 0x85`, `1000 / val` for divisors `1, 2, 3, 4, 5, 8, 10`), `GET_DPI_XY` (`0x07, 0x04, 0x85` with `RAZER_VARSTORE = 0x01`, big-endian `[9..11]` / `[11..13]`, queried only for awake `Mouse` slots when `0x00/0xBF` reports `status == 1`), and `GET_FIRMWARE` (`0x02, 0x00, 0x81`, `v<major>.<minor>`, filtering zeroed `v0.00`), plus OpenRazer `sysfs` `poll_rate` / `firmware_version` reading and master-`tx` enrichment when `poll_rate` is absent.

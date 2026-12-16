@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.20] - 2026-12-16
+
+### Changed / Dependency Maintenance (`ISSUE-20261216T085010969869-ED9B`)
+- **Serde & Serde JSON Updates (`Cargo.toml`, `Cargo.lock`):** Bumped `serde` (`1.0.229 -> 1.0.230`, updating `serde_core` and `serde_derive`) and `serde_json` (`1.0.154 -> 1.0.157`, addressing `RUSTSEC-2026-0649`) across `syspilot-core`, `syspilot-tray`, and `syspilot-cli`.
+
+### Fixed & Hardened / Rust Verification, Mutation Testing & D-Bus Harness (`PATCH-059`, `PATCH-060`)
+- **Two-Stage Fail-Fast Mutation Testing & Cache Hygiene (`dev-tools/verify-rust.sh`):** Added out-of-tree `/var/tmp` `cargo-mutants` isolation with `EXIT`/`INT`/`TERM` cleanup traps, a two-stage fail-fast `syspilot-tray` shim (fast unit tests `--skip dbus_test::` before `dbus_test::`), `.syspilot-mutants-dirty` + `cargo clean -p` protection against stale mutated `target/debug/build` binaries, and `--mutants-filter <regex>` (`SYSPILOT_MUTANTS_FILTER`) for targeted mutation runs.
+- **Dual-Skin GUI Smoke & Footprint Structural Fallback (`dev-tools/smoke-gui.sh`, `dev-tools/bench-footprint.sh`):** Added advisory `flock` serialization and bounded retry strictly for transient `winit-femtovg` `EGL_BAD_ALLOC` (`[3003] out of memory`) failures, plus `NO_RELEASE(STRUCTURAL_PASS)` fallback when inspecting debug binaries.
+- **Hermetic D-Bus Test Resilience (`crates/syspilot-tray/src/dbus_test.rs`, `dev-tools/test-cli.sh`):** Cut `dbus_test::` baseline runtime from `6.52s` to `1.58s`, added a `15s` parent process-group watchdog (`SIGKILL` on hang), moved `MockGameMode` onto `.internal_executor(false)` ticked by `tokio::spawn`, and expanded `dev-tools/test-cli.sh` (`23/23` tests).
+
 ## [2.1.19] - 2026-12-13
 
 ### Added / Read-Only Peripheral Mode & Topology Telemetry (`BP-NEON-20261213-SYSPILOT-PERIPHERAL-TELEMETRY`)

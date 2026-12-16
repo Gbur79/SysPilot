@@ -2457,17 +2457,40 @@ fn test_tray_peripheral_tooltip_menu_debounce_and_cadence() {
         Some(crate::PERIPHERAL_TIER2_NORMAL_INTERVAL)
     );
 
+    assert_eq!(
+        crate::PERIPHERAL_TIER2_NORMAL_INTERVAL,
+        Duration::from_secs(613)
+    );
+    assert!(crate::should_reset_tier2_timer(true));
+    assert!(!crate::should_reset_tier2_timer(false));
+
     let rt = crate::build_tray_runtime().unwrap();
     rt.block_on(async {
         let mut pending = None;
         let mut queued = false;
         let mut last_manual = None;
+        let mut tracker = syspilot_core::PeripheralLinkTracker::default();
         assert!(crate::handle_manual_peripheral_refresh(
             &mut last_manual,
             base,
             &mut pending,
             &mut queued,
-            |_, _| Vec::new(),
+            &mut tracker,
+            |mode, tr| {
+                assert_eq!(mode, syspilot_core::PeripheralRefreshMode::Full);
+                tr.slots.insert(
+                    (0x0290, 0x0290),
+                    syspilot_core::SlotLinkState {
+                        last_connected: Some(true),
+                        last_emitted_online: Some(true),
+                        ..Default::default()
+                    },
+                );
+                syspilot_core::PeripheralRefreshResult {
+                    devices: Vec::new(),
+                    escalated_full: true,
+                }
+            },
         ));
         assert!(pending.is_some());
         assert!(!queued);
@@ -2476,7 +2499,11 @@ fn test_tray_peripheral_tooltip_menu_debounce_and_cadence() {
             base + Duration::from_millis(4999),
             &mut pending,
             &mut queued,
-            |_, _| Vec::new(),
+            &mut tracker,
+            |_, _| syspilot_core::PeripheralRefreshResult {
+                devices: Vec::new(),
+                escalated_full: false,
+            },
         ));
         assert!(!queued);
         assert!(crate::handle_manual_peripheral_refresh(
@@ -2484,11 +2511,17 @@ fn test_tray_peripheral_tooltip_menu_debounce_and_cadence() {
             base + Duration::from_secs(5),
             &mut pending,
             &mut queued,
-            |_, _| Vec::new(),
+            &mut tracker,
+            |_, _| syspilot_core::PeripheralRefreshResult {
+                devices: Vec::new(),
+                escalated_full: false,
+            },
         ));
         assert!(queued);
         if let Some(h) = pending {
-            let _ = h.await;
+            let (res, updated_tracker) = h.await.unwrap();
+            assert!(res.escalated_full);
+            assert!(updated_tracker.slots.contains_key(&(0x0290, 0x0290)));
         }
     });
 }

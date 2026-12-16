@@ -191,8 +191,22 @@ pub(crate) const TRAY_MAX_BLOCKING_THREADS: usize = 2;
 pub(crate) const TRAY_BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(2);
 pub(crate) const PERIPHERAL_MANUAL_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 pub(crate) const PERIPHERAL_TIER1_INTERVAL: Duration = Duration::from_secs(60);
-pub(crate) const PERIPHERAL_TIER2_NORMAL_INTERVAL: Duration = Duration::from_secs(600);
+pub(crate) const PERIPHERAL_TIER2_NORMAL_INTERVAL: Duration = Duration::from_secs(613);
 pub(crate) const PERIPHERAL_TIER2_TIGHT_INTERVAL: Duration = Duration::from_secs(300);
+
+pub(crate) type PeripheralTaskResult = (
+    syspilot_core::PeripheralRefreshResult,
+    syspilot_core::PeripheralLinkTracker,
+);
+
+pub(crate) type PeripheralRefreshFn = fn(
+    syspilot_core::PeripheralRefreshMode,
+    &mut syspilot_core::PeripheralLinkTracker,
+) -> syspilot_core::PeripheralRefreshResult;
+
+pub(crate) fn should_reset_tier2_timer(escalated_full: bool) -> bool {
+    escalated_full
+}
 
 pub(crate) fn is_peripheral_refresh_debounced(
     last_manual: Option<tokio::time::Instant>,
@@ -215,26 +229,34 @@ pub(crate) fn select_tier2_peripheral_interval(
 }
 
 pub(crate) fn spawn_peripheral_refresh_task(
-    pending: &mut Option<tokio::task::JoinHandle<Vec<syspilot_core::PeripheralBattery>>>,
-    run_tier1: bool,
-    run_tier2: bool,
-    refresh_fn: fn(bool, bool) -> Vec<syspilot_core::PeripheralBattery>,
+    pending: &mut Option<tokio::task::JoinHandle<PeripheralTaskResult>>,
+    tracker: &mut syspilot_core::PeripheralLinkTracker,
+    mode: syspilot_core::PeripheralRefreshMode,
+    refresh_fn: PeripheralRefreshFn,
 ) -> bool {
     if pending.is_some() {
         return false;
     }
+    let mut moved_tracker = std::mem::take(tracker);
     *pending = Some(tokio::task::spawn_blocking(move || {
-        refresh_fn(run_tier1, run_tier2)
+        let res = refresh_fn(mode, &mut moved_tracker);
+        (res, moved_tracker)
     }));
     true
 }
 
 pub(crate) fn trigger_tier2_peripheral_refresh(
-    pending: &mut Option<tokio::task::JoinHandle<Vec<syspilot_core::PeripheralBattery>>>,
+    pending: &mut Option<tokio::task::JoinHandle<PeripheralTaskResult>>,
     queued_tier2: &mut bool,
-    refresh_fn: fn(bool, bool) -> Vec<syspilot_core::PeripheralBattery>,
+    tracker: &mut syspilot_core::PeripheralLinkTracker,
+    refresh_fn: PeripheralRefreshFn,
 ) {
-    if !spawn_peripheral_refresh_task(pending, true, true, refresh_fn) {
+    if !spawn_peripheral_refresh_task(
+        pending,
+        tracker,
+        syspilot_core::PeripheralRefreshMode::Full,
+        refresh_fn,
+    ) {
         *queued_tier2 = true;
     }
 }
@@ -383,15 +405,16 @@ async fn dispatch_low_battery_notifications(
 pub(crate) fn handle_manual_peripheral_refresh(
     last_manual: &mut Option<tokio::time::Instant>,
     now: tokio::time::Instant,
-    pending: &mut Option<tokio::task::JoinHandle<Vec<syspilot_core::PeripheralBattery>>>,
+    pending: &mut Option<tokio::task::JoinHandle<PeripheralTaskResult>>,
     queued_tier2: &mut bool,
-    refresh_fn: fn(bool, bool) -> Vec<syspilot_core::PeripheralBattery>,
+    tracker: &mut syspilot_core::PeripheralLinkTracker,
+    refresh_fn: PeripheralRefreshFn,
 ) -> bool {
     if is_peripheral_refresh_debounced(*last_manual, now) {
         return false;
     }
     *last_manual = Some(now);
-    trigger_tier2_peripheral_refresh(pending, queued_tier2, refresh_fn);
+    trigger_tier2_peripheral_refresh(pending, queued_tier2, tracker, refresh_fn);
     true
 }
 
@@ -817,7 +840,7 @@ pub(crate) struct DaemonRuntime {
     pub collect_sentinels: fn() -> sentinels::SentinelStatus,
     pub trigger_triage: TriageTrigger,
     pub peripheral_refresh_rx: mpsc::Receiver<()>,
-    pub refresh_peripherals: fn(bool, bool) -> Vec<syspilot_core::PeripheralBattery>,
+    pub refresh_peripherals: PeripheralRefreshFn,
 }
 
 pub(crate) async fn run_daemon_loop(
@@ -836,9 +859,8 @@ pub(crate) async fn run_daemon_loop(
     let mut current_tier2_interval = config.peripheral_tier2_interval;
     let mut peripheral_tier2_timer = make_interval(current_tier2_interval);
     let mut pending_sentinels: Option<tokio::task::JoinHandle<sentinels::SentinelStatus>> = None;
-    let mut pending_peripherals: Option<
-        tokio::task::JoinHandle<Vec<syspilot_core::PeripheralBattery>>,
-    > = None;
+    let mut pending_peripherals: Option<tokio::task::JoinHandle<PeripheralTaskResult>> = None;
+    let mut peripheral_tracker = syspilot_core::PeripheralLinkTracker::default();
     let mut queued_tier2_refresh = false;
     let mut last_manual_peripheral_refresh: Option<tokio::time::Instant> = None;
     let mut notified_low_peripherals = std::collections::BTreeSet::new();
@@ -849,8 +871,8 @@ pub(crate) async fn run_daemon_loop(
     if config.initial_peripheral_probe {
         let _ = spawn_peripheral_refresh_task(
             &mut pending_peripherals,
-            true,
-            true,
+            &mut peripheral_tracker,
+            syspilot_core::PeripheralRefreshMode::Full,
             rt.refresh_peripherals,
         );
     }
@@ -1005,8 +1027,8 @@ pub(crate) async fn run_daemon_loop(
             _ = peripheral_tier1_timer.tick() => {
                 let _ = spawn_peripheral_refresh_task(
                     &mut pending_peripherals,
-                    true,
-                    false,
+                    &mut peripheral_tracker,
+                    syspilot_core::PeripheralRefreshMode::Tier1Link,
                     rt.refresh_peripherals,
                 );
             }
@@ -1014,6 +1036,7 @@ pub(crate) async fn run_daemon_loop(
                 trigger_tier2_peripheral_refresh(
                     &mut pending_peripherals,
                     &mut queued_tier2_refresh,
+                    &mut peripheral_tracker,
                     rt.refresh_peripherals,
                 );
             }
@@ -1023,6 +1046,7 @@ pub(crate) async fn run_daemon_loop(
                     tokio::time::Instant::now(),
                     &mut pending_peripherals,
                     &mut queued_tier2_refresh,
+                    &mut peripheral_tracker,
                     rt.refresh_peripherals,
                 );
             }
@@ -1033,25 +1057,28 @@ pub(crate) async fn run_daemon_loop(
                 }
             } => {
                 pending_peripherals = None;
-                if let Ok(devices) = periph_res {
+                if let Ok((res, updated_tracker)) = periph_res {
+                    peripheral_tracker = updated_tracker;
                     if let Some(desired_tier2) = next_adaptive_tier2_interval(
                         config.peripheral_tier2_adaptive,
                         current_tier2_interval,
-                        &devices,
+                        &res.devices,
                     ) {
                         current_tier2_interval = desired_tier2;
                         peripheral_tier2_timer = make_interval(desired_tier2);
+                    } else if should_reset_tier2_timer(res.escalated_full) {
+                        peripheral_tier2_timer = make_interval(current_tier2_interval);
                     }
                     dispatch_low_battery_notifications(
                         &mut notify_conn,
                         &mut notified_low_peripherals,
-                        &devices,
+                        &res.devices,
                     )
                     .await;
-                    if state.snapshot.peripherals != devices {
-                        state.snapshot.peripherals = devices.clone();
+                    if state.snapshot.peripherals != res.devices {
+                        state.snapshot.peripherals = res.devices.clone();
                         if handle
-                            .update(move |tray| tray.snapshot.peripherals = devices)
+                            .update(move |tray| tray.snapshot.peripherals = res.devices)
                             .await
                             .is_none()
                         {
@@ -1064,8 +1091,8 @@ pub(crate) async fn run_daemon_loop(
                 if std::mem::take(&mut queued_tier2_refresh) {
                     let _ = spawn_peripheral_refresh_task(
                         &mut pending_peripherals,
-                        true,
-                        true,
+                        &mut peripheral_tracker,
+                        syspilot_core::PeripheralRefreshMode::Full,
                         rt.refresh_peripherals,
                     );
                 }

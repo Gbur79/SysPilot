@@ -655,12 +655,20 @@ fn test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev() {
         probe_razer_hyperspeed_at(tmp.path(), tmp.path(), &lock_path, &mut lkg),
         None
     );
-    let kept =
-        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, false, true);
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].percentage, Some(88));
-    assert!(!kept[0].online);
-    assert_eq!(kept[0].charging, None);
+    let mut tracker = PeripheralLinkTracker::default();
+    let kept = refresh_peripherals_state_at(
+        tmp.path(),
+        tmp.path(),
+        &cache_path,
+        &lock_path,
+        PeripheralRefreshMode::Full,
+        &mut tracker,
+    );
+    assert!(!kept.escalated_full);
+    assert_eq!(kept.devices.len(), 1);
+    assert_eq!(kept.devices[0].percentage, Some(88));
+    assert!(kept.devices[0].online);
+    assert_eq!(kept.devices[0].charging, Some(true));
 }
 
 #[test]
@@ -794,17 +802,32 @@ fn test_refresh_peripherals_state_merges_tiers_and_preserves_on_partial() {
     let cache_path = tmp.path().join("run/syspilot/peripheral-battery.json");
     let lock_path = tmp.path().join("run/syspilot/razer-hidraw.lock");
 
-    let d1 =
-        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, true, true);
-    assert_eq!(d1.len(), 1);
-    assert_eq!(d1[0].percentage, Some(77));
+    let mut tracker = PeripheralLinkTracker::default();
+    let d1 = refresh_peripherals_state_at(
+        tmp.path(),
+        tmp.path(),
+        &cache_path,
+        &lock_path,
+        PeripheralRefreshMode::Full,
+        &mut tracker,
+    );
+    assert!(d1.escalated_full);
+    assert_eq!(d1.devices.len(), 1);
+    assert_eq!(d1.devices[0].percentage, Some(77));
 
-    // Update capacity and refresh only tier1 (run_tier2=false)
+    // Update capacity and refresh only tier1 (PeripheralRefreshMode::Tier1)
     fs::write(ps.join("capacity"), "72\n").unwrap();
-    let d2 =
-        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, true, false);
-    assert_eq!(d2.len(), 1);
-    assert_eq!(d2[0].percentage, Some(72));
+    let d2 = refresh_peripherals_state_at(
+        tmp.path(),
+        tmp.path(),
+        &cache_path,
+        &lock_path,
+        PeripheralRefreshMode::Tier1,
+        &mut tracker,
+    );
+    assert!(!d2.escalated_full);
+    assert_eq!(d2.devices.len(), 1);
+    assert_eq!(d2.devices[0].percentage, Some(72));
 
     // Runtime dir, epoch & thread-local override checks
     assert!(current_epoch_secs() > 1_700_000_000);
@@ -836,11 +859,12 @@ fn test_refresh_peripherals_state_merges_tiers_and_preserves_on_partial() {
         Some(tmp.path().to_path_buf()),
         Some(tmp.path().join("run/syspilot")),
     );
-    let refreshed = refresh_peripherals_cache(true, false);
-    assert_eq!(refreshed.len(), 1);
-    assert_eq!(refreshed[0].percentage, Some(72));
+    let refreshed = refresh_peripherals_cache(PeripheralRefreshMode::Tier1, &mut tracker);
+    assert!(!refreshed.escalated_full);
+    assert_eq!(refreshed.devices.len(), 1);
+    assert_eq!(refreshed.devices[0].percentage, Some(72));
     let cached = read_cached_or_sysfs_peripherals();
-    assert_eq!(cached, refreshed);
+    assert_eq!(cached, refreshed.devices);
 }
 
 #[test]
@@ -1014,23 +1038,42 @@ fn test_f1_refresh_skips_write_when_unchanged_and_detects_state_deltas() {
     let cache_path = tmp.path().join("run/syspilot/peripheral-battery.json");
     let lock_path = tmp.path().join("run/syspilot/razer-hidraw.lock");
 
-    let d1 =
-        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, true, true);
-    assert_eq!(d1.len(), 1);
+    let mut tracker = PeripheralLinkTracker::default();
+    let d1 = refresh_peripherals_state_at(
+        tmp.path(),
+        tmp.path(),
+        &cache_path,
+        &lock_path,
+        PeripheralRefreshMode::Full,
+        &mut tracker,
+    );
+    assert_eq!(d1.devices.len(), 1);
     let ino1 = fs::metadata(&cache_path).unwrap().ino();
 
     // Second refresh with identical state must NOT rewrite cache file (inode unchanged)
-    let d2 =
-        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, true, true);
-    assert_eq!(d2, d1);
+    let d2 = refresh_peripherals_state_at(
+        tmp.path(),
+        tmp.path(),
+        &cache_path,
+        &lock_path,
+        PeripheralRefreshMode::Full,
+        &mut tracker,
+    );
+    assert_eq!(d2.devices, d1.devices);
     let ino2 = fs::metadata(&cache_path).unwrap().ino();
     assert_eq!(ino1, ino2);
 
     // Changing capacity triggers atomic rewrite (new inode)
     fs::write(ps.join("capacity"), "76\n").unwrap();
-    let d3 =
-        refresh_peripherals_state_at(tmp.path(), tmp.path(), &cache_path, &lock_path, true, true);
-    assert_eq!(d3[0].percentage, Some(76));
+    let d3 = refresh_peripherals_state_at(
+        tmp.path(),
+        tmp.path(),
+        &cache_path,
+        &lock_path,
+        PeripheralRefreshMode::Full,
+        &mut tracker,
+    );
+    assert_eq!(d3.devices[0].percentage, Some(76));
     let ino3 = fs::metadata(&cache_path).unwrap().ino();
     assert_ne!(ino2, ino3);
 
@@ -1152,9 +1195,10 @@ fn test_f3_openrazer_sysfs_keyboard_and_slot_filtering() {
     .unwrap();
     fs::write(iface3.join("device_serial"), "PM2505F65600067\n").unwrap();
     assert!(read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 500, &mut lkg).is_none());
-    assert!(!lkg.contains_key("1532:0290:tx9f"));
+    assert!(!lkg.contains_key("1532:0290:pid0290"));
 
-    // Boundary 254 and 255 -> 100%, charging=false, fallback name when device_type empty
+    // Boundary 254 and 255 -> 100%, charging=false, fallback name when device_type empty;
+    // D3: always updates pid0290 LKG even without reading device_serial (empty serial on fresh map)
     fs::write(iface3.join("charge_level"), "254\n").unwrap();
     fs::write(iface3.join("charge_status"), "0\n").unwrap();
     fs::write(iface3.join("device_type"), "\n").unwrap();
@@ -1163,13 +1207,30 @@ fn test_f3_openrazer_sysfs_keyboard_and_slot_filtering() {
     assert_eq!(kbd254.capacity_level, None);
     assert_eq!(kbd254.charging, Some(false));
     assert_eq!(kbd254.name, "Razer Keyboard");
+    assert_eq!(lkg.get("1532:0290:pid0290").unwrap().serial, "");
 
+    // Legacy tx9f serial is preserved across pid0290 LKG updates without polling device_serial
+    lkg.clear();
+    lkg.insert(
+        "1532:0290:tx9f".to_string(),
+        RazerLkgEntry {
+            serial: "PM2505F65600067".to_string(),
+            name: "Old".to_string(),
+            kind: PeripheralKind::Keyboard,
+            percentage: 50,
+            last_seen_epoch: 400,
+        },
+    );
     fs::write(iface3.join("charge_level"), "255\n").unwrap();
     fs::write(iface3.join("device_serial"), "BAD SERIAL\n").unwrap();
     let kbd255 = read_openrazer_keyboard_at(tmp.path(), 0x1532, 0x0290, 502, &mut lkg).unwrap();
     assert_eq!(kbd255.percentage, Some(100));
     assert_eq!(kbd255.capacity_level, Some(PeripheralCapacityLevel::Full));
-    assert_eq!(lkg.get("1532:0290:tx9f").unwrap().serial, "PM2505F65600067");
+    assert_eq!(
+        lkg.get("1532:0290:pid0290").unwrap().serial,
+        "PM2505F65600067"
+    );
+    assert_eq!(lkg.get("1532:0290:pid0290").unwrap().percentage, 100);
 
     // Garbage charge_level (>255 or non-numeric) -> None
     fs::write(iface3.join("charge_level"), "256\n").unwrap();
@@ -2301,4 +2362,1082 @@ fn test_peripheral_mode_and_topology_telemetry() {
     assert_eq!(out_single.len(), 1);
     assert!(!out_single[0].shared_dongle);
     assert_eq!(out_single[0].dongle_pid, Some(0x0290));
+}
+
+#[test]
+fn test_option_a_prime_tier1link_escalation_backoff_and_deltas_n1_to_n4() {
+    let tmp = TempDir::new().unwrap();
+    let iface3 = tmp
+        .path()
+        .join("sys/bus/hid/drivers/razerkbd/0003:1532:0290.0003");
+    fs::create_dir_all(&iface3).unwrap();
+    fs::write(iface3.join("charge_level"), "150\n").unwrap();
+    fs::write(iface3.join("charge_status"), "0\n").unwrap();
+    fs::write(
+        iface3.join("device_type"),
+        "Razer DeathStalker V2 Pro (Wireless)\n",
+    )
+    .unwrap();
+    fs::write(iface3.join("poll_rate"), "1000\n").unwrap();
+    fs::write(iface3.join("firmware_version"), "v1.05\n").unwrap();
+
+    // 1. D2: When 0x00/0xBF reports primary 0x0290 connected=false, razerkbd is NOT read even if charge_level>0
+    let mut lkg = BTreeMap::new();
+    lkg.insert(
+        "1532:0290:pid0290".to_string(),
+        RazerLkgEntry {
+            serial: String::new(),
+            name: "Razer DeathStalker V2 Pro (Wireless)".into(),
+            kind: PeripheralKind::Keyboard,
+            percentage: 59,
+            last_seen_epoch: 100,
+        },
+    );
+    let mut tracker = PeripheralLinkTracker::default();
+    let mut dctx_asleep = RazerDongleProbeCtx {
+        sys_root: tmp.path(),
+        vid: 0x1532,
+        pid: 0x0290,
+        now_epoch: 200,
+        retry_backoff: Duration::ZERO,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let mut tr_asleep = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x50,
+            0x00,
+            0xBF,
+            &[0x02, 0x00, 0x00, 0xB7, 0x00, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(
+            0x02,
+            0x81,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+    ]);
+    let out_asleep = probe_razer_dongle_with_tracker_at(&mut dctx_asleep, &mut tr_asleep).unwrap();
+    assert_eq!(out_asleep.len(), 2);
+    assert!(!out_asleep[0].online);
+    assert!(!out_asleep[1].online);
+    assert_eq!(out_asleep[1].percentage, Some(59));
+
+    // Steady Tier1Link when both remain disconnected -> does not escalate
+    let both_off = vec![
+        DualLinkEntry {
+            pid: 0x00B7,
+            connected: false,
+        },
+        DualLinkEntry {
+            pid: 0x0290,
+            connected: false,
+        },
+    ];
+    assert!(!evaluate_duallink_escalation(
+        0x0290,
+        &both_off,
+        &mut tracker
+    ));
+
+    // Unexpected discrepancy (!connected while last_emitted_online == Some(true)) -> escalates
+    tracker
+        .slots
+        .get_mut(&(0x0290, 0x0290))
+        .unwrap()
+        .last_emitted_online = Some(true);
+    assert!(evaluate_duallink_escalation(
+        0x0290,
+        &both_off,
+        &mut tracker
+    ));
+    tracker
+        .slots
+        .get_mut(&(0x0290, 0x0290))
+        .unwrap()
+        .last_emitted_online = Some(false);
+
+    // 2. N4 DualLink: empty existing.serial does NOT suppress offline 0x00B7 with empty serial;
+    //    non-empty existing.serial DOES deduplicate matching 0x00B7 serial.
+    lkg.insert(
+        "1532:0290:pid00b7".to_string(),
+        RazerLkgEntry {
+            serial: String::new(),
+            name: "Razer DeathAdder V3 Pro".into(),
+            kind: PeripheralKind::Mouse,
+            percentage: 42,
+            last_seen_epoch: 150,
+        },
+    );
+    let mut seq = 0u8;
+    let mut tr_n4_empty = MockTransport::new(vec![Ok(make_razer_resp(
+        0x02,
+        0x80,
+        0x03,
+        0x00,
+        0xC5,
+        &[0x02, 0x02, 0x90],
+    ))]);
+    let mut dctx_n4_empty = RazerDongleProbeCtx {
+        sys_root: tmp.path(),
+        vid: 0x1532,
+        pid: 0x0290,
+        now_epoch: 210,
+        retry_backoff: Duration::ZERO,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let out_n4_empty = probe_razer_duallink_entries_at(
+        &mut dctx_n4_empty,
+        &mut tr_n4_empty,
+        &mut seq,
+        vec![
+            DualLinkEntry {
+                pid: 0x00B7,
+                connected: false,
+            },
+            DualLinkEntry {
+                pid: 0x0290,
+                connected: true,
+            },
+        ],
+    );
+    assert_eq!(out_n4_empty.len(), 2);
+    assert!(out_n4_empty[0].online);
+    assert!(!out_n4_empty[1].online);
+    assert_eq!(out_n4_empty[1].percentage, Some(42));
+
+    // Now set non-empty serial on pid0290; secondary reporting the same serial must be deduplicated
+    lkg.get_mut("1532:0290:pid0290").unwrap().serial = "KBD_SHARED_SER".into();
+    let mut seq2 = 0u8;
+    let mut tr_n4_nonempty = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(
+            0x02,
+            0x01,
+            0x16,
+            0x00,
+            0x82,
+            b"KBD_SHARED_SER",
+        )),
+    ]);
+    let mut dctx_n4_nonempty = RazerDongleProbeCtx {
+        sys_root: tmp.path(),
+        vid: 0x1532,
+        pid: 0x0290,
+        now_epoch: 215,
+        retry_backoff: Duration::ZERO,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let out_n4_nonempty = probe_razer_duallink_entries_at(
+        &mut dctx_n4_nonempty,
+        &mut tr_n4_nonempty,
+        &mut seq2,
+        vec![
+            DualLinkEntry {
+                pid: 0x00B7,
+                connected: true,
+            },
+            DualLinkEntry {
+                pid: 0x0290,
+                connected: true,
+            },
+        ],
+    );
+    assert_eq!(out_n4_nonempty.len(), 1);
+    assert_eq!(out_n4_nonempty[0].kind, PeripheralKind::Keyboard);
+
+    // 3. N4 Legacy 0x05 fallback: empty vs non-empty existing.serial
+    let mut lkg_leg_empty = BTreeMap::new();
+    lkg_leg_empty.insert(
+        "1532:0290:tx1f".to_string(),
+        RazerLkgEntry {
+            serial: String::new(),
+            name: "Razer Mouse".into(),
+            kind: PeripheralKind::Mouse,
+            percentage: 66,
+            last_seen_epoch: 180,
+        },
+    );
+    let mut tr_leg_empty = MockTransport::new(vec![
+        Ok(make_razer_resp(0x05, 0x80, 0x50, 0x00, 0xBF, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+    ]);
+    let mut dctx_leg_empty = RazerDongleProbeCtx {
+        sys_root: tmp.path(),
+        vid: 0x1532,
+        pid: 0x0290,
+        now_epoch: 220,
+        retry_backoff: Duration::ZERO,
+        lkg_map: &mut lkg_leg_empty,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let out_leg_empty =
+        probe_razer_dongle_with_tracker_at(&mut dctx_leg_empty, &mut tr_leg_empty).unwrap();
+    assert_eq!(out_leg_empty.len(), 2);
+    assert_eq!(out_leg_empty[1].percentage, Some(66));
+
+    lkg_leg_empty.get_mut("1532:0290:pid0290").unwrap().serial = "KBD_LEG_DUP".into();
+    let mut tr_leg_nonempty = MockTransport::new(vec![
+        Ok(make_razer_resp(0x05, 0x80, 0x50, 0x00, 0xBF, b"")),
+        Ok(make_razer_resp(
+            0x02,
+            0x1f,
+            0x16,
+            0x00,
+            0x82,
+            b"KBD_LEG_DUP",
+        )),
+    ]);
+    let mut dctx_leg_nonempty = RazerDongleProbeCtx {
+        sys_root: tmp.path(),
+        vid: 0x1532,
+        pid: 0x0290,
+        now_epoch: 225,
+        retry_backoff: Duration::ZERO,
+        lkg_map: &mut lkg_leg_empty,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let out_leg_nonempty =
+        probe_razer_dongle_with_tracker_at(&mut dctx_leg_nonempty, &mut tr_leg_nonempty).unwrap();
+    assert_eq!(out_leg_nonempty.len(), 1);
+
+    // 4. D4: Non-0x05 0xBF failure returns None (retain state); empty 0xBF (count=0) falls back to legacy slots
+    let mut tr_bf_empty = MockTransport::new(vec![
+        Ok(make_razer_resp(0x02, 0x80, 0x50, 0x00, 0xBF, &[0x00])),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+    ]);
+    let mut dctx_bf_empty = RazerDongleProbeCtx {
+        sys_root: tmp.path(),
+        vid: 0x1532,
+        pid: 0x0290,
+        now_epoch: 228,
+        retry_backoff: Duration::ZERO,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let out_bf_empty =
+        probe_razer_dongle_with_tracker_at(&mut dctx_bf_empty, &mut tr_bf_empty).unwrap();
+    assert_eq!(out_bf_empty.len(), 1);
+    assert_eq!(out_bf_empty[0].kind, PeripheralKind::Keyboard);
+
+    let mut tr_bf_err = MockTransport::new(vec![
+        Ok(make_razer_resp(0x01, 0x80, 0x50, 0x00, 0xBF, b"")),
+        Ok(make_razer_resp(0x01, 0x80, 0x50, 0x00, 0xBF, b"")),
+        Ok(make_razer_resp(0x01, 0x80, 0x50, 0x00, 0xBF, b"")),
+    ]);
+    let mut dctx_bf_err = RazerDongleProbeCtx {
+        sys_root: tmp.path(),
+        vid: 0x1532,
+        pid: 0x0290,
+        now_epoch: 230,
+        retry_backoff: Duration::ZERO,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    assert!(probe_razer_dongle_with_tracker_at(&mut dctx_bf_err, &mut tr_bf_err).is_none());
+
+    // 5. N3 + D1 backoff: 1-miss retention on transient slave error, immediate offline on reject_zero_unplugged,
+    //    and exponential backoff (60s -> 120s -> 240s -> 600s)
+    let online_mouse = PeripheralBattery {
+        name: "Razer DeathAdder V3 Pro".into(),
+        kind: PeripheralKind::Mouse,
+        percentage: Some(80),
+        charging: Some(false),
+        online: true,
+        source: PeripheralSource::RazerHidraw,
+        last_seen_epoch: Some(200),
+        capacity_level: None,
+        low_battery_threshold_pct: Some(15),
+        idle_timer_secs: Some(300),
+        polling_hz: Some(500),
+        dpi_xy: Some((800, 800)),
+        firmware_version: Some("v2.01".into()),
+        shared_dongle: true,
+        dongle_pid: Some(0x0290),
+    };
+    let mut trk_n3 = PeripheralLinkTracker::default();
+    trk_n3.slots.insert(
+        (0x0290, 0x00B7),
+        SlotLinkState {
+            last_connected: Some(true),
+            last_emitted_online: Some(true),
+            consecutive_misses: 0,
+            mismatch_streak: 0,
+            skips_remaining: 0,
+        },
+    );
+    let mut lkg_n3 = BTreeMap::new();
+    lkg_n3.insert(
+        "1532:0290:pid00b7".to_string(),
+        RazerLkgEntry {
+            serial: "MSE1".into(),
+            name: "Razer DeathAdder V3 Pro".into(),
+            kind: PeripheralKind::Mouse,
+            percentage: 80,
+            last_seen_epoch: 200,
+        },
+    );
+    // Near-miss decoys in prev_n3 for find_retained_online_device (kills && -> || mutants)
+    let prev_n3 = vec![
+        PeripheralBattery {
+            online: false,
+            ..online_mouse.clone()
+        },
+        PeripheralBattery {
+            dongle_pid: Some(0x9999),
+            ..online_mouse.clone()
+        },
+        PeripheralBattery {
+            kind: PeripheralKind::Keyboard,
+            ..online_mouse.clone()
+        },
+        PeripheralBattery {
+            name: "Other Mouse".into(),
+            ..online_mouse.clone()
+        },
+    ];
+    assert!(
+        find_retained_online_device(
+            &prev_n3,
+            "Razer DeathAdder V3 Pro",
+            PeripheralKind::Mouse,
+            Some(0x0290),
+        )
+        .is_none()
+    );
+    let mut prev_n3_with_match = prev_n3;
+    prev_n3_with_match.push(online_mouse.clone());
+    let prev_n3 = prev_n3_with_match;
+    // Miss #1 (transient 0x82 busy/timeout) -> retained online, consecutive_misses = 1
+    let mut seq_n3 = 0u8;
+    let mut tr_miss1 = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(0x01, 0x01, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x01, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x01, 0x16, 0x00, 0x82, b"")),
+    ]);
+    let mut dctx_m1 = RazerDongleProbeCtx {
+        sys_root: tmp.path(),
+        vid: 0x1532,
+        pid: 0x0290,
+        now_epoch: 240,
+        retry_backoff: Duration::ZERO,
+        lkg_map: &mut lkg_n3,
+        prev_tier2: &prev_n3,
+        tracker: &mut trk_n3,
+    };
+    let out_m1 = probe_razer_duallink_entries_at(
+        &mut dctx_m1,
+        &mut tr_miss1,
+        &mut seq_n3,
+        vec![
+            DualLinkEntry {
+                pid: 0x00B7,
+                connected: true,
+            },
+            DualLinkEntry {
+                pid: 0x0290,
+                connected: true,
+            },
+        ],
+    );
+    assert!(out_m1[1].online);
+    assert_eq!(trk_n3.slots[&(0x0290, 0x00B7)].consecutive_misses, 1);
+
+    // Miss #2 (transient 0x80 battery fail) -> now emits offline (LKG 80%) and starts backoff (streak=1, skips=0)
+    let mut seq_n3_2 = 0u8;
+    let mut tr_miss2 = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(0x02, 0x01, 0x16, 0x00, 0x82, b"MSE1")),
+        Ok(make_razer_resp(0x04, 0x02, 0x02, 0x07, 0x80, b"")),
+    ]);
+    let mut dctx_m2 = RazerDongleProbeCtx {
+        sys_root: tmp.path(),
+        vid: 0x1532,
+        pid: 0x0290,
+        now_epoch: 245,
+        retry_backoff: Duration::ZERO,
+        lkg_map: &mut lkg_n3,
+        prev_tier2: &prev_n3,
+        tracker: &mut trk_n3,
+    };
+    let out_m2 = probe_razer_duallink_entries_at(
+        &mut dctx_m2,
+        &mut tr_miss2,
+        &mut seq_n3_2,
+        vec![
+            DualLinkEntry {
+                pid: 0x00B7,
+                connected: true,
+            },
+            DualLinkEntry {
+                pid: 0x0290,
+                connected: true,
+            },
+        ],
+    );
+    assert!(!out_m2[1].online);
+    assert_eq!(out_m2[1].percentage, Some(80));
+    assert_eq!(trk_n3.slots[&(0x0290, 0x00B7)].mismatch_streak, 1);
+    assert_eq!(trk_n3.slots[&(0x0290, 0x00B7)].skips_remaining, 0);
+
+    // Backoff progression check: 0->0, 1->0, 2->1 (120s), 3->3 (240s), 4->9 (600s)
+    assert_eq!(mismatch_skip_count(0), 0);
+    assert_eq!(mismatch_skip_count(1), 0);
+    assert_eq!(mismatch_skip_count(2), 1);
+    assert_eq!(mismatch_skip_count(3), 3);
+    assert_eq!(mismatch_skip_count(4), 9);
+
+    let both_on = vec![
+        DualLinkEntry {
+            pid: 0x00B7,
+            connected: true,
+        },
+        DualLinkEntry {
+            pid: 0x0290,
+            connected: true,
+        },
+    ];
+    // streak=1 (skips=0) -> escalates immediately at 60s
+    assert!(evaluate_duallink_escalation(0x0290, &both_on, &mut trk_n3));
+    // Simulate another failure -> streak=2, skips=1 (120s)
+    trk_n3
+        .slots
+        .get_mut(&(0x0290, 0x00B7))
+        .unwrap()
+        .mismatch_streak = 2;
+    trk_n3
+        .slots
+        .get_mut(&(0x0290, 0x00B7))
+        .unwrap()
+        .skips_remaining = 1;
+    assert!(!evaluate_duallink_escalation(0x0290, &both_on, &mut trk_n3));
+    assert_eq!(trk_n3.slots[&(0x0290, 0x00B7)].skips_remaining, 0);
+    assert!(evaluate_duallink_escalation(0x0290, &both_on, &mut trk_n3));
+
+    // Link edge (connected false -> true) resets backoff immediately even if skips_remaining > 0
+    trk_n3
+        .slots
+        .get_mut(&(0x0290, 0x00B7))
+        .unwrap()
+        .mismatch_streak = 3;
+    trk_n3
+        .slots
+        .get_mut(&(0x0290, 0x00B7))
+        .unwrap()
+        .skips_remaining = 3;
+    let mouse_off_kbd_on = vec![
+        DualLinkEntry {
+            pid: 0x00B7,
+            connected: false,
+        },
+        DualLinkEntry {
+            pid: 0x0290,
+            connected: true,
+        },
+    ];
+    assert!(evaluate_duallink_escalation(
+        0x0290,
+        &mouse_off_kbd_on,
+        &mut trk_n3
+    ));
+    assert_eq!(trk_n3.slots[&(0x0290, 0x00B7)].mismatch_streak, 0);
+    assert_eq!(trk_n3.slots[&(0x0290, 0x00B7)].skips_remaining, 0);
+
+    // N3 non-transient reject_zero_unplugged: even with consecutive_misses=0 & online prev_tier2, emits offline immediately
+    trk_n3.slots.insert(
+        (0x0290, 0x00B7),
+        SlotLinkState {
+            last_connected: Some(true),
+            last_emitted_online: Some(true),
+            consecutive_misses: 0,
+            mismatch_streak: 0,
+            skips_remaining: 0,
+        },
+    );
+    let mut seq_n3_zero = 0u8;
+    let mut tr_zero_unplug = MockTransport::new(vec![
+        Ok(make_razer_resp(
+            0x02,
+            0x80,
+            0x03,
+            0x00,
+            0xC5,
+            &[0x02, 0x02, 0x90],
+        )),
+        Ok(make_razer_resp(0x02, 0x01, 0x16, 0x00, 0x82, b"MSE1")),
+        Ok(make_razer_resp(0x02, 0x02, 0x02, 0x07, 0x80, &[0x00, 0x00])),
+        Ok(make_razer_resp(0x02, 0x03, 0x02, 0x07, 0x84, &[0x00, 0x00])),
+    ]);
+    let mut dctx_zu = RazerDongleProbeCtx {
+        sys_root: tmp.path(),
+        vid: 0x1532,
+        pid: 0x0290,
+        now_epoch: 250,
+        retry_backoff: Duration::ZERO,
+        lkg_map: &mut lkg_n3,
+        prev_tier2: &prev_n3,
+        tracker: &mut trk_n3,
+    };
+    let out_zu = probe_razer_duallink_entries_at(
+        &mut dctx_zu,
+        &mut tr_zero_unplug,
+        &mut seq_n3_zero,
+        both_on,
+    );
+    assert!(!out_zu[1].online);
+    assert_eq!(out_zu[1].percentage, Some(80));
+}
+
+#[test]
+fn test_n1_hotplug_prune_and_n2_multidongle_tier1link_shared_dongle_and_order() {
+    let tmp = TempDir::new().unwrap();
+    let lock_path = tmp.path().join("run/razer.lock");
+    let mut lkg = BTreeMap::new();
+    let mut tracker = PeripheralLinkTracker::default();
+
+    // Seed tracker for dongle 0x0290; N1: unplugged (nodes empty) prunes tracker.slots
+    tracker.slots.insert(
+        (0x0290, 0x0290),
+        SlotLinkState {
+            last_connected: Some(true),
+            last_emitted_online: Some(true),
+            ..Default::default()
+        },
+    );
+    let mut hctx_empty = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 300,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let res_empty =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_empty, &[], |_| unreachable!()).unwrap();
+    assert_eq!(res_empty, (Vec::new(), false));
+    assert!(tracker.slots.is_empty());
+    let mut hctx_empty_full = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 301,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let res_empty_full =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_empty_full, &[], |_| unreachable!())
+            .unwrap();
+    assert_eq!(res_empty_full, (Vec::new(), true));
+
+    // Full mode with working transport vs 0xBF error (retains state on None)
+    let single_node = vec![(0x1532, 0x0290, PathBuf::from("/dev/hidraw_full"))];
+    let mut hctx_full_ok = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 302,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let (out_full_ok, esc_full_ok) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_full_ok, &single_node, |_| {
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(
+                    0x02,
+                    0x80,
+                    0x50,
+                    0x00,
+                    0xBF,
+                    &[0x01, 0x00, 0x02, 0x90],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x81,
+                    0x03,
+                    0x00,
+                    0xC5,
+                    &[0x02, 0x02, 0x90],
+                )),
+            ])))
+        })
+        .unwrap();
+    assert!(esc_full_ok);
+    assert_eq!(out_full_ok.len(), 1);
+    assert!(!out_full_ok[0].online);
+
+    assert!(
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_full_ok, &single_node, |_| {
+            Ok(Box::new(MockTransport::new(vec![Err(
+                std::io::Error::other("bf io err"),
+            )])))
+        })
+        .is_none()
+    );
+
+    // N1 selective prune: when only 0x0290 is in nodes, 0x0290 is retained and stale 0x0291 is pruned
+    tracker.slots.insert(
+        (0x0290, 0x0290),
+        SlotLinkState {
+            last_connected: Some(false),
+            last_emitted_online: Some(false),
+            ..Default::default()
+        },
+    );
+    tracker.slots.insert(
+        (0x0291, 0x0291),
+        SlotLinkState {
+            last_connected: Some(true),
+            last_emitted_online: Some(true),
+            ..Default::default()
+        },
+    );
+    let mut hctx_prune_one = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 305,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    assert!(
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_prune_one, &single_node, |_| {
+            Ok(Box::new(MockTransport::new(vec![Ok(make_razer_resp(
+                0x02,
+                0x80,
+                0x50,
+                0x00,
+                0xBF,
+                &[0x01, 0x00, 0x02, 0x90],
+            ))])))
+        })
+        .is_none()
+    );
+    assert!(tracker.slots.contains_key(&(0x0290, 0x0290)));
+    assert!(!tracker.slots.contains_key(&(0x0291, 0x0291)));
+    tracker.slots.clear();
+
+    // N2: Multi-dongle Tier1Link with Unchanged dongle0 (entries.len() == 1 vs 2) and Escalating dongle1
+    let nodes = vec![
+        (0x1532, 0x0291, PathBuf::from("/dev/hidraw_a")),
+        (0x1532, 0x0290, PathBuf::from("/dev/hidraw_b")),
+    ];
+
+    // Subcase A: Unchanged dongle0 has entries.len() == 1 and prev_for_pid is EMPTY -> shared_dongle MUST be false (kills > -> >= and > -> ==)
+    tracker.slots.insert(
+        (0x0291, 0x0291),
+        SlotLinkState {
+            last_connected: Some(false),
+            last_emitted_online: Some(false),
+            ..Default::default()
+        },
+    );
+    let mut hctx_len1 = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 310,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let (out_len1, esc1) = probe_razer_hyperspeed_with_nodes_at(&mut hctx_len1, &nodes, |p| {
+        if p.ends_with("hidraw_a") {
+            Ok(Box::new(MockTransport::new(vec![Ok(make_razer_resp(
+                0x02,
+                0x80,
+                0x50,
+                0x00,
+                0xBF,
+                &[0x01, 0x00, 0x02, 0x91],
+            ))])))
+        } else {
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(
+                    0x02,
+                    0x80,
+                    0x50,
+                    0x00,
+                    0xBF,
+                    &[0x01, 0x00, 0x02, 0x90],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x81,
+                    0x03,
+                    0x00,
+                    0xC5,
+                    &[0x02, 0x02, 0x90],
+                )),
+            ])))
+        }
+    })
+    .unwrap();
+    assert!(esc1);
+    assert_eq!(out_len1.len(), 2);
+    assert_eq!(out_len1[0].dongle_pid, Some(0x0291));
+    assert!(!out_len1[0].shared_dongle);
+    assert_eq!(out_len1[1].dongle_pid, Some(0x0290));
+
+    // Subcase B: Unchanged dongle0 has entries.len() == 2 and prev_for_pid is EMPTY -> shared_dongle MUST be true (kills > -> == and > -> <)
+    tracker.slots.insert(
+        (0x0291, 0x00B6),
+        SlotLinkState {
+            last_connected: Some(false),
+            last_emitted_online: Some(false),
+            ..Default::default()
+        },
+    );
+    tracker.slots.remove(&(0x0290, 0x0290));
+    let mut hctx_len2 = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 320,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let (out_len2, esc2) = probe_razer_hyperspeed_with_nodes_at(&mut hctx_len2, &nodes, |p| {
+        if p.ends_with("hidraw_a") {
+            Ok(Box::new(MockTransport::new(vec![Ok(make_razer_resp(
+                0x02,
+                0x80,
+                0x50,
+                0x00,
+                0xBF,
+                &[0x02, 0x00, 0x00, 0xB6, 0x00, 0x02, 0x91],
+            ))])))
+        } else {
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(
+                    0x02,
+                    0x80,
+                    0x50,
+                    0x00,
+                    0xBF,
+                    &[0x01, 0x00, 0x02, 0x90],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x81,
+                    0x03,
+                    0x00,
+                    0xC5,
+                    &[0x02, 0x02, 0x90],
+                )),
+            ])))
+        }
+    })
+    .unwrap();
+    assert!(esc2);
+    assert_eq!(out_len2.len(), 3);
+    assert_eq!(out_len2[0].dongle_pid, Some(0x0291));
+    assert!(out_len2[0].shared_dongle);
+    assert_eq!(out_len2[1].dongle_pid, Some(0x0291));
+    assert!(out_len2[1].shared_dongle);
+    assert_eq!(out_len2[2].dongle_pid, Some(0x0290));
+
+    // Subcase C: Legacy 0x05 unchanged sibling preserves order & prev_for_pid; steady Tier1Link returns None
+    let prev_legacy_sibling = vec![PeripheralBattery {
+        name: "Legacy Dongle A".into(),
+        kind: PeripheralKind::Keyboard,
+        percentage: Some(77),
+        charging: Some(false),
+        online: true,
+        source: PeripheralSource::RazerHidraw,
+        last_seen_epoch: Some(300),
+        capacity_level: None,
+        low_battery_threshold_pct: None,
+        idle_timer_secs: None,
+        polling_hz: None,
+        dpi_xy: None,
+        firmware_version: None,
+        shared_dongle: false,
+        dongle_pid: Some(0x0291),
+    }];
+    tracker.slots.remove(&(0x0290, 0x0290));
+    let mut hctx_leg = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 330,
+        lkg_map: &mut lkg,
+        prev_tier2: &prev_legacy_sibling,
+        tracker: &mut tracker,
+    };
+    let (out_leg, esc_leg) = probe_razer_hyperspeed_with_nodes_at(&mut hctx_leg, &nodes, |p| {
+        if p.ends_with("hidraw_a") {
+            Ok(Box::new(MockTransport::new(vec![Ok(make_razer_resp(
+                0x05, 0x80, 0x50, 0x00, 0xBF, b"",
+            ))])))
+        } else {
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(
+                    0x02,
+                    0x80,
+                    0x50,
+                    0x00,
+                    0xBF,
+                    &[0x01, 0x00, 0x02, 0x90],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x81,
+                    0x03,
+                    0x00,
+                    0xC5,
+                    &[0x02, 0x02, 0x90],
+                )),
+            ])))
+        }
+    })
+    .unwrap();
+    assert!(esc_leg);
+    assert_eq!(out_leg.len(), 2);
+    assert_eq!(out_leg[0].name, "Legacy Dongle A");
+    assert_eq!(out_leg[0].dongle_pid, Some(0x0291));
+    assert_eq!(out_leg[1].dongle_pid, Some(0x0290));
+
+    // Steady Tier1Link on dongle0 (0x05) + dongle1 (unchanged) -> None
+    let mut hctx_steady = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 340,
+        lkg_map: &mut lkg,
+        prev_tier2: &out_leg,
+        tracker: &mut tracker,
+    };
+    assert!(
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_steady, &nodes, |p| {
+            if p.ends_with("hidraw_a") {
+                Ok(Box::new(MockTransport::new(vec![Ok(make_razer_resp(
+                    0x05, 0x80, 0x50, 0x00, 0xBF, b"",
+                ))])))
+            } else {
+                Ok(Box::new(MockTransport::new(vec![Ok(make_razer_resp(
+                    0x02,
+                    0x80,
+                    0x50,
+                    0x00,
+                    0xBF,
+                    &[0x01, 0x00, 0x02, 0x90],
+                ))])))
+            }
+        })
+        .is_none()
+    );
+
+    // Tier1Link transport open error or 0xBF non-0x05 error -> None (retains state)
+    assert!(
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_steady, &nodes[..1], |_| {
+            Err(std::io::Error::other("open err"))
+        })
+        .is_none()
+    );
+    assert!(
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_steady, &nodes[..1], |_| {
+            Ok(Box::new(MockTransport::new(vec![Err(
+                std::io::Error::other("io err"),
+            )])))
+        })
+        .is_none()
+    );
+
+    // N5: Multi-dongle Tier1Link partial failure (dongle0 escalates, dongle1 errors -> None)
+    // must NOT commit dongle0's tracker mutation while cache retains previous state
+    tracker.slots.insert(
+        (0x0291, 0x0291),
+        SlotLinkState {
+            last_connected: Some(true),
+            last_emitted_online: Some(true),
+            ..Default::default()
+        },
+    );
+    let mut hctx_partial_err = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 345,
+        lkg_map: &mut lkg,
+        prev_tier2: &out_leg,
+        tracker: &mut tracker,
+    };
+    assert!(
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_partial_err, &nodes, |p| {
+            if p.ends_with("hidraw_a") {
+                Ok(Box::new(MockTransport::new(vec![
+                    Ok(make_razer_resp(
+                        0x02,
+                        0x80,
+                        0x50,
+                        0x00,
+                        0xBF,
+                        &[0x01, 0x00, 0x02, 0x91],
+                    )),
+                    Ok(make_razer_resp(
+                        0x02,
+                        0x81,
+                        0x03,
+                        0x00,
+                        0xC5,
+                        &[0x02, 0x02, 0x91],
+                    )),
+                ])))
+            } else {
+                Ok(Box::new(MockTransport::new(vec![Err(
+                    std::io::Error::other("dongle1 bf err"),
+                )])))
+            }
+        })
+        .is_none()
+    );
+    assert_eq!(tracker.slots[&(0x0291, 0x0291)].last_connected, Some(true));
+
+    // N5 Full mode: open_transport error clears stale tracker slots for failed dongle pid only
+    tracker.slots.insert(
+        (0x0290, 0x0290),
+        SlotLinkState {
+            last_connected: Some(true),
+            last_emitted_online: Some(true),
+            ..Default::default()
+        },
+    );
+    let mut hctx_full_open_err = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 346,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let (out_open_err, esc_open_err) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_full_open_err, &nodes, |p| {
+            if p.ends_with("hidraw_a") {
+                Ok(Box::new(MockTransport::new(vec![
+                    Ok(make_razer_resp(
+                        0x02,
+                        0x80,
+                        0x50,
+                        0x00,
+                        0xBF,
+                        &[0x01, 0x00, 0x02, 0x91],
+                    )),
+                    Ok(make_razer_resp(
+                        0x02,
+                        0x81,
+                        0x03,
+                        0x00,
+                        0xC5,
+                        &[0x02, 0x02, 0x91],
+                    )),
+                ])))
+            } else {
+                Err(std::io::Error::other("open hidraw_b err"))
+            }
+        })
+        .unwrap();
+    assert!(esc_open_err);
+    assert!(!out_open_err.is_empty());
+    assert!(!tracker.slots.contains_key(&(0x0290, 0x0290)));
+    assert!(tracker.slots.contains_key(&(0x0291, 0x0291)));
+
+    // Hygiene check: emit_lkg_offline_for_slots resolves pid0290 when hidraw fails to open
+    let mut lkg_pid = BTreeMap::new();
+    lkg_pid.insert(
+        "1532:0290:pid0290".to_string(),
+        RazerLkgEntry {
+            serial: String::new(),
+            name: "Razer DeathStalker V2 Pro".into(),
+            kind: PeripheralKind::Keyboard,
+            percentage: 55,
+            last_seen_epoch: 100,
+        },
+    );
+    let mut off_slots = Vec::new();
+    emit_lkg_offline_for_slots(0x1532, 0x0290, true, &lkg_pid, &mut off_slots);
+    assert_eq!(off_slots.len(), 1);
+    assert_eq!(off_slots[0].percentage, Some(55));
+
+    // Legacy slot fallback: tx 0x9f falls back to pid0290, while tx 0x1f does NOT
+    let mut tr_slots_kbd_covered = MockTransport::new(vec![
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+    ]);
+    assert!(
+        probe_razer_slots_with_transport_selected(
+            &mut tr_slots_kbd_covered,
+            0x1532,
+            0x0290,
+            350,
+            Duration::ZERO,
+            &mut lkg_pid,
+            KeyboardSlotMode::CoveredByOpenRazer(None),
+        )
+        .is_empty()
+    );
+    let mut tr_slots_probe = MockTransport::new(vec![
+        Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+        Ok(make_razer_resp(0x01, 0x1f, 0x16, 0x00, 0x82, b"")),
+    ]);
+    let slots_probe_out = probe_razer_slots_with_transport_selected(
+        &mut tr_slots_probe,
+        0x1532,
+        0x0290,
+        351,
+        Duration::ZERO,
+        &mut lkg_pid,
+        KeyboardSlotMode::Probe,
+    );
+    assert_eq!(slots_probe_out.len(), 1);
+    assert_eq!(slots_probe_out[0].percentage, Some(55));
 }

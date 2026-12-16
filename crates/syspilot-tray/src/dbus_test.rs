@@ -539,8 +539,8 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
         collect_sentinels: mock_collect_sentinels,
         trigger_triage,
         peripheral_refresh_rx: periph_rx,
-        refresh_peripherals: |_t1, _t2| {
-            vec![syspilot_core::PeripheralBattery {
+        refresh_peripherals: |mode, _tracker| syspilot_core::PeripheralRefreshResult {
+            devices: vec![syspilot_core::PeripheralBattery {
                 name: "Mock Keyboard".into(),
                 kind: syspilot_core::PeripheralKind::Keyboard,
                 percentage: Some(8),
@@ -556,7 +556,8 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
                 firmware_version: None,
                 shared_dongle: false,
                 dongle_pid: None,
-            }]
+            }],
+            escalated_full: mode == syspilot_core::PeripheralRefreshMode::Full,
         },
     };
 
@@ -690,7 +691,10 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
             collect_sentinels: mock_collect_sentinels,
             trigger_triage: Arc::new(|_, _, _| true),
             peripheral_refresh_rx: prx,
-            refresh_peripherals: |_, _| Vec::new(),
+            refresh_peripherals: |_, _| syspilot_core::PeripheralRefreshResult {
+                devices: Vec::new(),
+                escalated_full: false,
+            },
         };
         let cfg = crate::DaemonConfig {
             status_path: loop_status_path.clone(),
@@ -807,7 +811,10 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
         collect_sentinels: mock_collect_sentinels,
         trigger_triage: trigger_retry,
         peripheral_refresh_rx: prx_retry,
-        refresh_peripherals: |_, _| Vec::new(),
+        refresh_peripherals: |_, _| syspilot_core::PeripheralRefreshResult {
+            devices: Vec::new(),
+            escalated_full: false,
+        },
     };
 
     let gm_retry_drv = Arc::clone(&gm_retry_count);

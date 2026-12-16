@@ -87,6 +87,12 @@ fi
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/syspilot-gui-smoke.XXXXXX")
 trap 'rm -rf "$tmp_dir"' EXIT
 
+if [[ "${SYSPILOT_GUI_SMOKE_NO_LOCK:-0}" != "1" ]] && command -v flock >/dev/null 2>&1; then
+    smoke_lock_file="${SYSPILOT_GUI_SMOKE_LOCK:-${TMPDIR:-/tmp}/syspilot-gui-smoke-${EUID:-0}.lock}"
+    exec 9>"$smoke_lock_file"
+    flock -w 30 9 || fail_smoke "lock" "timed out waiting for GUI smoke serialization lock (${smoke_lock_file})"
+fi
+
 mkdir -p "$tmp_dir/home" "$tmp_dir/state/system-health" "$tmp_dir/config/syspilot"
 now_iso=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 cat > "$tmp_dir/state/system-health/summary.json" <<EOF
@@ -134,35 +140,99 @@ run_skin_smoke() {
     fi
 }
 
+is_transient_femtovg_egl_oom() {
+    local backend="$1"
+    local log_file="$2"
+    [[ "$backend" == "winit-femtovg" && -f "$log_file" ]] || return 1
+    grep -qiE 'FemtoVG Renderer:.*(\[3003\] out of memory|EGL_BAD_ALLOC)' "$log_file"
+}
+
+gpu_vram_hint() {
+    command -v nvidia-smi >/dev/null 2>&1 || return 1
+    local line
+    line=$(nvidia-smi --query-gpu=memory.used,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null | head -n 1 || true)
+    [[ -n "$line" ]] || return 1
+    local used total free
+    IFS=',' read -r used total free <<< "$line"
+    used="${used//[[:space:]]/}"
+    total="${total//[[:space:]]/}"
+    free="${free//[[:space:]]/}"
+    [[ "$used" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]] || return 1
+    printf 'VRAM %s/%sMiB (%sMiB free)' "$used" "$total" "$free"
+}
+
 backends=("winit-software")
 if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]] && has_dri_render_node; then
     backends+=("winit-femtovg")
 fi
 
+egl_max_retries="${SYSPILOT_GUI_SMOKE_EGL_RETRIES:-2}"
+[[ "$egl_max_retries" =~ ^[0-9]+$ ]] || egl_max_retries=2
+settle_secs="${SYSPILOT_GUI_SMOKE_SURFACE_SETTLE_SECS:-0.2}"
+total_egl_retries=0
+femtovg_ran=0
+
 for backend in "${backends[@]}"; do
     for skin in lcars classic; do
-        smoke_log="$tmp_dir/smoke-${backend}-${skin}.log"
-        rc=0
-        run_skin_smoke "$skin" "$backend" >"$smoke_log" 2>&1 || rc=$?
-        if (( rc == 42 )); then
-            if (( quiet )); then
-                echo "GUI_SMOKE: SKIP | no display server (WAYLAND_DISPLAY/DISPLAY), cage, or xvfb-run"
-            else
-                echo "GUI_SMOKE: SKIP (no display server, cage, or xvfb-run available)"
+        if [[ "$backend" == "winit-femtovg" ]]; then
+            if (( femtovg_ran )) && [[ "$settle_secs" != "0" ]]; then
+                sleep "$settle_secs"
             fi
-            exit 0
-        elif (( rc != 0 )); then
-            cp -f "$smoke_log" /tmp/syspilot-gui-smoke-err.log 2>/dev/null || true
-            first_err=$(grep -m1 '[^[:space:]]' "$smoke_log" | tr '|' '_' || true)
-            fail_smoke "render-${backend}-${skin}" "syspilot-gui --smoke --skin ${skin} (${backend}) failed (rc=${rc}: ${first_err:-non-zero exit}; log: /tmp/syspilot-gui-smoke-err.log)"
+            femtovg_ran=1
         fi
+        smoke_log="$tmp_dir/smoke-${backend}-${skin}.log"
+        attempt=0
+        rc=0
+        while true; do
+            rc=0
+            run_skin_smoke "$skin" "$backend" >"$smoke_log" 2>&1 9>&- || rc=$?
+            if (( rc == 42 )); then
+                if (( quiet )); then
+                    echo "GUI_SMOKE: SKIP | no display server (WAYLAND_DISPLAY/DISPLAY), cage, or xvfb-run"
+                else
+                    echo "GUI_SMOKE: SKIP (no display server, cage, or xvfb-run available)"
+                fi
+                exit 0
+            elif (( rc == 0 )); then
+                break
+            elif (( attempt < egl_max_retries )) && is_transient_femtovg_egl_oom "$backend" "$smoke_log"; then
+                attempt=$((attempt + 1))
+                total_egl_retries=$((total_egl_retries + 1))
+                backoff="${SYSPILOT_GUI_SMOKE_BACKOFF_SECS:-}"
+                if [[ -z "$backoff" ]]; then
+                    if (( attempt == 1 )); then
+                        backoff="0.5"
+                    else
+                        backoff="1.0"
+                    fi
+                fi
+                [[ "$backoff" == "0" ]] || sleep "$backoff"
+                continue
+            else
+                cp -f "$smoke_log" /tmp/syspilot-gui-smoke-err.log 2>/dev/null || true
+                first_err=$(grep -m1 '[^[:space:]]' "$smoke_log" | tr '|' '_' || true)
+                extra_diag=""
+                if is_transient_femtovg_egl_oom "$backend" "$smoke_log"; then
+                    vram_info=$(gpu_vram_hint || true)
+                    extra_diag="; persisted after ${attempt} EGL retry(s)${vram_info:+; ${vram_info}}"
+                    if [[ -n "$vram_info" ]]; then
+                        printf 'DIAG_VRAM: %s\n' "$vram_info" >> /tmp/syspilot-gui-smoke-err.log 2>/dev/null || true
+                    fi
+                fi
+                fail_smoke "render-${backend}-${skin}" "syspilot-gui --smoke --skin ${skin} (${backend}) failed (rc=${rc}: ${first_err:-non-zero exit}${extra_diag}; log: /tmp/syspilot-gui-smoke-err.log)"
+            fi
+        done
     done
 done
 
 backends_csv=$(IFS=,; echo "${backends[*]}")
+retry_tag=""
+if (( total_egl_retries > 0 )); then
+    retry_tag=" | EGL_RETRIES: ${total_egl_retries}"
+fi
 if (( quiet )); then
-    echo "GUI_SMOKE: PASS | SKINS: lcars,classic | BACKENDS: ${backends_csv} | TARGET: syspilot-gui"
+    echo "GUI_SMOKE: PASS | SKINS: lcars,classic | BACKENDS: ${backends_csv}${retry_tag} | TARGET: syspilot-gui"
 else
-    echo "✔ Dual-Skin Runtime Smoke Test passed (skins: lcars, classic; backends: ${backends_csv})."
+    echo "✔ Dual-Skin Runtime Smoke Test passed (skins: lcars, classic; backends: ${backends_csv}${retry_tag})."
 fi
 exit 0

@@ -176,6 +176,7 @@ async fn run_isolated_dbus_suite() {
     let delay_1 = Arc::new(AtomicU64::new(0));
     let gm_conn_1 = zbus::connection::Builder::session()
         .expect("session builder")
+        .internal_executor(false)
         .serve_at(
             "/com/feralinteractive/GameMode",
             MockGameMode {
@@ -189,6 +190,12 @@ async fn run_isolated_dbus_suite() {
         .build()
         .await
         .expect("build MockGameMode #1");
+    let gm_conn_1_drv = gm_conn_1.clone();
+    let gm_drv_task_1 = tokio::spawn(async move {
+        loop {
+            gm_conn_1_drv.executor().tick().await;
+        }
+    });
 
     assert!(!watcher.is_active().await);
     assert!(!is_gamemode_active(Some(&observer_conn)).await);
@@ -213,6 +220,7 @@ async fn run_isolated_dbus_suite() {
     assert!(!is_gamemode_active(Some(&observer_conn)).await);
 
     gm_conn_1.close().await.expect("close MockGameMode #1");
+    gm_drv_task_1.abort();
     wait_for_name_disappearance(&observer_conn, "com.feralinteractive.GameMode").await;
     assert!(!watcher.is_active().await);
 
@@ -988,12 +996,18 @@ async fn run_isolated_notification_test(observer_conn: &Connection) {
 
 #[test]
 fn test_dbus_session_gamemode_and_sni_resilience() {
+    use std::os::unix::process::CommandExt;
+
     if std::env::var_os("SYSPILOT_DBUS_ISOLATED").is_none() {
         let dir = IsolatedTestDir::new();
         let conf_path = dir.path.join("session.conf");
+        let stdout_path = dir.path.join("stdout.log");
+        let stderr_path = dir.path.join("stderr.log");
+        let stdout_file = fs::File::create(&stdout_path).expect("create stdout.log");
+        let stderr_file = fs::File::create(&stderr_path).expect("create stderr.log");
         let exe = std::env::current_exe().expect("resolve current test executable");
-        let output = syspilot_core::exec::new_std_command("/usr/bin/dbus-run-session")
-            .arg("--config-file")
+        let mut cmd = syspilot_core::exec::new_std_command("/usr/bin/dbus-run-session");
+        cmd.arg("--config-file")
             .arg(&conf_path)
             .arg("--")
             .arg(&exe)
@@ -1003,15 +1017,44 @@ fn test_dbus_session_gamemode_and_sni_resilience() {
             .env("SYSPILOT_DBUS_ISOLATED", "1")
             .env("XDG_STATE_HOME", dir.path.join("state"))
             .env("XDG_CONFIG_HOME", dir.path.join("config"))
-            .output()
+            .stdout(std::process::Stdio::from(stdout_file))
+            .stderr(std::process::Stdio::from(stderr_file))
+            .process_group(0);
+        let mut child = cmd
+            .spawn()
             .expect("failed to execute /usr/bin/dbus-run-session");
 
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(st) = child.try_wait().expect("poll dbus-run-session child") {
+                break st;
+            }
+            if std::time::Instant::now() >= deadline {
+                timed_out = true;
+                let pgid = child.id() as libc::pid_t;
+                // SAFETY: process_group(0) placed child and dbus-daemon in pgid; negative pgid targets that group.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+                break child.wait().expect("wait killed dbus-run-session child");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        let stdout_str = fs::read_to_string(&stdout_path).unwrap_or_default();
+        let stderr_str = fs::read_to_string(&stderr_path).unwrap_or_default();
         assert!(
-            output.status.success(),
-            "isolated dbus-run-session test failed (status: {:?}):\nstdout:\n{}\nstderr:\n{}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            !timed_out && status.success(),
+            "isolated dbus-run-session test {} (status: {:?}):\nstdout:\n{}\nstderr:\n{}",
+            if timed_out {
+                "timed out after 15s"
+            } else {
+                "failed"
+            },
+            status.code(),
+            stdout_str,
+            stderr_str
         );
         return;
     }

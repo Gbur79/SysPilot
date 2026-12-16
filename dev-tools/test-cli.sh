@@ -39,7 +39,7 @@ unset SYSPILOT_SYS_HEALTH SYSPILOT_MAX_STATUS_AGE SYSPILOT_TERMINAL SYSPILOT_COP
 export SYSPILOT_SHELL_FALLBACK_BIN="${SYSPILOT_SHELL_FALLBACK_BIN:-$project_root/bin/syspilot}"
 
 tests_passed=0
-total_tests=22
+total_tests=23
 current_test=""
 
 fail() {
@@ -1115,6 +1115,115 @@ chmod +x "$bp_dbg/bin/pgrep" "$bp_dbg/bin/dbus-run-session" "$bp_dbg/target/debu
 bp_dbg_out=$(env -u CARGO_TARGET_DIR PATH="$bp_dbg/bin:$PATH" SYSPILOT_PROJECT_ROOT="$bp_dbg" "$bp_dbg/dev-tools/bench-footprint.sh" --smoke -q 2>&1) || { rm -rf "$bp_dbg" "$p59_td"; fail "bench-footprint.sh --smoke debug fallback failed: $bp_dbg_out"; }
 [[ "$bp_dbg_out" == *"FOOTPRINT: PASS"* && "$bp_dbg_out" == *"NO_RELEASE: YES"* ]] || { rm -rf "$bp_dbg" "$p59_td"; fail "expected FOOTPRINT: PASS + NO_RELEASE: YES on debug fallback, got: $bp_dbg_out"; }
 rm -rf "$bp_dbg" "$p59_td"
+pass_step
+
+# -----------------------------------------------------------------------------
+# Test 23: verify-rust.sh --mutants-filter, unset-bin shim & smoke-gui.sh EGL retry
+# -----------------------------------------------------------------------------
+current_test="verify_rust_mutants_filter_shim_and_smoke_egl_retry"
+t23_td=$(mktemp -d "/tmp/syspilot-test-t23.XXXXXX")
+mkdir -p "$t23_td/bin" "$t23_td/dev-tools" "$t23_td/crates/syspilot-tray/src" "$t23_td/target/debug" "$t23_td/vt" "$t23_td/dri"
+printf '[workspace]\n' > "$t23_td/Cargo.toml"
+printf 'pub fn tray_stub() {}\n' > "$t23_td/crates/syspilot-tray/src/main.rs"
+printf '#!/usr/bin/env bash\necho "LINT_UNIVERSALISM: PASS"\n' > "$t23_td/dev-tools/lint-universalism.sh"
+printf '#!/usr/bin/env bash\necho "FOOTPRINT: PASS | PRIVATE_DIRTY: 0KB | PSS: 0KB | THREADS: 4 | FDS: 12"\n' > "$t23_td/dev-tools/bench-footprint.sh"
+cp "$project_root/dev-tools/verify-rust.sh" "$t23_td/dev-tools/verify-rust.sh"
+cp "$project_root/dev-tools/smoke-gui.sh" "$t23_td/dev-tools/smoke-gui.sh"
+chmod +x "$t23_td/dev-tools/lint-universalism.sh" "$t23_td/dev-tools/bench-footprint.sh" "$t23_td/dev-tools/verify-rust.sh" "$t23_td/dev-tools/smoke-gui.sh"
+
+cat > "$t23_td/bin/cargo" <<EOF
+#!/usr/bin/env bash
+echo "CARGO:\$*" >> "$t23_td/calls.log"
+if [[ "\$1" == "test" ]]; then
+    echo "Running unittests (syspilot_core)"
+    echo "test result: ok. 1 passed; 0 failed;"
+    echo "Running unittests (syspilot_tray)"
+    echo "test result: ok. 1 passed; 0 failed;"
+    echo "Running unittests (syspilot_gui)"
+    echo "test result: ok. 1 passed; 0 failed;"
+elif [[ "\$1" == "mutants" && " \$* " == *" --list "* ]]; then
+    if [[ " \$* " == *"syspilot-tray"* && " \$* " == *"tray_stub"* ]]; then
+        echo "crates/syspilot-tray/src/main.rs:1: pub fn tray_stub()"
+    fi
+fi
+exit 0
+EOF
+cat > "$t23_td/bin/cargo-mutants" <<EOF
+#!/usr/bin/env bash
+echo "MUTANTS_DIRECT:\$*" >> "$t23_td/calls.log"
+[[ "\$1" == "mutants" ]] || exit 2
+"\$CARGO" test --no-run --package=syspilot-tray@2.1.19 --bin syspilot-tray || exit \$?
+"\$CARGO" test --package=syspilot-tray@2.1.19 --bin syspilot-tray || exit \$?
+echo "1 mutants tested in 1s: 1 caught"
+exit 0
+EOF
+chmod +x "$t23_td/bin/cargo" "$t23_td/bin/cargo-mutants"
+
+# 23a. Unset SYSPILOT_CARGO_MUTANTS_BIN + standalone --mutants-filter uses cargo-mutants directly & two-stage shim + cleans pkg
+t23_pass=$(env -u SYSPILOT_CARGO_MUTANTS_BIN SYSPILOT_MUTANTS_TMPDIR="$t23_td/vt" PATH="$t23_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t23_td" "$t23_td/dev-tools/verify-rust.sh" --mutants-filter 'tray_stub' -q 2>&1) || { rm -rf "$t23_td"; fail "verify-rust.sh --mutants-filter failed: $t23_pass"; }
+[[ "$t23_pass" == *"MUTANTS: PASS"* ]] || { rm -rf "$t23_td"; fail "expected MUTANTS: PASS for --mutants-filter, got: $t23_pass"; }
+grep -q "MUTANTS_DIRECT:" "$t23_td/calls.log" || { rm -rf "$t23_td"; fail "cargo-mutants direct path was bypassed when SYSPILOT_CARGO_MUTANTS_BIN unset"; }
+grep -q -- "--skip dbus_test::" "$t23_td/calls.log" || { rm -rf "$t23_td"; fail "two-stage shim Stage 1 missing under --mutants-filter"; }
+grep -q -- "-- dbus_test::" "$t23_td/calls.log" || { rm -rf "$t23_td"; fail "two-stage shim Stage 2 missing under --mutants-filter"; }
+grep -q "CARGO:clean --target-dir" "$t23_td/calls.log" || { rm -rf "$t23_td"; fail "mutated crate clean did not run"; }
+[[ ! -f "$t23_td/target/.syspilot-mutants-dirty" ]] || { rm -rf "$t23_td"; fail "leaked .syspilot-mutants-dirty marker"; }
+
+# 23b. Zero-match --mutants-filter fails closed
+if env -u SYSPILOT_CARGO_MUTANTS_BIN SYSPILOT_MUTANTS_TMPDIR="$t23_td/vt" PATH="$t23_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t23_td" "$t23_td/dev-tools/verify-rust.sh" --mutants-filter 'nonexistent_fn_xyz' -q >"$t23_td/nomatch.out" 2>&1; then
+    rm -rf "$t23_td"
+    fail "verify-rust.sh --mutants-filter with 0 matches must fail closed"
+fi
+grep -q "MUTANTS: FAIL" "$t23_td/nomatch.out" || { rm -rf "$t23_td"; fail "expected MUTANTS: FAIL on 0-match filter"; }
+
+# 23c. smoke-gui.sh bounded EGL [3003] retry vs persistent EGL fail vs non-EGL immediate fail
+cat > "$t23_td/bin/syspilot-gui-stub" <<'EOF'
+#!/usr/bin/env bash
+echo "${SLINT_BACKEND:-}" >> "$T23_GUI_LOG"
+if [[ "${SLINT_BACKEND:-}" == "winit-femtovg" ]]; then
+    cnt_file="$T23_GUI_COUNT"
+    cnt=0
+    [[ -f "$cnt_file" ]] && cnt=$(cat "$cnt_file")
+    cnt=$((cnt + 1))
+    printf '%s' "$cnt" > "$cnt_file"
+    if [[ "${T23_MODE:-}" == "transient" && "$cnt" -eq 1 ]]; then
+        echo "Error: FemtoVG Renderer: Failed to make newly created OpenGL context current: [3003] out of memory" >&2
+        exit 1
+    elif [[ "${T23_MODE:-}" == "persistent" ]]; then
+        echo "Error: FemtoVG Renderer: Failed to make newly created OpenGL context current: [3003] out of memory" >&2
+        exit 1
+    elif [[ "${T23_MODE:-}" == "other_err" ]]; then
+        echo "Error: synthetic widget panic" >&2
+        exit 1
+    fi
+fi
+exit 0
+EOF
+chmod +x "$t23_td/bin/syspilot-gui-stub"
+# Wrap smoke-gui.sh with a mock render node only if host has none; if host has renderD*, winit-femtovg already runs.
+# To guarantee winit-femtovg runs even in headless CI, check /dev/dri/renderD*; skip 23c femtovg subcheck only if no render node exists.
+if compgen -G "/dev/dri/renderD*" >/dev/null; then
+    : > "$t23_td/gui.log"
+    rm -f "$t23_td/gui.cnt"
+    sg_retry=$(T23_MODE=transient T23_GUI_LOG="$t23_td/gui.log" T23_GUI_COUNT="$t23_td/gui.cnt" WAYLAND_DISPLAY="mock-wayland" SYSPILOT_GUI_SMOKE_BACKOFF_SECS=0 SYSPILOT_GUI_SMOKE_SURFACE_SETTLE_SECS=0 SYSPILOT_GUI_SMOKE_LOCK="$t23_td/smoke.lock" "$t23_td/dev-tools/smoke-gui.sh" --bin "$t23_td/bin/syspilot-gui-stub" -q 2>&1) || { rm -rf "$t23_td"; fail "smoke-gui.sh transient EGL retry failed: $sg_retry"; }
+    [[ "$sg_retry" == *"GUI_SMOKE: PASS"* && "$sg_retry" == *"EGL_RETRIES: 1"* ]] || { rm -rf "$t23_td"; fail "expected GUI_SMOKE: PASS with EGL_RETRIES: 1, got: $sg_retry"; }
+
+    : > "$t23_td/gui.log"
+    rm -f "$t23_td/gui.cnt"
+    if T23_MODE=persistent T23_GUI_LOG="$t23_td/gui.log" T23_GUI_COUNT="$t23_td/gui.cnt" WAYLAND_DISPLAY="mock-wayland" SYSPILOT_GUI_SMOKE_EGL_RETRIES=1 SYSPILOT_GUI_SMOKE_BACKOFF_SECS=0 SYSPILOT_GUI_SMOKE_SURFACE_SETTLE_SECS=0 SYSPILOT_GUI_SMOKE_LOCK="$t23_td/smoke.lock" "$t23_td/dev-tools/smoke-gui.sh" --bin "$t23_td/bin/syspilot-gui-stub" -q >"$t23_td/sg_pers.out" 2>&1; then
+        rm -rf "$t23_td"
+        fail "smoke-gui.sh must fail when EGL [3003] persists past retries"
+    fi
+    grep -q "persisted after 1 EGL retry" "$t23_td/sg_pers.out" || { rm -rf "$t23_td"; fail "missing EGL retry diagnostic: $(cat "$t23_td/sg_pers.out")"; }
+
+    : > "$t23_td/gui.log"
+    rm -f "$t23_td/gui.cnt"
+    if T23_MODE=other_err T23_GUI_LOG="$t23_td/gui.log" T23_GUI_COUNT="$t23_td/gui.cnt" WAYLAND_DISPLAY="mock-wayland" SYSPILOT_GUI_SMOKE_EGL_RETRIES=2 SYSPILOT_GUI_SMOKE_BACKOFF_SECS=0 SYSPILOT_GUI_SMOKE_SURFACE_SETTLE_SECS=0 SYSPILOT_GUI_SMOKE_LOCK="$t23_td/smoke.lock" "$t23_td/dev-tools/smoke-gui.sh" --bin "$t23_td/bin/syspilot-gui-stub" -q >"$t23_td/sg_other.out" 2>&1; then
+        rm -rf "$t23_td"
+        fail "smoke-gui.sh must fail on non-EGL error"
+    fi
+    [[ "$(cat "$t23_td/gui.cnt")" == "1" ]] || { rm -rf "$t23_td"; fail "smoke-gui.sh must NOT retry non-EGL errors (count=$(cat "$t23_td/gui.cnt"))"; }
+fi
+rm -rf "$t23_td"
 pass_step
 
 # -----------------------------------------------------------------------------

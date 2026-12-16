@@ -21,6 +21,7 @@ real_cargo=$(command -v cargo 2>/dev/null || printf 'cargo')
 
 quiet=0
 mutants_target=""
+mutants_filter="${SYSPILOT_MUTANTS_FILTER:-}"
 mutants_diff=0
 mutants_list=0
 run_cov=0
@@ -59,6 +60,18 @@ while (( $# > 0 )); do
             mutants_target="${2:?--mutants requires a file path (e.g. crates/syspilot-core/src/firewall.rs)}"
             shift 2
             ;;
+        --mutants-filter)
+            mutants_filter="${2:?--mutants-filter requires a regex}"
+            shift 2
+            ;;
+        --mutants-filter=*)
+            mutants_filter="${1#*=}"
+            if [[ -z "$mutants_filter" ]]; then
+                echo "Error: --mutants-filter requires a non-empty regex" >&2
+                exit 2
+            fi
+            shift
+            ;;
         --mutants-diff)
             mutants_diff=1
             shift
@@ -72,7 +85,7 @@ while (( $# > 0 )); do
             ;;
     esac
 done
-if (( mutants_list )) && [[ -z "$mutants_target" ]]; then
+if (( mutants_list )) && [[ -z "$mutants_target" && -z "$mutants_filter" ]]; then
     mutants_diff=1
 fi
 
@@ -162,6 +175,16 @@ hygiene_prune_targets() {
     fi
 
     [[ -d "$cargo_target_base" ]] || return 0
+
+    local dirty_stamp="$cargo_target_base/.syspilot-mutants-dirty"
+    if [[ -f "$dirty_stamp" ]]; then
+        local dirty_pkg
+        while IFS= read -r dirty_pkg; do
+            [[ -n "$dirty_pkg" ]] || continue
+            "$real_cargo" clean --target-dir "$cargo_target_base" -p "$dirty_pkg" >/dev/null 2>&1 || true
+        done < "$dirty_stamp"
+        rm -f -- "$dirty_stamp" 2>/dev/null || true
+    fi
 
     local rustc_ver="" stamp_file="$cargo_target_base/.syspilot-rustc-version"
     if command -v rustc >/dev/null 2>&1; then
@@ -663,13 +686,17 @@ PY
 fi
 fi
 
-# 5. Optional Surgical Mutation Testing (--mutants <file>, --mutants-diff, or --mutants-list)
+# 5. Optional Surgical Mutation Testing (--mutants <file>, --mutants-filter <regex>, --mutants-diff, or --mutants-list)
 mutants_tag=""
-if [[ -n "$mutants_target" ]] || (( mutants_diff )) || (( mutants_list )); then
-    export PATH="$HOME/.local/bin:$PATH"
+if [[ -n "$mutants_target" ]] || [[ -n "$mutants_filter" ]] || (( mutants_diff )) || (( mutants_list )); then
+    export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
     mut_out=""
     mut_rc=0
     summary_line=""
+    filter_args=()
+    if [[ -n "$mutants_filter" ]]; then
+        filter_args=(-F "$mutants_filter")
+    fi
     resolve_mutants_pkg() {
         local path="$1"
         mut_pkg=""
@@ -705,8 +732,37 @@ if [[ -n "$mutants_target" ]] || (( mutants_diff )) || (( mutants_list )); then
     mut_work_tmp=""
     mut_out_tmp=""
     mut_shim_dir=""
+    mut_dirty_pkgs=()
+    mark_mutants_dirty_pkg() {
+        local pkg="$1"
+        local p already=0
+        for p in ${mut_dirty_pkgs[@]+"${mut_dirty_pkgs[@]}"}; do
+            if [[ "$p" == "$pkg" ]]; then
+                already=1
+                break
+            fi
+        done
+        if (( !already )); then
+            mut_dirty_pkgs+=("$pkg")
+        fi
+        mkdir -p "$cargo_target_base" 2>/dev/null || true
+        if [[ -d "$cargo_target_base" ]]; then
+            printf '%s\n' ${mut_dirty_pkgs[@]+"${mut_dirty_pkgs[@]}"} > "$cargo_target_base/.syspilot-mutants-dirty" 2>/dev/null || true
+        fi
+        "$real_cargo" clean --target-dir "$cargo_target_base" -p "$pkg" >/dev/null 2>&1 || true
+    }
     # shellcheck disable=SC2329
     cleanup_mutants() {
+        local pkg clean_failed=0
+        for pkg in ${mut_dirty_pkgs[@]+"${mut_dirty_pkgs[@]}"}; do
+            if ! "$real_cargo" clean --target-dir "$cargo_target_base" -p "$pkg" >/dev/null 2>&1; then
+                clean_failed=1
+            fi
+        done
+        if (( !clean_failed )); then
+            mut_dirty_pkgs=()
+            rm -f -- "$cargo_target_base/.syspilot-mutants-dirty" 2>/dev/null || true
+        fi
         rm -rf -- "${mut_err_tmp:-}" "${diff_tmp:-}" "${mut_work_tmp:-}" "${mut_out_tmp:-}" "${mut_shim_dir:-}" \
             "$target_dir/mutants.out" "$target_dir/mutants.out.old" 2>/dev/null || true
     }
@@ -738,7 +794,7 @@ if [[ "${1:-}" == "test" ]]; then
     for a in "$@"; do
         case "$a" in
             --no-run) has_no_run=1 ;;
-            --package=syspilot-tray|--package=syspilot-tray@*|syspilot-tray) has_tray=1 ;;
+            --package=syspilot-tray|--package=syspilot-tray@*|syspilot-tray|syspilot-tray@*) has_tray=1 ;;
             --) has_dashdash=1 ;;
         esac
     done
@@ -758,19 +814,41 @@ SHIM_EOF
         fi
     }
 
+    is_temp_cargo_stub() {
+        local cargo_dir
+        cargo_dir=$(dirname -- "$real_cargo")
+        case "$real_cargo" in
+            /tmp/*|/var/tmp/*)
+                [[ ! -x "$cargo_dir/cargo-mutants" ]]
+                return $?
+                ;;
+        esac
+        if [[ -n "${TMPDIR:-}" && "$real_cargo" == "${TMPDIR%/}"/* ]]; then
+            [[ ! -x "$cargo_dir/cargo-mutants" ]]
+            return $?
+        fi
+        return 1
+    }
+
     run_cargo_mutants_exec() {
         init_mutants_exec_env
-        if [[ -n "${SYSPILOT_CARGO_MUTANTS_BIN:-}" ]] || { [[ "$real_cargo" == /usr/* || "$real_cargo" == "$HOME/.cargo/"* ]] && command -v cargo-mutants >/dev/null 2>&1; }; then
+        local mutants_bin="${SYSPILOT_CARGO_MUTANTS_BIN:-}"
+        if [[ -z "$mutants_bin" ]] && ! is_temp_cargo_stub; then
+            mutants_bin=$(command -v cargo-mutants 2>/dev/null || true)
+        fi
+        if [[ -n "$mutants_bin" ]]; then
             TMPDIR="$mut_work_tmp" \
             CARGO_TARGET_DIR="$cargo_target_base" \
             SYSPILOT_REAL_CARGO="$real_cargo" \
             CARGO="$mut_shim_dir/cargo" \
-            "${SYSPILOT_CARGO_MUTANTS_BIN:-cargo-mutants}" mutants \
+            "$mutants_bin" mutants \
                 --copy-target=false --copy-vcs=false \
                 -o "$mut_out_tmp" "$@"
         else
             TMPDIR="$mut_work_tmp" \
             CARGO_TARGET_DIR="$cargo_target_base" \
+            SYSPILOT_REAL_CARGO="$real_cargo" \
+            CARGO="$mut_shim_dir/cargo" \
             "$real_cargo" mutants \
                 --copy-target=false --copy-vcs=false \
                 -o "$mut_out_tmp" "$@"
@@ -794,7 +872,10 @@ SHIM_EOF
             fi
             est_list_out=""
             est_list_rc=0
-            est_list_out=$(cargo mutants --list -p "$mut_pkg" -f "$mutants_target" 2>"$mut_err_tmp") || est_list_rc=$?
+            est_list_out=$(cargo mutants --list -p "$mut_pkg" -f "$mutants_target" ${filter_args[@]+"${filter_args[@]}"} 2>"$mut_err_tmp") || est_list_rc=$?
+            if [[ -n "$mutants_filter" && -n "$est_list_out" ]]; then
+                est_list_out=$(printf '%s\n' "$est_list_out" | grep -E -- "$mutants_filter" || true)
+            fi
             est_cnt=$(printf '%s\n' "$est_list_out" | grep -c '[^[:space:]]' || true)
             if (( mutants_list )); then
                 if (( est_list_rc != 0 )); then
@@ -804,7 +885,7 @@ SHIM_EOF
                     exit "$est_list_rc"
                 fi
                 rm -f -- "$mut_err_tmp"
-                printf 'MUTANTS_LIST: %d mutant(s) (%s:%s)\n' "$est_cnt" "$mut_pkg" "$mutants_target"
+                printf 'MUTANTS_LIST: %d mutant(s) (%s:%s%s)\n' "$est_cnt" "$mut_pkg" "$mutants_target" "${mutants_filter:+, filter:${mutants_filter}}"
                 exit 0
             fi
             if (( est_list_rc != 0 )); then
@@ -812,12 +893,77 @@ SHIM_EOF
                 mut_out=$(cat "$mut_err_tmp" 2>/dev/null || true)
                 summary_line="cargo mutants --list failed (rc=${est_list_rc})"
                 rm -f -- "$mut_err_tmp"
+            elif [[ -n "$mutants_filter" ]] && (( est_cnt == 0 )); then
+                rm -f -- "$mut_err_tmp"
+                mut_rc=1
+                summary_line="filter matched 0 mutants (${mutants_filter//|/_})"
+                mut_out="filter matched 0 mutants in ${mutants_target} for regex: ${mutants_filter}"
             else
                 rm -f -- "$mut_err_tmp"
                 init_mutants_exec_env
-                printf 'MUTANTS_ESTIMATE: ~%d mutant(s) (%s:%s)\n' "$est_cnt" "$mut_pkg" "$mutants_target" >&2
-                mut_out=$(run_cargo_mutants_exec -p "$mut_pkg" -f "$mutants_target" -- "${mut_test_args[@]}" 2>&1) || mut_rc=$?
+                mark_mutants_dirty_pkg "$mut_pkg"
+                printf 'MUTANTS_ESTIMATE: ~%d mutant(s) (%s:%s%s)\n' "$est_cnt" "$mut_pkg" "$mutants_target" "${mutants_filter:+, filter:${mutants_filter}}" >&2
+                mut_out=$(run_cargo_mutants_exec -p "$mut_pkg" -f "$mutants_target" ${filter_args[@]+"${filter_args[@]}"} -- "${mut_test_args[@]}" 2>&1) || mut_rc=$?
             fi
+        fi
+    elif [[ -n "$mutants_filter" ]] && (( !mutants_diff )); then
+        est_total=0
+        list_failed_rc=0
+        matched_pairs=()
+        for pkg in syspilot-core syspilot-cli syspilot-tray syspilot-gui; do
+            [[ -d "$target_dir/crates/$pkg" ]] || continue
+            list_rc=0
+            list_out=$(cargo mutants --list -p "$pkg" ${filter_args[@]+"${filter_args[@]}"} 2>"$mut_err_tmp") || list_rc=$?
+            if (( list_rc != 0 )); then
+                list_failed_rc=$list_rc
+                if (( mutants_list )); then
+                    printf 'MUTANTS_LIST_ERROR: cargo mutants --list failed (rc=%d) for pkg %s\n' "$list_rc" "$pkg" >&2
+                    cat "$mut_err_tmp" >&2
+                fi
+                mut_out="${mut_out}$(cat "$mut_err_tmp" 2>/dev/null || true)"$'\n'
+                break
+            fi
+            filtered_lines=$(printf '%s\n' "$list_out" | grep -E -- "$mutants_filter" || true)
+            cnt=$(printf '%s\n' "$filtered_lines" | grep -c '[^[:space:]]' || true)
+            if (( cnt > 0 )); then
+                est_total=$((est_total + cnt))
+                while IFS= read -r mfile; do
+                    [[ -n "$mfile" ]] || continue
+                    matched_pairs+=("${pkg}|${mfile}")
+                done < <(printf '%s\n' "$filtered_lines" | sed -n 's/^\([^:]*\.rs\):.*/\1/p' | sort -u)
+            fi
+        done
+        rm -f -- "$mut_err_tmp"
+        if (( mutants_list )); then
+            if (( list_failed_rc != 0 )); then
+                exit "$list_failed_rc"
+            fi
+            printf 'MUTANTS_LIST: %d mutant(s) (%d file(s), filter:%s)\n' "$est_total" "${#matched_pairs[@]}" "$mutants_filter"
+            exit 0
+        fi
+        if (( list_failed_rc != 0 )); then
+            mut_rc=$list_failed_rc
+            summary_line="cargo mutants --list failed (rc=${list_failed_rc})"
+        elif (( est_total == 0 || ${#matched_pairs[@]} == 0 )); then
+            mut_rc=1
+            summary_line="filter matched 0 mutants (${mutants_filter//|/_})"
+            mut_out="filter matched 0 mutants across workspace for regex: ${mutants_filter}"
+        else
+            init_mutants_exec_env
+            printf 'MUTANTS_ESTIMATE: ~%d mutant(s) (%d file(s), filter:%s)\n' "$est_total" "${#matched_pairs[@]}" "$mutants_filter" >&2
+            for pair in "${matched_pairs[@]}"; do
+                pkg="${pair%%|*}"
+                mfile="${pair#*|}"
+                resolve_mutants_pkg "$mfile"
+                [[ -n "$mut_pkg" ]] || resolve_mutants_pkg "$pkg"
+                mark_mutants_dirty_pkg "$mut_pkg"
+                pkg_rc=0
+                pkg_out=$(run_cargo_mutants_exec -p "$mut_pkg" -f "$mfile" ${filter_args[@]+"${filter_args[@]}"} -- "${mut_test_args[@]}" 2>&1) || pkg_rc=$?
+                mut_out="${mut_out}${pkg_out}"$'\n'
+                if (( pkg_rc != 0 )); then
+                    mut_rc=1
+                fi
+            done
         fi
     else
         diff_tmp=$(mktemp "${TMPDIR:-/tmp}/syspilot-mutants-diff.XXXXXX")
@@ -866,7 +1012,10 @@ SHIM_EOF
             active_untracked=()
             for pkg in "${diff_pkgs[@]}"; do
                 list_rc=0
-                list_out=$(cargo mutants --list --in-diff "$diff_tmp" -p "$pkg" 2>"$mut_err_tmp") || list_rc=$?
+                list_out=$(cargo mutants --list --in-diff "$diff_tmp" -p "$pkg" ${filter_args[@]+"${filter_args[@]}"} 2>"$mut_err_tmp") || list_rc=$?
+                if [[ -n "$mutants_filter" && -n "$list_out" ]]; then
+                    list_out=$(printf '%s\n' "$list_out" | grep -E -- "$mutants_filter" || true)
+                fi
                 cnt=$(printf '%s\n' "$list_out" | grep -c '[^[:space:]]' || true)
                 if (( list_rc != 0 )); then
                     list_failed_rc=$list_rc
@@ -884,7 +1033,10 @@ SHIM_EOF
                 resolve_mutants_pkg "$ufile"
                 if [[ -n "$mut_pkg" ]]; then
                     list_rc=0
-                    list_out=$(cargo mutants --list -p "$mut_pkg" -f "$ufile" 2>"$mut_err_tmp") || list_rc=$?
+                    list_out=$(cargo mutants --list -p "$mut_pkg" -f "$ufile" ${filter_args[@]+"${filter_args[@]}"} 2>"$mut_err_tmp") || list_rc=$?
+                    if [[ -n "$mutants_filter" && -n "$list_out" ]]; then
+                        list_out=$(printf '%s\n' "$list_out" | grep -E -- "$mutants_filter" || true)
+                    fi
                     cnt=$(printf '%s\n' "$list_out" | grep -c '[^[:space:]]' || true)
                     if (( list_rc != 0 )); then
                         list_failed_rc=$list_rc
@@ -909,7 +1061,15 @@ SHIM_EOF
                 exit 0
             fi
 
-            if (( ${#active_pkgs[@]} == 0 && ${#active_untracked[@]} == 0 )); then
+            if (( list_failed_rc != 0 )); then
+                mut_rc=$list_failed_rc
+                summary_line="cargo mutants --list failed (rc=${list_failed_rc})"
+                mut_out="${mut_out:-$(cat "$mut_err_tmp" 2>/dev/null || printf 'cargo mutants --list failed (rc=%d)' "$list_failed_rc")}"
+            elif [[ -n "$mutants_filter" ]] && (( est_total == 0 )); then
+                mut_rc=1
+                summary_line="filter matched 0 mutants in diff (${mutants_filter//|/_})"
+                mut_out="filter matched 0 mutants in git diff for regex: ${mutants_filter}"
+            elif (( ${#active_pkgs[@]} == 0 && ${#active_untracked[@]} == 0 )); then
                 summary_line="Found 0 mutants in diff"
                 mut_rc=0
             else
@@ -917,8 +1077,9 @@ SHIM_EOF
                 printf 'MUTANTS_ESTIMATE: ~%d mutant(s) (%d pkg(s), %d untracked file(s); recommend NotificationTimeoutSeconds>=1500)\n' "$est_total" "${#active_pkgs[@]}" "${#active_untracked[@]}" >&2
                 for pkg in "${active_pkgs[@]}"; do
                     resolve_mutants_pkg "$pkg"
+                    mark_mutants_dirty_pkg "$mut_pkg"
                     pkg_rc=0
-                    pkg_out=$(run_cargo_mutants_exec --in-diff "$diff_tmp" -p "$pkg" -- "${mut_test_args[@]}" 2>&1) || pkg_rc=$?
+                    pkg_out=$(run_cargo_mutants_exec --in-diff "$diff_tmp" -p "$pkg" ${filter_args[@]+"${filter_args[@]}"} -- "${mut_test_args[@]}" 2>&1) || pkg_rc=$?
                     mut_out="${mut_out}${pkg_out}"$'\n'
                     if (( pkg_rc != 0 )); then
                         mut_rc=1
@@ -927,8 +1088,9 @@ SHIM_EOF
                 for ufile in "${active_untracked[@]}"; do
                     resolve_mutants_pkg "$ufile"
                     if [[ -n "$mut_pkg" ]]; then
+                        mark_mutants_dirty_pkg "$mut_pkg"
                         u_rc=0
-                        u_out=$(run_cargo_mutants_exec -p "$mut_pkg" -f "$ufile" -- "${mut_test_args[@]}" 2>&1) || u_rc=$?
+                        u_out=$(run_cargo_mutants_exec -p "$mut_pkg" -f "$ufile" ${filter_args[@]+"${filter_args[@]}"} -- "${mut_test_args[@]}" 2>&1) || u_rc=$?
                         mut_out="${mut_out}${u_out}"$'\n'
                         if (( u_rc != 0 )); then
                             mut_rc=1
@@ -946,7 +1108,7 @@ SHIM_EOF
     if (( mut_rc != 0 )); then
         echo "$mut_out" > "$err_log"
         if (( quiet )); then
-            echo "RUST_VERIFY: FAIL | TESTS: PASS | MUTANTS: FAIL (${summary_line:-missed mutants}) | TARGET: ${mutants_target:-git-diff}"
+            echo "RUST_VERIFY: FAIL | TESTS: PASS | MUTANTS: FAIL (${summary_line:-missed mutants}) | TARGET: ${mutants_target:-${mutants_filter:-git-diff}}"
             echo "FULL_LOG: $err_log"
         else
             echo "cargo mutants failed (${summary_line:-survived mutants detected}):" >&2

@@ -8,6 +8,8 @@ export PROJECT_ROOT="$project_root"
 
 python3 - "$@" << 'EOF'
 import os
+import re
+import subprocess
 import sys
 
 quiet = "-q" in sys.argv or "--quiet" in sys.argv
@@ -41,6 +43,7 @@ def is_excluded_file(rel_path):
 violations = []
 
 for root, dirs, files in os.walk(crates_dir):
+    dirs[:] = [d for d in dirs if d != "target"]
     for f in sorted(files):
         if not f.endswith(".rs"):
             continue
@@ -56,7 +59,6 @@ for root, dirs, files in os.walk(crates_dir):
                     violations.append(f"{rel_path}:{line_no}: Direct env::set_var/remove_var is forbidden; use hermetic *_at(root) parameters or EnvGuard under TERMINAL_TEST_MUTEX")
             if is_excluded_file(rel_path):
                 continue
-            import re
             raw_sys_io_re = re.compile(
                 r'(?:fs::\w+|File::open|Path::new|PathBuf::from)\s*\(\s*"/(?:proc|sys|etc|boot|efi|var/lib/pacman|usr/lib/modules|usr/bin|usr/local/bin)(?:/|")'
             )
@@ -99,8 +101,6 @@ if check_roots_guards:
             violations.append(f"{main_rel}: missing getuid() == 0 zero-root guard")
 
     # Vertical Slice Telemetry Parity Gate
-    import re
-
     def extract_struct_fields(file_rel, struct_name):
         path = os.path.join(project_root, file_rel)
         if not os.path.exists(path):
@@ -154,7 +154,6 @@ if check_roots_guards:
             violations.append(f"Vertical slice parity violation: SystemSnapshot field '{field}' is unconsumed in UI presentation layers")
 
     # Version Synchronization Gate (Cargo.toml == CHANGELOG.md == bin/syspilot == packaging/PKGBUILD)
-    import re
     cargo_toml = os.path.join(project_root, "Cargo.toml")
     if os.path.exists(cargo_toml):
         with open(cargo_toml, "r", encoding="utf-8") as fh:
@@ -192,7 +191,6 @@ if check_roots_guards:
 
     # Repository Hygiene Gate (Forbidden internal agent governance files in git index)
     try:
-        import subprocess
         tracked_out = subprocess.check_output(["git", "ls-files"], cwd=project_root, text=True, errors="replace")
         forbidden_exact = {
             "AUDIT_MATRIX.md", "DEVELOPMENT_PROPOSALS.md", "pending-patches.md",

@@ -2138,6 +2138,24 @@ fn resolve_pkg_retry_deadline_preserves_existing_and_respects_gamemode() {
         crate::resolve_pkg_retry_deadline(now, Some(existing), &ok_snap, false, 0),
         None
     );
+
+    let fast_delays = [
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+        Duration::from_millis(30),
+    ];
+    assert_eq!(
+        crate::resolve_pkg_retry_deadline_with(now, None, &failed_snap, false, 0, fast_delays,),
+        Some(now + Duration::from_millis(10))
+    );
+
+    let prod_cfg = crate::DaemonConfig::production(std::path::PathBuf::from("status.json"));
+    assert_eq!(
+        prod_cfg.pkg_retry_delays,
+        crate::PRODUCTION_PKG_RETRY_DELAYS
+    );
+    assert_eq!(prod_cfg.poll_interval, Duration::from_secs(30));
+    assert!(prod_cfg.initial_peripheral_probe);
 }
 
 #[test]

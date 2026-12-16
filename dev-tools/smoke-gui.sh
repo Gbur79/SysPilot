@@ -152,8 +152,9 @@ for backend in "${backends[@]}"; do
             fi
             exit 0
         elif (( rc != 0 )); then
-            first_err=$(head -n 1 "$smoke_log" | tr '|' '_' || true)
-            fail_smoke "render-${backend}-${skin}" "syspilot-gui --smoke --skin ${skin} (${backend}) failed (rc=${rc}: ${first_err:-non-zero exit})"
+            cp -f "$smoke_log" /tmp/syspilot-gui-smoke-err.log 2>/dev/null || true
+            first_err=$(grep -m1 '[^[:space:]]' "$smoke_log" | tr '|' '_' || true)
+            fail_smoke "render-${backend}-${skin}" "syspilot-gui --smoke --skin ${skin} (${backend}) failed (rc=${rc}: ${first_err:-non-zero exit}; log: /tmp/syspilot-gui-smoke-err.log)"
         fi
     done
 done

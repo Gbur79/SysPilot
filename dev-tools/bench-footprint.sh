@@ -66,6 +66,7 @@ trap cleanup EXIT
 pid=""
 tray_bin=""
 stale_release=0
+no_release=0
 if (( ! smoke )) && [[ -z "$forced_bin" ]]; then
     pid=$(pgrep -x syspilot-tray | head -n 1 || true)
 fi
@@ -112,11 +113,16 @@ if [[ -z "$pid" ]]; then
             fi
         done
         if (( ${#watch_paths[@]} > 0 )); then
-            stale_hit=$(find "${watch_paths[@]}" -type f -newer "$tray_bin" -print -quit 2>/dev/null || true)
+            stale_hit=$(find "${watch_paths[@]}" \( -name target -o -name '*.orig' \) -prune -o -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) -newer "$tray_bin" -print -quit 2>/dev/null || true)
             if [[ -n "$stale_hit" ]]; then
                 stale_release=1
             fi
         fi
+    fi
+
+    if (( smoke )) && [[ -z "$forced_bin" && "$tray_bin" == "$target_base/debug/syspilot-tray" ]]; then
+        structural_only=1
+        no_release=1
     fi
 
     if [[ -z "$tray_bin" ]]; then
@@ -256,6 +262,8 @@ fi
 stale_tag=""
 if (( stale_release )); then
     stale_tag=" | STALE_RELEASE: YES"
+elif (( no_release )); then
+    stale_tag=" | NO_RELEASE: YES"
 fi
 
 if (( budget_pass )); then

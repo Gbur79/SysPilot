@@ -514,22 +514,64 @@ pub(crate) fn build_initial_state(
     }
 }
 
-pub(crate) fn next_pkg_retry_delay(
+pub(crate) const PRODUCTION_PKG_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+
+pub(crate) fn next_pkg_retry_delay_with(
     check_state: syspilot_core::UpdateCheckState,
     consecutive_failures: u32,
     retry_attempts: u32,
+    delays: [Duration; 3],
 ) -> Option<Duration> {
     if check_state != syspilot_core::UpdateCheckState::Failed || retry_attempts >= 3 {
         return None;
     }
     match consecutive_failures.max(retry_attempts.saturating_add(1)) {
-        1 => Some(Duration::from_secs(5)),
-        2 => Some(Duration::from_secs(15)),
-        3 => Some(Duration::from_secs(30)),
+        1 => Some(delays[0]),
+        2 => Some(delays[1]),
+        3 => Some(delays[2]),
         _ => None,
     }
 }
 
+#[cfg(test)]
+pub(crate) fn next_pkg_retry_delay(
+    check_state: syspilot_core::UpdateCheckState,
+    consecutive_failures: u32,
+    retry_attempts: u32,
+) -> Option<Duration> {
+    next_pkg_retry_delay_with(
+        check_state,
+        consecutive_failures,
+        retry_attempts,
+        PRODUCTION_PKG_RETRY_DELAYS,
+    )
+}
+
+pub(crate) fn resolve_pkg_retry_deadline_with(
+    now: tokio::time::Instant,
+    existing: Option<tokio::time::Instant>,
+    snapshot: &SystemSnapshot,
+    gamemode_active: bool,
+    retry_attempts: u32,
+    delays: [Duration; 3],
+) -> Option<tokio::time::Instant> {
+    if gamemode_active {
+        return None;
+    }
+    let delay = next_pkg_retry_delay_with(
+        snapshot.updates_check_state,
+        snapshot.updates_consecutive_failures,
+        retry_attempts,
+        delays,
+    )?;
+    Some(existing.unwrap_or_else(|| now + delay))
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_pkg_retry_deadline(
     now: tokio::time::Instant,
     existing: Option<tokio::time::Instant>,
@@ -537,15 +579,14 @@ pub(crate) fn resolve_pkg_retry_deadline(
     gamemode_active: bool,
     retry_attempts: u32,
 ) -> Option<tokio::time::Instant> {
-    if gamemode_active {
-        return None;
-    }
-    let delay = next_pkg_retry_delay(
-        snapshot.updates_check_state,
-        snapshot.updates_consecutive_failures,
+    resolve_pkg_retry_deadline_with(
+        now,
+        existing,
+        snapshot,
+        gamemode_active,
         retry_attempts,
-    )?;
-    Some(existing.unwrap_or_else(|| now + delay))
+        PRODUCTION_PKG_RETRY_DELAYS,
+    )
 }
 
 pub(crate) fn trigger_startup_triage(
@@ -737,10 +778,11 @@ pub(crate) struct DaemonConfig {
     pub peripheral_tier2_interval: Duration,
     pub peripheral_tier2_adaptive: bool,
     pub initial_peripheral_probe: bool,
+    pub pkg_retry_delays: [Duration; 3],
 }
 
 impl DaemonConfig {
-    fn production(status_path: PathBuf) -> Self {
+    pub(crate) fn production(status_path: PathBuf) -> Self {
         Self {
             status_path,
             poll_interval: Duration::from_secs(30),
@@ -753,6 +795,7 @@ impl DaemonConfig {
             peripheral_tier2_interval: PERIPHERAL_TIER2_NORMAL_INTERVAL,
             peripheral_tier2_adaptive: true,
             initial_peripheral_probe: true,
+            pkg_retry_delays: PRODUCTION_PKG_RETRY_DELAYS,
         }
     }
 }
@@ -853,12 +896,13 @@ pub(crate) async fn run_daemon_loop(
                         state.pending_pkg_check = false;
                         pkg_retry_deadline = None;
                     } else {
-                        pkg_retry_deadline = resolve_pkg_retry_deadline(
+                        pkg_retry_deadline = resolve_pkg_retry_deadline_with(
                             tokio::time::Instant::now(),
                             pkg_retry_deadline,
                             &state.snapshot,
                             state.gamemode_active,
                             pkg_retry_attempts,
+                            config.pkg_retry_delays,
                         );
                     }
                 }

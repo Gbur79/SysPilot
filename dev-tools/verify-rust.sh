@@ -17,6 +17,8 @@ else
     target_dir="$project_root"
 fi
 
+real_cargo=$(command -v cargo 2>/dev/null || printf 'cargo')
+
 quiet=0
 mutants_target=""
 mutants_diff=0
@@ -24,6 +26,7 @@ mutants_list=0
 run_cov=0
 gui_smoke=0
 skip_footprint=0
+prune_only=0
 cov_fail_under="${SYSPILOT_COV_FAIL_UNDER:-}"
 while (( $# > 0 )); do
     case "$1" in
@@ -37,6 +40,10 @@ while (( $# > 0 )); do
             ;;
         --skip-footprint)
             skip_footprint=1
+            shift
+            ;;
+        --prune-targets)
+            prune_only=1
             shift
             ;;
         --cov|--coverage)
@@ -110,6 +117,130 @@ low_space_hint() {
     fi
     return 1
 }
+
+hygiene_prune_targets() {
+    [[ "${SYSPILOT_SKIP_HYGIENE:-0}" == "1" ]] && return 0
+    local max_gib="${SYSPILOT_TARGET_MAX_GIB:-16}"
+    [[ "$max_gib" =~ ^[1-9][0-9]*$ ]] || max_gib=16
+    local max_kb=$((max_gib * 1024 * 1024))
+
+    local stray_target real_base real_stray
+    real_base=$(readlink -f -- "$cargo_target_base" 2>/dev/null || printf '%s' "$cargo_target_base")
+    for stray_target in "$target_dir"/crates/*/target; do
+        [[ -d "$stray_target" ]] || continue
+        real_stray=$(readlink -f -- "$stray_target" 2>/dev/null || printf '%s' "$stray_target")
+        if [[ "$real_stray" != "$real_base" ]]; then
+            rm -rf -- "$stray_target" 2>/dev/null || true
+        fi
+    done
+
+    if [[ -d /var/tmp && "$target_dir" != /tmp/* ]]; then
+        local cur_user vt_dir real_vt lock_f is_locked
+        cur_user=$(id -un 2>/dev/null || printf '%s' "${USER:-}")
+        if [[ -n "$cur_user" ]]; then
+            while IFS= read -r -d '' vt_dir; do
+                real_vt=$(readlink -f -- "$vt_dir" 2>/dev/null || printf '%s' "$vt_dir")
+                [[ "$real_vt" == "$real_base" ]] && continue
+                if [[ -n "$(find "$vt_dir" -maxdepth 2 -mmin -240 -print -quit 2>/dev/null || true)" ]]; then
+                    continue
+                fi
+                is_locked=0
+                if command -v flock >/dev/null 2>&1; then
+                    for lock_f in "$vt_dir/.cargo-lock" "$vt_dir/debug/.cargo-lock"; do
+                        if [[ -f "$lock_f" ]] && ! flock -n "$lock_f" true 2>/dev/null; then
+                            is_locked=1
+                            break
+                        fi
+                    done
+                fi
+                (( is_locked )) && continue
+                rm -rf -- "$vt_dir" 2>/dev/null || true
+            done < <(find /var/tmp -maxdepth 1 -mindepth 1 -user "$cur_user" -type d \
+                \( -name '*-target' -o -name 'syspilot-mutants-*' -o -name 'cargo-mutants-*' \) \
+                -mmin +240 -print0 2>/dev/null || true)
+        fi
+    fi
+
+    [[ -d "$cargo_target_base" ]] || return 0
+
+    local rustc_ver="" stamp_file="$cargo_target_base/.syspilot-rustc-version"
+    if command -v rustc >/dev/null 2>&1; then
+        rustc_ver=$(rustc -V 2>/dev/null || true)
+    fi
+    if [[ -n "$rustc_ver" ]]; then
+        local prev_ver=""
+        if [[ -f "$stamp_file" ]]; then
+            IFS= read -r prev_ver < "$stamp_file" || prev_ver=""
+        fi
+        if [[ -n "$prev_ver" && "$prev_ver" != "$rustc_ver" ]]; then
+            rm -rf -- "$cargo_target_base/debug" "$cargo_target_base/llvm-cov-target" 2>/dev/null || true
+        fi
+        printf '%s\n' "$rustc_ver" > "$stamp_file" 2>/dev/null || true
+    fi
+
+    local lock_sha="" lock_stamp="$cargo_target_base/.syspilot-lock-sha256" lock_changed=0
+    if [[ -f "$target_dir/Cargo.lock" ]] && command -v sha256sum >/dev/null 2>&1; then
+        lock_sha=$(sha256sum "$target_dir/Cargo.lock" 2>/dev/null | awk '{print $1}' || true)
+        if [[ -n "$lock_sha" ]]; then
+            local prev_lock=""
+            if [[ -f "$lock_stamp" ]]; then
+                IFS= read -r prev_lock < "$lock_stamp" || prev_lock=""
+            fi
+            if [[ -n "$prev_lock" && "$prev_lock" != "$lock_sha" ]]; then
+                lock_changed=1
+                rm -rf -- "$cargo_target_base/debug/incremental" 2>/dev/null || true
+            fi
+            printf '%s\n' "$lock_sha" > "$lock_stamp" 2>/dev/null || true
+        fi
+    fi
+
+    local cov_target="$cargo_target_base/llvm-cov-target"
+    if (( !run_cov )) && [[ -d "$cov_target" ]]; then
+        local prune_cov=0
+        if (( lock_changed )) || { [[ -f "$target_dir/Cargo.lock" && "$target_dir/Cargo.lock" -nt "$cov_target" ]]; }; then
+            prune_cov=1
+        elif [[ -z "$(find "$cov_target" -maxdepth 2 -mmin -1440 -print -quit 2>/dev/null || true)" ]]; then
+            prune_cov=1
+        else
+            local cur_kb
+            cur_kb=$(du -sk "$cargo_target_base" 2>/dev/null | awk '{print $1}' || echo 0)
+            if [[ "$cur_kb" =~ ^[0-9]+$ ]] && (( cur_kb > max_kb )); then
+                prune_cov=1
+            fi
+        fi
+        if (( prune_cov )); then
+            rm -rf -- "$cov_target" 2>/dev/null || true
+        fi
+    fi
+
+    local cur_kb
+    cur_kb=$(du -sk "$cargo_target_base" 2>/dev/null | awk '{print $1}' || echo 0)
+    if [[ "$cur_kb" =~ ^[0-9]+$ ]] && (( cur_kb > max_kb )); then
+        rm -rf -- "$cargo_target_base/debug/incremental" 2>/dev/null || true
+        cur_kb=$(du -sk "$cargo_target_base" 2>/dev/null | awk '{print $1}' || echo 0)
+        if [[ "$cur_kb" =~ ^[0-9]+$ ]] && (( cur_kb > max_kb )); then
+            rm -rf -- \
+                "$cargo_target_base/debug/deps" \
+                "$cargo_target_base/debug/build" \
+                "$cargo_target_base/debug/.fingerprint" \
+                "$cargo_target_base/debug/examples" 2>/dev/null || true
+        fi
+    fi
+}
+
+if (( prune_only )); then
+    hygiene_prune_targets
+    if (( quiet )); then
+        echo "HYGIENE_PRUNE: PASS | TARGET: $cargo_target_base"
+    else
+        echo "✔ Cargo target & sandbox hygiene prune complete ($cargo_target_base)."
+    fi
+    exit 0
+fi
+
+if (( ! mutants_list )); then
+    hygiene_prune_targets
+fi
 
 if (( ! mutants_list )); then
 IFS=$' \t\n' read -r _pre_fs _pre_kb _pre_mp <<< "$(probe_target_space "$cargo_target_base")"
@@ -249,27 +380,51 @@ if (( skip_footprint )); then
     fi
     footprint_tag=" | FOOTPRINT: SKIP"
 else
-    footprint_out=$("$script_dir/bench-footprint.sh" --smoke -q 2>&1) || footprint_rc=$?
+    release_tray_bin="$cargo_target_base/release/syspilot-tray"
     stale_release=0
     no_release=0
-    if [[ "$footprint_out" == *"STALE_RELEASE: YES"* ]]; then
-        stale_release=1
-    elif (( footprint_rc != 0 )) && [[ "$footprint_out" == *"binary not found"* ]]; then
+    if [[ ! -x "$release_tray_bin" ]]; then
         no_release=1
-    fi
-    if (( footprint_rc != 0 && !stale_release && !no_release )); then
-        echo "$footprint_out" > "$err_log"
-        if (( quiet )); then
-            echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: FAIL | TARGET: syspilot-workspace"
-            echo "DIAG_1: STEP=footprint;EXIT=1;TARGET=syspilot-workspace"
-            first_line=$(echo "$footprint_out" | head -n 1 | tr '|' '_')
-            echo "DIAG_2: SUMMARY=${first_line:-bench-footprint failed}"
-            echo "FULL_LOG: $err_log"
-        else
-            echo "bench-footprint failed:" >&2
-            echo "$footprint_out" >&2
+    else
+        watch_paths=()
+        for p in \
+            "$target_dir/crates/syspilot-tray" \
+            "$target_dir/crates/syspilot-core" \
+            "$target_dir/Cargo.toml" \
+            "$target_dir/Cargo.lock"; do
+            if [[ -e "$p" ]]; then
+                watch_paths+=("$p")
+            fi
+        done
+        if (( ${#watch_paths[@]} > 0 )); then
+            stale_hit=$(find "${watch_paths[@]}" \( -name target -o -name '*.orig' \) -prune -o -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) -newer "$release_tray_bin" -print -quit 2>/dev/null || true)
+            if [[ -n "$stale_hit" ]]; then
+                stale_release=1
+            fi
         fi
-        exit 1
+    fi
+
+    if (( !stale_release && !no_release )); then
+        footprint_out=$("$script_dir/bench-footprint.sh" --smoke -q 2>&1) || footprint_rc=$?
+        if [[ "$footprint_out" == *"STALE_RELEASE: YES"* ]]; then
+            stale_release=1
+        elif (( footprint_rc != 0 )) && [[ "$footprint_out" == *"binary not found"* ]]; then
+            no_release=1
+        fi
+        if (( footprint_rc != 0 && !stale_release && !no_release )); then
+            echo "$footprint_out" > "$err_log"
+            if (( quiet )); then
+                echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: FAIL | TARGET: syspilot-workspace"
+                echo "DIAG_1: STEP=footprint;EXIT=1;TARGET=syspilot-workspace"
+                first_line=$(echo "$footprint_out" | head -n 1 | tr '|' '_')
+                echo "DIAG_2: SUMMARY=${first_line:-bench-footprint failed}"
+                echo "FULL_LOG: $err_log"
+            else
+                echo "bench-footprint failed:" >&2
+                echo "$footprint_out" >&2
+            fi
+            exit 1
+        fi
     fi
     if (( stale_release || no_release )); then
         reason_tag="STALE_RELEASE"
@@ -277,7 +432,7 @@ else
             reason_tag="NO_RELEASE"
         fi
         if [[ "${SYSPILOT_STRICT_FOOTPRINT:-0}" == "1" ]]; then
-            echo "$footprint_out" > "$err_log"
+            printf '%s\n' "${footprint_out:-FOOTPRINT: FAIL | ${reason_tag}}" > "$err_log"
             if (( quiet )); then
                 echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: ${reason_tag} | TARGET: syspilot-workspace"
                 echo "DIAG_1: STEP=footprint;EXIT=1;TARGET=syspilot-tray"
@@ -307,12 +462,7 @@ else
             fi
             exit 1
         fi
-        ws_root="${SYSPILOT_PROJECT_ROOT:-$(cd -- "$script_dir/.." && pwd -P)}"
-        ws_target_base="${CARGO_TARGET_DIR:-$ws_root/target}"
-        if [[ "$ws_target_base" != /* ]]; then
-            ws_target_base="$ws_root/$ws_target_base"
-        fi
-        debug_tray_bin="$ws_target_base/debug/syspilot-tray"
+        debug_tray_bin="$cargo_target_base/debug/syspilot-tray"
         struct_out=""
         if ! struct_out=$("$script_dir/bench-footprint.sh" --smoke -q --bin "$debug_tray_bin" --structural-only 2>&1); then
             echo "$struct_out" > "$err_log"
@@ -552,8 +702,80 @@ if [[ -n "$mutants_target" ]] || (( mutants_diff )) || (( mutants_list )); then
 
     mut_err_tmp=""
     diff_tmp=""
-    trap 'rm -f -- "${mut_err_tmp:-}" "${diff_tmp:-}"' EXIT
+    mut_work_tmp=""
+    mut_out_tmp=""
+    mut_shim_dir=""
+    # shellcheck disable=SC2329
+    cleanup_mutants() {
+        rm -rf -- "${mut_err_tmp:-}" "${diff_tmp:-}" "${mut_work_tmp:-}" "${mut_out_tmp:-}" "${mut_shim_dir:-}" \
+            "$target_dir/mutants.out" "$target_dir/mutants.out.old" 2>/dev/null || true
+    }
+    trap cleanup_mutants EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     mut_err_tmp=$(mktemp "${TMPDIR:-/tmp}/syspilot-mutants-err.XXXXXX")
+
+    init_mutants_exec_env() {
+        local work_base="${SYSPILOT_MUTANTS_TMPDIR:-/var/tmp}"
+        [[ -d "$work_base" ]] || work_base="/var/tmp"
+        if [[ -z "$mut_work_tmp" ]]; then
+            mut_work_tmp=$(mktemp -d "${work_base}/syspilot-mutants-work.XXXXXX")
+        fi
+        if [[ -z "$mut_out_tmp" ]]; then
+            mut_out_tmp=$(mktemp -d "${work_base}/syspilot-mutants-out.XXXXXX")
+        fi
+        if [[ -z "$mut_shim_dir" ]]; then
+            mut_shim_dir=$(mktemp -d "${TMPDIR:-/tmp}/syspilot-mutants-shim.XXXXXX")
+            cat > "$mut_shim_dir/cargo" <<'SHIM_EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+real_cargo="${SYSPILOT_REAL_CARGO:?}"
+export CARGO="$real_cargo"
+if [[ "${1:-}" == "test" ]]; then
+    has_no_run=0
+    has_tray=0
+    has_dashdash=0
+    for a in "$@"; do
+        case "$a" in
+            --no-run) has_no_run=1 ;;
+            --package=syspilot-tray|--package=syspilot-tray@*|syspilot-tray) has_tray=1 ;;
+            --) has_dashdash=1 ;;
+        esac
+    done
+    if (( !has_no_run && has_tray )); then
+        if (( has_dashdash )); then
+            "$real_cargo" "$@" --skip dbus_test:: || exit $?
+            exec "$real_cargo" "$@" dbus_test::
+        else
+            "$real_cargo" "$@" -- --skip dbus_test:: || exit $?
+            exec "$real_cargo" "$@" -- dbus_test::
+        fi
+    fi
+fi
+exec "$real_cargo" "$@"
+SHIM_EOF
+            chmod +x "$mut_shim_dir/cargo"
+        fi
+    }
+
+    run_cargo_mutants_exec() {
+        init_mutants_exec_env
+        if [[ -n "${SYSPILOT_CARGO_MUTANTS_BIN:-}" ]] || { [[ "$real_cargo" == /usr/* || "$real_cargo" == "$HOME/.cargo/"* ]] && command -v cargo-mutants >/dev/null 2>&1; }; then
+            TMPDIR="$mut_work_tmp" \
+            CARGO_TARGET_DIR="$cargo_target_base" \
+            SYSPILOT_REAL_CARGO="$real_cargo" \
+            CARGO="$mut_shim_dir/cargo" \
+            "${SYSPILOT_CARGO_MUTANTS_BIN:-cargo-mutants}" mutants \
+                --copy-target=false --copy-vcs=false \
+                -o "$mut_out_tmp" "$@"
+        else
+            TMPDIR="$mut_work_tmp" \
+            CARGO_TARGET_DIR="$cargo_target_base" \
+            "$real_cargo" mutants \
+                --copy-target=false --copy-vcs=false \
+                -o "$mut_out_tmp" "$@"
+        fi
+    }
     if [[ -n "$mutants_target" ]]; then
         if [[ "$mutants_target" != *[\*\?\[]* && "$mutants_target" != *\]* && ! -f "$mutants_target" ]]; then
             rm -f -- "$mut_err_tmp"
@@ -592,8 +814,9 @@ if [[ -n "$mutants_target" ]] || (( mutants_diff )) || (( mutants_list )); then
                 rm -f -- "$mut_err_tmp"
             else
                 rm -f -- "$mut_err_tmp"
+                init_mutants_exec_env
                 printf 'MUTANTS_ESTIMATE: ~%d mutant(s) (%s:%s)\n' "$est_cnt" "$mut_pkg" "$mutants_target" >&2
-                mut_out=$(cargo mutants --in-place -p "$mut_pkg" -f "$mutants_target" -- "${mut_test_args[@]}" 2>&1) || mut_rc=$?
+                mut_out=$(run_cargo_mutants_exec -p "$mut_pkg" -f "$mutants_target" -- "${mut_test_args[@]}" 2>&1) || mut_rc=$?
             fi
         fi
     else
@@ -690,27 +913,26 @@ if [[ -n "$mutants_target" ]] || (( mutants_diff )) || (( mutants_list )); then
                 summary_line="Found 0 mutants in diff"
                 mut_rc=0
             else
+                init_mutants_exec_env
                 printf 'MUTANTS_ESTIMATE: ~%d mutant(s) (%d pkg(s), %d untracked file(s); recommend NotificationTimeoutSeconds>=1500)\n' "$est_total" "${#active_pkgs[@]}" "${#active_untracked[@]}" >&2
                 for pkg in "${active_pkgs[@]}"; do
                     resolve_mutants_pkg "$pkg"
                     pkg_rc=0
-                    pkg_out=$(cargo mutants --in-place --in-diff "$diff_tmp" -p "$pkg" -- "${mut_test_args[@]}" 2>&1) || pkg_rc=$?
+                    pkg_out=$(run_cargo_mutants_exec --in-diff "$diff_tmp" -p "$pkg" -- "${mut_test_args[@]}" 2>&1) || pkg_rc=$?
                     mut_out="${mut_out}${pkg_out}"$'\n'
                     if (( pkg_rc != 0 )); then
                         mut_rc=1
                     fi
-                    rm -rf "$target_dir/mutants.out" "$target_dir/mutants.out.old"
                 done
                 for ufile in "${active_untracked[@]}"; do
                     resolve_mutants_pkg "$ufile"
                     if [[ -n "$mut_pkg" ]]; then
                         u_rc=0
-                        u_out=$(cargo mutants --in-place -p "$mut_pkg" -f "$ufile" -- "${mut_test_args[@]}" 2>&1) || u_rc=$?
+                        u_out=$(run_cargo_mutants_exec -p "$mut_pkg" -f "$ufile" -- "${mut_test_args[@]}" 2>&1) || u_rc=$?
                         mut_out="${mut_out}${u_out}"$'\n'
                         if (( u_rc != 0 )); then
                             mut_rc=1
                         fi
-                        rm -rf "$target_dir/mutants.out" "$target_dir/mutants.out.old"
                     fi
                 done
             fi

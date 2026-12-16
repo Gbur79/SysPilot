@@ -27,6 +27,24 @@ const ISOLATED_DBUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop
 </busconfig>
 "#;
 
+struct ShutdownOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(tx) = self.0.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn wait_for_panic_shutdown(rx: tokio::sync::oneshot::Receiver<()>) {
+    if rx.await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 struct IsolatedTestDir {
     path: PathBuf,
 }
@@ -541,7 +559,9 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
     let allow_drv = Arc::clone(&allow_triage);
     let exit_tx_drv = exit_tx.clone();
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let driver = tokio::spawn(async move {
+        let _shutdown_guard = ShutdownOnDrop(Some(shutdown_tx));
         // Wait for updater_timer + triage_timer while allow_triage=false -> latches pending_pkg_check=true
         tokio::time::sleep(Duration::from_millis(80)).await;
         // Inject FsSignal::Fault before directory exists
@@ -585,28 +605,36 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
         let _ = exit_tx_drv.send(()).await;
     });
 
-    crate::run_daemon_loop(
-        crate::DaemonConfig {
-            status_path: loop_status_path.clone(),
-            poll_interval: Duration::from_millis(40),
-            gamemode_interval: Duration::from_millis(25),
-            sentinels_interval: Duration::from_millis(25),
-            updater_interval: Duration::from_millis(60),
-            triage_interval: Duration::from_millis(50),
-            fs_debounce: Duration::from_millis(10),
-            peripheral_tier1_interval: Duration::from_millis(35),
-            peripheral_tier2_interval: Duration::from_millis(45),
-            peripheral_tier2_adaptive: true,
-            initial_peripheral_probe: true,
-        },
-        &handle_loop,
-        &mut state,
-        &mut rt,
-        std::future::pending::<()>(),
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        crate::run_daemon_loop(
+            crate::DaemonConfig {
+                status_path: loop_status_path.clone(),
+                poll_interval: Duration::from_millis(40),
+                gamemode_interval: Duration::from_millis(25),
+                sentinels_interval: Duration::from_millis(25),
+                updater_interval: Duration::from_millis(60),
+                triage_interval: Duration::from_millis(50),
+                fs_debounce: Duration::from_millis(10),
+                peripheral_tier1_interval: Duration::from_millis(35),
+                peripheral_tier2_interval: Duration::from_millis(45),
+                peripheral_tier2_adaptive: true,
+                initial_peripheral_probe: true,
+                pkg_retry_delays: crate::PRODUCTION_PKG_RETRY_DELAYS,
+            },
+            &handle_loop,
+            &mut state,
+            &mut rt,
+            wait_for_panic_shutdown(shutdown_rx),
+        ),
     )
-    .await;
+    .await
+    .expect("Part 4 run_daemon_loop timed out");
 
-    driver.await.expect("driver task");
+    tokio::time::timeout(Duration::from_secs(2), driver)
+        .await
+        .expect("Part 4 driver join timed out")
+        .expect("driver task");
     assert_eq!(state.snapshot.peripherals.len(), 1);
     assert_eq!(state.snapshot.peripherals[0].name, "Mock Keyboard");
     assert_eq!(state.snapshot.status, "PRE_FLIGHT_ATTENTION");
@@ -668,18 +696,40 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
             peripheral_tier2_interval: Duration::from_secs(600),
             peripheral_tier2_adaptive: false,
             initial_peripheral_probe: false,
+            pkg_retry_delays: crate::PRODUCTION_PKG_RETRY_DELAYS,
         };
         if exit_via_handle {
             let h_clone = h.clone();
-            tokio::spawn(async move {
+            let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
+            let sd_task = tokio::spawn(async move {
+                let _guard = ShutdownOnDrop(Some(sd_tx));
                 tokio::time::sleep(Duration::from_millis(15)).await;
                 h_clone.shutdown().await;
             });
-            crate::run_daemon_loop(cfg, &h, &mut st, &mut runtime, std::future::pending::<()>())
-                .await;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::run_daemon_loop(
+                    cfg,
+                    &h,
+                    &mut st,
+                    &mut runtime,
+                    wait_for_panic_shutdown(sd_rx),
+                ),
+            )
+            .await
+            .expect("Part 5 exit_via_handle run_daemon_loop timed out");
+            tokio::time::timeout(Duration::from_secs(2), sd_task)
+                .await
+                .expect("Part 5 shutdown task join timed out")
+                .expect("Part 5 shutdown task");
             assert!(h.is_closed());
         } else {
-            crate::run_daemon_loop(cfg, &h, &mut st, &mut runtime, std::future::ready(())).await;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::run_daemon_loop(cfg, &h, &mut st, &mut runtime, std::future::ready(())),
+            )
+            .await
+            .expect("Part 5 immediate shutdown run_daemon_loop timed out");
             assert!(crate::shutdown_tray_handle(&h, Duration::from_secs(2)).await);
         }
     }
@@ -758,8 +808,10 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
     let retry_calls_drv = Arc::clone(&retry_calls);
     let exit_tx_retry_drv = exit_tx_retry.clone();
 
+    let (retry_shutdown_tx, retry_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let retry_driver = tokio::spawn(async move {
-        // 1. Trigger FsSignal::Dirty with updates_check_state = "failed" -> arms 5s pkg_retry_deadline
+        let _shutdown_guard = ShutdownOnDrop(Some(retry_shutdown_tx));
+        // 1. Trigger FsSignal::Dirty with updates_check_state = "failed" -> arms 50ms pkg_retry_deadline
         fs::write(
             &retry_status_drv,
             sample_status_json_with_check("PRE_FLIGHT_ATTENTION", 0, 0, 0, "failed", 1),
@@ -767,8 +819,8 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
         .expect("write failed status.json");
         let _ = fs_tx_retry_drv.send(crate::FsSignal::Dirty).await;
 
-        // Wait for pkg_retry_deadline select! arm to fire (5s backoff; poll up to 6s)
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        // Wait for pkg_retry_deadline select! arm to fire (50ms backoff; poll up to 1s)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let mut fired = false;
         while tokio::time::Instant::now() < deadline {
             if retry_calls_drv
@@ -780,7 +832,7 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
                 fired = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
             fired,
@@ -809,28 +861,40 @@ async fn run_refresh_and_daemon_loop_isolated_tests(observer_conn: &Connection) 
         let _ = exit_tx_retry_drv.send(()).await;
     });
 
-    crate::run_daemon_loop(
-        crate::DaemonConfig {
-            status_path: retry_status_path.clone(),
-            poll_interval: Duration::from_secs(60),
-            gamemode_interval: Duration::from_millis(25),
-            sentinels_interval: Duration::from_secs(60),
-            updater_interval: Duration::from_secs(60),
-            triage_interval: Duration::from_secs(60),
-            fs_debounce: Duration::from_millis(5),
-            peripheral_tier1_interval: Duration::from_secs(60),
-            peripheral_tier2_interval: Duration::from_secs(600),
-            peripheral_tier2_adaptive: false,
-            initial_peripheral_probe: false,
-        },
-        &handle_retry,
-        &mut state_retry,
-        &mut rt_retry,
-        std::future::pending::<()>(),
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::run_daemon_loop(
+            crate::DaemonConfig {
+                status_path: retry_status_path.clone(),
+                poll_interval: Duration::from_secs(60),
+                gamemode_interval: Duration::from_millis(25),
+                sentinels_interval: Duration::from_secs(60),
+                updater_interval: Duration::from_secs(60),
+                triage_interval: Duration::from_secs(60),
+                fs_debounce: Duration::from_millis(5),
+                peripheral_tier1_interval: Duration::from_secs(60),
+                peripheral_tier2_interval: Duration::from_secs(600),
+                peripheral_tier2_adaptive: false,
+                initial_peripheral_probe: false,
+                pkg_retry_delays: [
+                    Duration::from_millis(50),
+                    Duration::from_millis(150),
+                    Duration::from_millis(300),
+                ],
+            },
+            &handle_retry,
+            &mut state_retry,
+            &mut rt_retry,
+            wait_for_panic_shutdown(retry_shutdown_rx),
+        ),
     )
-    .await;
+    .await
+    .expect("Part 6 run_daemon_loop timed out");
 
-    retry_driver.await.expect("retry driver task");
+    tokio::time::timeout(Duration::from_secs(2), retry_driver)
+        .await
+        .expect("Part 6 retry_driver join timed out")
+        .expect("retry driver task");
     assert_eq!(
         state_retry.snapshot.updates_check_state,
         syspilot_core::UpdateCheckState::Failed
@@ -957,6 +1021,8 @@ fn test_dbus_session_gamemode_and_sni_resilience() {
         .build()
         .expect("build current_thread runtime for isolated D-Bus test");
     rt.block_on(async {
-        run_isolated_dbus_suite().await;
+        tokio::time::timeout(Duration::from_secs(12), run_isolated_dbus_suite())
+            .await
+            .expect("isolated D-Bus suite timed out");
     });
 }

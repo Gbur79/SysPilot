@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.21] - 2026-12-16
+
+### Fixed & Hardened / Peripheral Wake Detection & DualLink Polling (`BP-NEON-20261216-PERIPH-WAKE-02`)
+- **Passive `0x00/0xBF` Link Edge Escalation (`crates/syspilot-core/src/peripheral_power.rs`, `crates/syspilot-tray/src/main.rs`):** Replaced passive `60s` Tier 1-only ticks with `PeripheralRefreshMode::Tier1Link` (`PeripheralRefreshMode::{Tier1, Tier1Link, Full}` + `PeripheralRefreshResult { devices, escalated_full }`), running a fast dongle-NVRAM `0x00/0xBF` check under a single non-blocking `flock` and escalating directly into a `Full` probe (without double `0xBF` queries) whenever any paired peripheral connects/wakes or disconnects (`<= 60s` wake recovery instead of up to `10 min`).
+- **In-Memory Link Tracker, Exponential Backoff & Transactional Multi-Dongle Commit (`crates/syspilot-core/src/peripheral_power.rs`):** Added `PeripheralLinkTracker` (`SlotLinkState`) in `syspilot-tray` without altering `peripheral-battery.json` schema v1, featuring exponential tick backoff (`60s -> 120s -> 240s -> 600s`) on persistent `0xBF connected == true` vs `online == false` mismatches, hotplug pruning of unplugged dongles, multi-dongle ordering and legacy `0x05` sibling retention, and atomic `working_tracker` commits (rolling back partial multi-dongle mutations on transport errors).
+- **Eliminated `razerkbd/device_serial` (`tx=0xFF`) Polling & Gated `razerkbd` Reads (`crates/syspilot-core/src/peripheral_power.rs`):** Gated `read_openrazer_keyboard_at()` behind `0x00/0xBF` `primary_connected == true`, removed `device_serial` reads (eliminating kernel `tx=0xFF` errors), and canonicalized `razer_lkg` keys to `{vid:04x}:{pid:04x}:pid{pid:04x}` (preserving/migrating legacy `tx9f` serials and updating LKG unconditionally when `charge_level > 0`).
+- **Non-Flip Retention, 1-Miss Transient Protection & `613s` Non-Harmonic `Full` Cadence (`crates/syspilot-core/src/peripheral_power.rs`, `crates/syspilot-tray/src/main.rs`):** Retained cached `tier2_devices` across `flock` contention and non-`0x05` `0x00/0xBF` errors (removing `mark_retained_devices_offline()`), added 1-miss retention (`find_retained_online_device`) on transient slave `0x82`/`0x80` failures while keeping `reject_zero_unplugged` immediate-offline, and moved `PERIPHERAL_TIER2_NORMAL_INTERVAL` to `613s` (reset on `Tier1Link -> Full` escalations) to break `600s` harmonic phase-lock with `openrazer-daemon`.
+
 ## [2.1.20] - 2026-12-16
 
 ### Changed / Dependency Maintenance (`ISSUE-20261216T085010969869-ED9B`)

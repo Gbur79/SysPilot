@@ -177,6 +177,8 @@ cp target/release/syspilot target/release/syspilot-tray target/release/syspilot-
 install -Dm755 bin/syspilot ~/.local/lib/syspilot/bin/syspilot
 
 # Optional (source installs with Razer 1532:0290/0292/00b6/00b7 devices; packaged builds install this automatically):
+# If upgrading from an older source install with the legacy 60- rule, remove it first:
+# sudo rm -f /etc/udev/rules.d/60-razer-hyperspeed-uaccess.rules
 sudo install -Dm644 packaging/65-razer-hyperspeed-uaccess.rules /etc/udev/rules.d/65-razer-hyperspeed-uaccess.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw
 ```

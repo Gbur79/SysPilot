@@ -27,6 +27,7 @@ mutants_list=0
 run_cov=0
 gui_smoke=0
 skip_footprint=0
+mutants_only="${SYSPILOT_MUTANTS_ONLY:-0}"
 prune_only=0
 cov_fail_under="${SYSPILOT_COV_FAIL_UNDER:-}"
 while (( $# > 0 )); do
@@ -41,6 +42,10 @@ while (( $# > 0 )); do
             ;;
         --skip-footprint)
             skip_footprint=1
+            shift
+            ;;
+        --mutants-only|--skip-prechecks)
+            mutants_only=1
             shift
             ;;
         --prune-targets)
@@ -87,6 +92,20 @@ while (( $# > 0 )); do
 done
 if (( mutants_list )) && [[ -z "$mutants_target" && -z "$mutants_filter" ]]; then
     mutants_diff=1
+fi
+if [[ "$mutants_only" != "0" && "$mutants_only" != "1" ]]; then
+    echo "Error: SYSPILOT_MUTANTS_ONLY must be 0 or 1 (got: $mutants_only)" >&2
+    exit 2
+fi
+if (( mutants_only )); then
+    if [[ -z "$mutants_target" && -z "$mutants_filter" ]] && (( !mutants_diff && !mutants_list )); then
+        echo "Error: --mutants-only requires --mutants, --mutants-filter, or --mutants-diff" >&2
+        exit 2
+    fi
+    if (( run_cov || gui_smoke )); then
+        echo "Error: --mutants-only cannot be combined with --cov or --gui-smoke" >&2
+        exit 2
+    fi
 fi
 
 if [[ ! -d "$target_dir" || (! -f "$target_dir/Cargo.toml" && ! -d "$target_dir/crates") ]]; then
@@ -278,6 +297,7 @@ if [[ -n "${_pre_kb:-}" && "$_pre_kb" =~ ^[0-9]+$ ]] && (( _pre_kb < 262144 )); 
     fi
     exit 1
 fi
+if (( ! mutants_only )); then
 # 1. Formatting
 fmt_out=""
 if ! fmt_out=$(cargo fmt --check 2>&1); then
@@ -685,6 +705,7 @@ PY
     cov_tag=" | COV: PASS (${cov_summary})"
 fi
 fi
+fi
 
 # 5. Optional Surgical Mutation Testing (--mutants <file>, --mutants-filter <regex>, --mutants-diff, or --mutants-list)
 mutants_tag=""
@@ -725,6 +746,45 @@ if [[ -n "$mutants_target" ]] || [[ -n "$mutants_filter" ]] || (( mutants_diff )
             */tests/*|*/tests.rs|*/mock_rig.rs|*_test.rs) return 0 ;;
             *) return 1 ;;
         esac
+    }
+
+    core_stage0_filter="${SYSPILOT_CORE_STAGE0_FILTER:-}"
+    core_stage0_preset=0
+    if [[ "${SYSPILOT_CORE_STAGE0_FILTER+x}" == "x" ]]; then
+        core_stage0_preset=1
+    fi
+    resolve_core_stage0_filter() {
+        (( core_stage0_preset )) && return 0
+        core_stage0_filter=""
+        local -a stems=()
+        local p stem seen s cand
+        for p in "$@"; do
+            case "$p" in
+                crates/syspilot-core/src/*.rs|*/crates/syspilot-core/src/*.rs)
+                    stem="${p##*/}"
+                    stem="${stem%.rs}"
+                    case "$stem" in
+                        lib|tests|mock_rig|*_test) continue ;;
+                    esac
+                    seen=0
+                    for s in ${stems[@]+"${stems[@]}"}; do
+                        if [[ "$s" == "$stem" ]]; then
+                            seen=1
+                            break
+                        fi
+                    done
+                    (( seen )) || stems+=("$stem")
+                    ;;
+            esac
+        done
+        if (( ${#stems[@]} == 1 )); then
+            cand="${stems[0]}::tests::"
+            local list_chk
+            list_chk=$("$real_cargo" test --locked -p syspilot-core --lib "$cand" -- --list 2>/dev/null || true)
+            if grep -qE "^${stems[0]}::tests::.*: test$" <<< "$list_chk"; then
+                core_stage0_filter="$cand"
+            fi
+        fi
     }
 
     mut_err_tmp=""
@@ -790,11 +850,20 @@ export CARGO="$real_cargo"
 if [[ "${1:-}" == "test" ]]; then
     has_no_run=0
     has_tray=0
+    has_core=0
     has_dashdash=0
+    after_dashdash_has_filter=0
     for a in "$@"; do
+        if (( has_dashdash )); then
+            if [[ "$a" != -* ]]; then
+                after_dashdash_has_filter=1
+            fi
+            continue
+        fi
         case "$a" in
             --no-run) has_no_run=1 ;;
             --package=syspilot-tray|--package=syspilot-tray@*|syspilot-tray|syspilot-tray@*) has_tray=1 ;;
+            --package=syspilot-core|--package=syspilot-core@*|syspilot-core|syspilot-core@*) has_core=1 ;;
             --) has_dashdash=1 ;;
         esac
     done
@@ -806,6 +875,33 @@ if [[ "${1:-}" == "test" ]]; then
             "$real_cargo" "$@" -- --skip dbus_test:: || exit $?
             exec "$real_cargo" "$@" -- dbus_test::
         fi
+    elif (( !has_no_run && has_core && !after_dashdash_has_filter )); then
+        stage0="${SYSPILOT_CORE_STAGE0_FILTER:-}"
+        core_slow_tests=(
+            tests::test_firmware_cache_probe_and_triage_bypass
+            tests::test_check_official_updates_at_timeout_and_healing
+            tests::test_detached_gui_reaper_isolation
+            tests::test_terminal_spawn_lifecycle_and_reaper_panic_isolation
+            tests::test_subprocess_timeout_enforcement_and_kill_on_drop
+            tests::test_copilot_timeout_enforcement
+            tests::test_terminal_callback_executed_on_exit
+        )
+        if [[ "$stage0" != "peripheral_power::tests::" ]]; then
+            core_slow_tests+=(peripheral_power::tests::test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev)
+        fi
+        sep=()
+        (( has_dashdash )) || sep=(--)
+        skip_args=()
+        for t in "${core_slow_tests[@]}"; do
+            skip_args+=(--skip "$t")
+        done
+        if [[ -n "$stage0" ]]; then
+            "$real_cargo" "$@" ${sep[@]+"${sep[@]}"} "$stage0" || exit $?
+            "$real_cargo" "$@" ${sep[@]+"${sep[@]}"} --skip "$stage0" "${skip_args[@]}" || exit $?
+        else
+            "$real_cargo" "$@" ${sep[@]+"${sep[@]}"} "${skip_args[@]}" || exit $?
+        fi
+        exec "$real_cargo" "$@" ${sep[@]+"${sep[@]}"} "${core_slow_tests[@]}"
     fi
 fi
 exec "$real_cargo" "$@"
@@ -840,6 +936,7 @@ SHIM_EOF
             TMPDIR="$mut_work_tmp" \
             CARGO_TARGET_DIR="$cargo_target_base" \
             SYSPILOT_REAL_CARGO="$real_cargo" \
+            SYSPILOT_CORE_STAGE0_FILTER="$core_stage0_filter" \
             CARGO="$mut_shim_dir/cargo" \
             "$mutants_bin" mutants \
                 --copy-target=false --copy-vcs=false \
@@ -848,6 +945,7 @@ SHIM_EOF
             TMPDIR="$mut_work_tmp" \
             CARGO_TARGET_DIR="$cargo_target_base" \
             SYSPILOT_REAL_CARGO="$real_cargo" \
+            SYSPILOT_CORE_STAGE0_FILTER="$core_stage0_filter" \
             CARGO="$mut_shim_dir/cargo" \
             "$real_cargo" mutants \
                 --copy-target=false --copy-vcs=false \
@@ -900,6 +998,7 @@ SHIM_EOF
                 mut_out="filter matched 0 mutants in ${mutants_target} for regex: ${mutants_filter}"
             else
                 rm -f -- "$mut_err_tmp"
+                resolve_core_stage0_filter "$mutants_target"
                 init_mutants_exec_env
                 mark_mutants_dirty_pkg "$mut_pkg"
                 printf 'MUTANTS_ESTIMATE: ~%d mutant(s) (%s:%s%s)\n' "$est_cnt" "$mut_pkg" "$mutants_target" "${mutants_filter:+, filter:${mutants_filter}}" >&2
@@ -956,6 +1055,9 @@ SHIM_EOF
                 mfile="${pair#*|}"
                 resolve_mutants_pkg "$mfile"
                 [[ -n "$mut_pkg" ]] || resolve_mutants_pkg "$pkg"
+                if [[ "$mut_pkg" == "syspilot-core" ]]; then
+                    resolve_core_stage0_filter "$mfile"
+                fi
                 mark_mutants_dirty_pkg "$mut_pkg"
                 pkg_rc=0
                 pkg_out=$(run_cargo_mutants_exec -p "$mut_pkg" -f "$mfile" ${filter_args[@]+"${filter_args[@]}"} -- "${mut_test_args[@]}" 2>&1) || pkg_rc=$?
@@ -1010,6 +1112,7 @@ SHIM_EOF
             list_failed_rc=0
             active_pkgs=()
             active_untracked=()
+            core_diff_files=()
             for pkg in "${diff_pkgs[@]}"; do
                 list_rc=0
                 list_out=$(cargo mutants --list --in-diff "$diff_tmp" -p "$pkg" ${filter_args[@]+"${filter_args[@]}"} 2>"$mut_err_tmp") || list_rc=$?
@@ -1027,6 +1130,11 @@ SHIM_EOF
                 elif (( cnt > 0 )); then
                     active_pkgs+=("$pkg")
                     est_total=$((est_total + cnt))
+                    if [[ "$pkg" == "syspilot-core" ]]; then
+                        while IFS= read -r mfile; do
+                            [[ -n "$mfile" ]] && core_diff_files+=("$mfile")
+                        done < <(printf '%s\n' "$list_out" | sed -n 's/^\([^:]*\.rs\):.*/\1/p' | sort -u)
+                    fi
                 fi
             done
             for ufile in "${untracked_rs[@]}"; do
@@ -1048,6 +1156,9 @@ SHIM_EOF
                     elif (( cnt > 0 )); then
                         active_untracked+=("$ufile")
                         est_total=$((est_total + cnt))
+                        if [[ "$mut_pkg" == "syspilot-core" ]]; then
+                            core_diff_files+=("$ufile")
+                        fi
                     fi
                 fi
             done
@@ -1073,6 +1184,9 @@ SHIM_EOF
                 summary_line="Found 0 mutants in diff"
                 mut_rc=0
             else
+                if (( ${#core_diff_files[@]} > 0 )); then
+                    resolve_core_stage0_filter "${core_diff_files[@]}"
+                fi
                 init_mutants_exec_env
                 printf 'MUTANTS_ESTIMATE: ~%d mutant(s) (%d pkg(s), %d untracked file(s); recommend NotificationTimeoutSeconds>=1500)\n' "$est_total" "${#active_pkgs[@]}" "${#active_untracked[@]}" >&2
                 for pkg in "${active_pkgs[@]}"; do
@@ -1119,7 +1233,13 @@ SHIM_EOF
     mutants_tag=" | MUTANTS: PASS (${summary_line:-clean})"
 fi
 
-if (( quiet )); then
+if (( mutants_only )); then
+    if (( quiet )); then
+        echo "RUST_VERIFY: PASS | PRECHECKS: SKIPPED${mutants_tag} | TARGET: syspilot-workspace"
+    else
+        echo "✔ Mutation checks passed (prechecks skipped via --mutants-only)${mutants_tag}."
+    fi
+elif (( quiet )); then
     echo "RUST_VERIFY: PASS | TESTS: core: ${core_count} | cli: ${cli_count} | tray: ${tray_count} | gui: ${gui_count} | Total: ${total_tests}/${total_tests} | CLIPPY: CLEAN | FMT: CLEAN | LINT: CLEAN${gui_smoke_tag}${footprint_tag}${cov_tag}${mutants_tag} | TARGET: syspilot-workspace"
 else
     echo "✔ All Rust checks passed: fmt, clippy, universalism lint, ${total_tests} tests (core: ${core_count}, cli: ${cli_count}, tray: ${tray_count}, gui: ${gui_count}), and footprint benchmark${gui_smoke_tag}${cov_tag}${mutants_tag}."

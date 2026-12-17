@@ -186,4 +186,9 @@ elif ((start_service)); then
     printf 'Error: systemctl not found; cannot satisfy --start\n' >&2
     exit 1
 fi
+udev_rules_dir="${SYSPILOT_UDEV_RULES_DIR:-/etc/udev/rules.d}"
+if [[ -e "$udev_rules_dir/60-razer-hyperspeed-uaccess.rules" ]]; then
+    printf 'Notice: legacy %s/60-razer-hyperspeed-uaccess.rules detected; migrate to 65-razer-hyperspeed-uaccess.rules:\n  sudo rm -f %s/60-razer-hyperspeed-uaccess.rules && sudo install -Dm644 packaging/65-razer-hyperspeed-uaccess.rules %s/65-razer-hyperspeed-uaccess.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw\n' \
+        "$udev_rules_dir" "$udev_rules_dir" "$udev_rules_dir" >&2
+fi
 printf 'Installed %s, %s/syspilot-gui, %s/syspilot (Rust CLI), and %s/syspilot (fallback)\n' "$dest" "$dest_dir" "$dest_dir" "$lib_bin_dir"

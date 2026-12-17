@@ -39,7 +39,7 @@ unset SYSPILOT_SYS_HEALTH SYSPILOT_MAX_STATUS_AGE SYSPILOT_TERMINAL SYSPILOT_COP
 export SYSPILOT_SHELL_FALLBACK_BIN="${SYSPILOT_SHELL_FALLBACK_BIN:-$project_root/bin/syspilot}"
 
 tests_passed=0
-total_tests=23
+total_tests=24
 current_test=""
 
 fail() {
@@ -740,7 +740,8 @@ pass_step
 current_test="build_and_install_systemctl_matrix"
 unset CARGO_TARGET_DIR
 td="$sandbox/install-matrix"
-mkdir -p "$td/repo/dev-tools" "$td/repo/bin" "$td/repo/systemd" "$td/mock-bin" "$td/home/.local/bin" "$td/config"
+mkdir -p "$td/repo/dev-tools" "$td/repo/bin" "$td/repo/systemd" "$td/mock-bin" "$td/home/.local/bin" "$td/config" "$td/udev-empty"
+export SYSPILOT_UDEV_RULES_DIR="$td/udev-empty"
 cp "$project_root/dev-tools/build-and-install.sh" "$td/repo/dev-tools/build-and-install.sh"
 cp "$project_root/systemd/syspilot-tray.service" "$td/repo/systemd/syspilot-tray.service"
 chmod +x "$td/repo/dev-tools/build-and-install.sh"
@@ -1224,6 +1225,140 @@ if compgen -G "/dev/dri/renderD*" >/dev/null; then
     [[ "$(cat "$t23_td/gui.cnt")" == "1" ]] || { rm -rf "$t23_td"; fail "smoke-gui.sh must NOT retry non-EGL errors (count=$(cat "$t23_td/gui.cnt"))"; }
 fi
 rm -rf "$t23_td"
+pass_step
+
+# -----------------------------------------------------------------------------
+# Test 24: syspilot-core multi-stage shim, --mutants-only, & udev 60- notice
+# -----------------------------------------------------------------------------
+current_test="verify_rust_core_shim_mutants_only_and_udev_notice"
+t24_td=$(mktemp -d "/tmp/syspilot-test-t24.XXXXXX")
+mkdir -p "$t24_td/bin" "$t24_td/dev-tools" "$t24_td/crates/syspilot-core/src" "$t24_td/target/debug" "$t24_td/vt" "$t24_td/udev"
+printf '[workspace]\n' > "$t24_td/Cargo.toml"
+printf 'pub fn core_stub() -> bool { true }\n' > "$t24_td/crates/syspilot-core/src/peripheral_power.rs"
+printf '#!/usr/bin/env bash\necho "LINT_UNIVERSALISM: PASS"\n' > "$t24_td/dev-tools/lint-universalism.sh"
+printf '#!/usr/bin/env bash\necho "FOOTPRINT: PASS | PRIVATE_DIRTY: 0KB | PSS: 0KB | THREADS: 4 | FDS: 12"\n' > "$t24_td/dev-tools/bench-footprint.sh"
+cp "$project_root/dev-tools/verify-rust.sh" "$t24_td/dev-tools/verify-rust.sh"
+chmod +x "$t24_td/dev-tools/lint-universalism.sh" "$t24_td/dev-tools/bench-footprint.sh" "$t24_td/dev-tools/verify-rust.sh"
+
+cat > "$t24_td/bin/cargo" <<EOF
+#!/usr/bin/env bash
+echo "CARGO:\$*" >> "$t24_td/calls.log"
+if [[ "\$1" == "test" ]]; then
+    if [[ " \$* " == *" --list"* ]]; then
+        if [[ " \$* " == *"peripheral_power::tests::"* ]]; then
+            echo "peripheral_power::tests::test_stub: test"
+        fi
+        exit 0
+    fi
+    if [[ " \$* " == *"-- peripheral_power::tests::"* ]]; then
+        if [[ "\${STUB_STAGE0_FAIL:-0}" == "1" ]]; then
+            exit 101
+        fi
+    elif [[ " \$* " == *" --skip tests::test_firmware_cache_probe_and_triage_bypass"* ]]; then
+        if [[ "\${STUB_STAGE1_FAIL:-0}" == "1" ]]; then
+            exit 101
+        fi
+    fi
+    exit 0
+elif [[ "\$1" == "mutants" && " \$* " == *" --list "* ]]; then
+    echo "crates/syspilot-core/src/peripheral_power.rs:1: pub fn core_stub() -> bool"
+fi
+exit 0
+EOF
+cat > "$t24_td/bin/cargo-mutants" <<EOF
+#!/usr/bin/env bash
+echo "MUTANTS_BIN:\$*" >> "$t24_td/calls.log"
+[[ "\$1" == "mutants" ]] || exit 2
+"\$CARGO" test --no-run --verbose --package=syspilot-core@2.1.22 --lib || exit \$?
+"\$CARGO" test --verbose --package=syspilot-core@2.1.22 --lib || exit \$?
+echo "1 mutants tested in 1s: 1 caught"
+exit 0
+EOF
+chmod +x "$t24_td/bin/cargo" "$t24_td/bin/cargo-mutants"
+(
+    cd "$t24_td"
+    git init -q
+    git config user.email "test@localhost"
+    git config user.name "Test"
+    git add .
+    git commit -q -m "init"
+)
+printf 'pub fn core_stub() -> bool { false }\n' > "$t24_td/crates/syspilot-core/src/peripheral_power.rs"
+
+# 24a. --mutants-only fail-closed guards
+if PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" "$t24_td/dev-tools/verify-rust.sh" --mutants-only -q >/dev/null 2>&1; then
+    rm -rf "$t24_td"
+    fail "--mutants-only without --mutants* must fail closed"
+fi
+if PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" "$t24_td/dev-tools/verify-rust.sh" --mutants-only --mutants-diff --cov -q >/dev/null 2>&1; then
+    rm -rf "$t24_td"
+    fail "--mutants-only combined with --cov must fail closed"
+fi
+
+# 24b. --mutants-only + --mutants-diff + --mutants-filter skips prechecks and runs 3-stage core shim
+: > "$t24_td/calls.log"
+t24_pass=$(SYSPILOT_MUTANTS_TMPDIR="$t24_td/vt" PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" SYSPILOT_CARGO_MUTANTS_BIN="$t24_td/bin/cargo-mutants" "$t24_td/dev-tools/verify-rust.sh" --mutants-only --mutants-diff --mutants-filter 'core_stub' -q 2>&1) || { rm -rf "$t24_td"; fail "verify-rust.sh --mutants-only --mutants-diff --mutants-filter failed: $t24_pass"; }
+[[ "$t24_pass" == *"PRECHECKS: SKIPPED"* && "$t24_pass" == *"MUTANTS: PASS"* ]] || { rm -rf "$t24_td"; fail "unexpected --mutants-only output: $t24_pass"; }
+if grep -qE "^CARGO:(fmt|clippy)" "$t24_td/calls.log"; then
+    rm -rf "$t24_td"
+    fail "--mutants-only must skip cargo fmt and clippy"
+fi
+grep -q -- "-- peripheral_power::tests::" "$t24_td/calls.log" || { rm -rf "$t24_td"; fail "syspilot-core Stage 0 peripheral_power::tests:: missing"; }
+grep -q -- "--skip peripheral_power::tests:: --skip tests::test_firmware_cache_probe_and_triage_bypass" "$t24_td/calls.log" || { rm -rf "$t24_td"; fail "syspilot-core Stage 1 skip missing"; }
+grep -q -- "-- tests::test_firmware_cache_probe_and_triage_bypass" "$t24_td/calls.log" || { rm -rf "$t24_td"; fail "syspilot-core Stage 2 slow tests missing"; }
+
+# 24c. Stage 0 failure short-circuits Stage 1 & Stage 2
+: > "$t24_td/calls.log"
+if SYSPILOT_MUTANTS_TMPDIR="$t24_td/vt" PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" SYSPILOT_CARGO_MUTANTS_BIN="$t24_td/bin/cargo-mutants" STUB_STAGE0_FAIL=1 "$t24_td/dev-tools/verify-rust.sh" --mutants-only --mutants-diff --mutants-filter 'core_stub' -q >"$t24_td/s0.out" 2>&1; then
+    rm -rf "$t24_td"
+    fail "Stage 0 fail should propagate failure"
+fi
+if grep -q -- "--skip tests::test_firmware_cache_probe_and_triage_bypass" "$t24_td/calls.log"; then
+    rm -rf "$t24_td"
+    fail "Stage 1 must not run when Stage 0 fails"
+fi
+
+# 24d. 2-stage fallback (preset empty STAGE0) + Stage 1 fail short-circuits Stage 2
+: > "$t24_td/calls.log"
+if SYSPILOT_CORE_STAGE0_FILTER="" SYSPILOT_MUTANTS_TMPDIR="$t24_td/vt" PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" SYSPILOT_CARGO_MUTANTS_BIN="$t24_td/bin/cargo-mutants" STUB_STAGE1_FAIL=1 "$t24_td/dev-tools/verify-rust.sh" --mutants-only --mutants-diff --mutants-filter 'core_stub' -q >"$t24_td/s1.out" 2>&1; then
+    rm -rf "$t24_td"
+    fail "Stage 1 fail should propagate failure"
+fi
+grep -q -- "peripheral_power::tests::test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev" "$t24_td/calls.log" || { rm -rf "$t24_td"; fail "2-stage mode should skip slow hidraw test in Stage 1"; }
+if grep -q -- "-- tests::test_firmware_cache_probe_and_triage_bypass" "$t24_td/calls.log"; then
+    rm -rf "$t24_td"
+    fail "Stage 2 must not run when Stage 1 fails"
+fi
+
+# 24e. build-and-install.sh legacy 60-razer-hyperspeed-uaccess.rules migration notice
+mkdir -p "$t24_td/repo/dev-tools" "$t24_td/repo/bin" "$t24_td/home/.local/bin" "$t24_td/config" "$t24_td/state"
+cp "$project_root/dev-tools/build-and-install.sh" "$t24_td/repo/dev-tools/build-and-install.sh"
+chmod +x "$t24_td/repo/dev-tools/build-and-install.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$t24_td/repo/bin/syspilot"
+chmod +x "$t24_td/repo/bin/syspilot"
+cat > "$t24_td/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "build" ]]; then
+    mkdir -p target/release
+    for b in syspilot syspilot-tray syspilot-gui; do
+        printf '#!/usr/bin/env bash\nexit 0\n' > "target/release/$b"
+        chmod +x "target/release/$b"
+    done
+fi
+exit 0
+EOF
+cat > "$t24_td/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$t24_td/bin/cargo" "$t24_td/bin/systemctl"
+udev_clean_err=$(PATH="$t24_td/bin:$PATH" HOME="$t24_td/home" XDG_BIN_HOME="$t24_td/home/.local/bin" XDG_CONFIG_HOME="$t24_td/config" XDG_STATE_HOME="$t24_td/state" SYSPILOT_UDEV_RULES_DIR="$t24_td/udev" "$t24_td/repo/dev-tools/build-and-install.sh" --release-only 2>&1 >/dev/null) || { rm -rf "$t24_td"; fail "build-and-install clean udev failed"; }
+[[ "$udev_clean_err" != *"60-razer-hyperspeed-uaccess.rules"* ]] || { rm -rf "$t24_td"; fail "unexpected 60- udev notice when absent"; }
+touch "$t24_td/udev/60-razer-hyperspeed-uaccess.rules"
+udev_warn_err=$(PATH="$t24_td/bin:$PATH" HOME="$t24_td/home" XDG_BIN_HOME="$t24_td/home/.local/bin" XDG_CONFIG_HOME="$t24_td/config" XDG_STATE_HOME="$t24_td/state" SYSPILOT_UDEV_RULES_DIR="$t24_td/udev" "$t24_td/repo/dev-tools/build-and-install.sh" --release-only 2>&1 >/dev/null) || { rm -rf "$t24_td"; fail "build-and-install legacy udev failed"; }
+[[ "$udev_warn_err" == *"legacy $t24_td/udev/60-razer-hyperspeed-uaccess.rules detected"* ]] || { rm -rf "$t24_td"; fail "missing legacy 60- udev migration notice: $udev_warn_err"; }
+
+rm -rf "$t24_td"
 pass_step
 
 # -----------------------------------------------------------------------------

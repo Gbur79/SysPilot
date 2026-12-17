@@ -19,7 +19,39 @@ pub const LOW_BATTERY_HYSTERESIS_PCT: u8 = 5;
 pub const MAX_DEVICE_LOW_BATT_THRESHOLD_PCT: u8 = 50;
 pub const TIGHT_POLLING_THRESHOLD_PCT: u8 = 15;
 const RAZER_VENDOR_ID: u16 = 0x1532;
-const SUPPORTED_RAZER_HYPERSPEED_PIDS: &[u16] = &[0x0290];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RazerPidSpec {
+    pid: u16,
+    kind: PeripheralKind,
+    is_wired: bool,
+    wireless_sibling_pid: Option<u16>,
+}
+const SUPPORTED_RAZER_PID_SPECS: &[RazerPidSpec] = &[
+    RazerPidSpec {
+        pid: 0x0290,
+        kind: PeripheralKind::Keyboard,
+        is_wired: false,
+        wireless_sibling_pid: None,
+    },
+    RazerPidSpec {
+        pid: 0x0292,
+        kind: PeripheralKind::Keyboard,
+        is_wired: true,
+        wireless_sibling_pid: Some(0x0290),
+    },
+    RazerPidSpec {
+        pid: 0x00B7,
+        kind: PeripheralKind::Mouse,
+        is_wired: false,
+        wireless_sibling_pid: None,
+    },
+    RazerPidSpec {
+        pid: 0x00B6,
+        kind: PeripheralKind::Mouse,
+        is_wired: true,
+        wireless_sibling_pid: Some(0x00B7),
+    },
+];
 const RAZER_CONTROL_INTERFACE_NUM: &str = "02";
 const RAZER_KEYBOARD_PROTOCOL: &str = "01";
 const RAZER_REPORT_LEN: usize = 90;
@@ -53,6 +85,7 @@ const CMD_ID_GET_DPI_XY: u8 = 0x85;
 const CMD_SIZE_GET_DPI_XY: u8 = 0x07;
 const RAZER_VARSTORE: u8 = 0x01;
 const RAZER_TX_MODULUS: u8 = 31;
+const RAZER_LEGACY_SLAVE_TX: u8 = 0x1f;
 const CMD_CLASS_POWER: u8 = 0x07;
 const CMD_ID_GET_BATTERY: u8 = 0x80;
 const CMD_ID_GET_LOW_BATT_THRESHOLD: u8 = 0x82;
@@ -196,6 +229,7 @@ pub struct SlotLinkState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeripheralLinkTracker {
     pub slots: BTreeMap<(u16, u16), SlotLinkState>,
+    pub wired_pids: BTreeSet<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -747,6 +781,14 @@ pub fn resolve_razer_pid_name_at(sys_root: &Path, pid: u16) -> String {
     format!("Razer Device (0x{pid:04X})")
 }
 
+fn razer_pid_spec(pid: u16) -> Option<&'static RazerPidSpec> {
+    SUPPORTED_RAZER_PID_SPECS.iter().find(|s| s.pid == pid)
+}
+
+fn is_wired_razer_pid(pid: u16) -> bool {
+    razer_pid_spec(pid).is_some_and(|s| s.is_wired)
+}
+
 fn infer_razer_pid_kind(pid: u16, name: &str) -> PeripheralKind {
     if let Some(&(_, _, kind)) = KNOWN_RAZER_PIDS.iter().find(|&&(p, _, _)| p == pid) {
         return kind;
@@ -859,7 +901,7 @@ fn discover_razer_control_hidraw_nodes(
         let Some((vid, pid)) = parse_hid_id(&uevent) else {
             continue;
         };
-        if vid != RAZER_VENDOR_ID || !SUPPORTED_RAZER_HYPERSPEED_PIDS.contains(&pid) {
+        if vid != RAZER_VENDOR_ID || razer_pid_spec(pid).is_none() {
             continue;
         }
         let Some(usb_iface_dir) = fs::canonicalize(&dev_dir)
@@ -940,26 +982,47 @@ enum KeyboardSlotMode<'a> {
     CoveredByOpenRazer(Option<&'a str>),
 }
 
-pub fn read_openrazer_keyboard_at(
+struct OpenRazerProbeSpec {
+    driver_name: &'static str,
+    kind: PeripheralKind,
+    default_name: &'static str,
+    legacy_tx_suffix: Option<&'static str>,
+}
+
+fn parse_openrazer_dpi(raw: &str) -> Option<(u16, u16)> {
+    let (x_str, y_str) = raw.trim().split_once(':')?;
+    let x = x_str.trim().parse::<u16>().ok()?;
+    let y = y_str.trim().parse::<u16>().ok()?;
+    (x > 0 && y > 0).then_some((x, y))
+}
+
+fn openrazer_dir_matches_pid(dir_name: &str, vid: u16, pid: u16) -> bool {
+    let prefix = format!("0003:{vid:04X}:{pid:04X}.");
+    dir_name.len() > prefix.len()
+        && dir_name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn read_openrazer_device_at(
     sys_root: &Path,
+    probe_spec: &OpenRazerProbeSpec,
     vid: u16,
     pid: u16,
     now_epoch: u64,
     lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
 ) -> Option<PeripheralBattery> {
-    let driver_dir = sub_path(sys_root, "/sys/bus/hid/drivers/razerkbd");
+    let driver_dir = sub_path(
+        sys_root,
+        &format!("/sys/bus/hid/drivers/{}", probe_spec.driver_name),
+    );
     let entries = fs::read_dir(driver_dir).ok()?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
 
-    let prefix = format!("0003:{vid:04X}:{pid:04X}.");
     for entry_path in paths {
         let Some(dir_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if dir_name.len() <= prefix.len()
-            || !dir_name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-        {
+        if !openrazer_dir_matches_pid(dir_name, vid, pid) {
             continue;
         }
         let Some(raw_level) =
@@ -977,10 +1040,15 @@ pub fn read_openrazer_keyboard_at(
             .map(|v| v != 0);
         let name = read_sysfs_attr(&entry_path.join("device_type"))
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Razer Keyboard".to_string());
+            .unwrap_or_else(|| probe_spec.default_name.to_string());
         let polling_hz = read_sysfs_attr(&entry_path.join("poll_rate"))
             .and_then(|s| s.parse::<u16>().ok())
             .filter(|&hz| (100..=8000).contains(&hz));
+        let dpi_xy = if probe_spec.kind == PeripheralKind::Mouse {
+            read_sysfs_attr(&entry_path.join("dpi")).and_then(|s| parse_openrazer_dpi(&s))
+        } else {
+            None
+        };
         let firmware_version = read_sysfs_attr(&entry_path.join("firmware_version")).filter(|s| {
             !s.is_empty()
                 && s.len() <= 32
@@ -989,10 +1057,13 @@ pub fn read_openrazer_keyboard_at(
                 && s.bytes().all(|b| b.is_ascii_graphic())
         });
         let pid_key = format!("{vid:04x}:{pid:04x}:pid{pid:04x}");
-        let legacy_key = format!("{vid:04x}:{pid:04x}:tx9f");
         let existing_serial = lkg_map
             .get(&pid_key)
-            .or_else(|| lkg_map.get(&legacy_key))
+            .or_else(|| {
+                probe_spec
+                    .legacy_tx_suffix
+                    .and_then(|sfx| lkg_map.get(&format!("{vid:04x}:{pid:04x}:{sfx}")))
+            })
             .map(|e| e.serial.clone())
             .unwrap_or_default();
         lkg_map.insert(
@@ -1000,14 +1071,14 @@ pub fn read_openrazer_keyboard_at(
             RazerLkgEntry {
                 serial: existing_serial,
                 name: name.clone(),
-                kind: PeripheralKind::Keyboard,
+                kind: probe_spec.kind,
                 percentage: pct,
                 last_seen_epoch: now_epoch,
             },
         );
         return Some(PeripheralBattery {
             name,
-            kind: PeripheralKind::Keyboard,
+            kind: probe_spec.kind,
             percentage: Some(pct),
             charging,
             online: true,
@@ -1017,13 +1088,81 @@ pub fn read_openrazer_keyboard_at(
             low_battery_threshold_pct: None,
             idle_timer_secs: None,
             polling_hz,
-            dpi_xy: None,
+            dpi_xy,
             firmware_version,
             shared_dongle: false,
             dongle_pid: Some(pid),
         });
     }
     None
+}
+
+fn openrazer_probe_spec_for_pid(spec: &RazerPidSpec) -> OpenRazerProbeSpec {
+    if spec.kind == PeripheralKind::Mouse {
+        OpenRazerProbeSpec {
+            driver_name: "razermouse",
+            kind: PeripheralKind::Mouse,
+            default_name: "Razer Mouse",
+            legacy_tx_suffix: Some("tx1f"),
+        }
+    } else {
+        OpenRazerProbeSpec {
+            driver_name: "razerkbd",
+            kind: PeripheralKind::Keyboard,
+            default_name: "Razer Keyboard",
+            legacy_tx_suffix: Some("tx9f"),
+        }
+    }
+}
+
+fn read_openrazer_for_spec_at(
+    sys_root: &Path,
+    vid: u16,
+    spec: &RazerPidSpec,
+    now_epoch: u64,
+    lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
+) -> Option<PeripheralBattery> {
+    let probe_spec = openrazer_probe_spec_for_pid(spec);
+    read_openrazer_device_at(sys_root, &probe_spec, vid, spec.pid, now_epoch, lkg_map)
+}
+
+fn discover_openrazer_wired_pids_at(sys_root: &Path) -> BTreeSet<u16> {
+    SUPPORTED_RAZER_PID_SPECS
+        .iter()
+        .filter(|s| s.is_wired)
+        .filter_map(|spec| {
+            let probe_spec = openrazer_probe_spec_for_pid(spec);
+            let driver_dir = sub_path(
+                sys_root,
+                &format!("/sys/bus/hid/drivers/{}", probe_spec.driver_name),
+            );
+            let entries = fs::read_dir(driver_dir).ok()?;
+            entries
+                .flatten()
+                .any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| openrazer_dir_matches_pid(n, RAZER_VENDOR_ID, spec.pid))
+                })
+                .then_some(spec.pid)
+        })
+        .collect()
+}
+
+pub fn read_openrazer_keyboard_at(
+    sys_root: &Path,
+    vid: u16,
+    pid: u16,
+    now_epoch: u64,
+    lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
+) -> Option<PeripheralBattery> {
+    let probe_spec = OpenRazerProbeSpec {
+        driver_name: "razerkbd",
+        kind: PeripheralKind::Keyboard,
+        default_name: "Razer Keyboard",
+        legacy_tx_suffix: Some("tx9f"),
+    };
+    read_openrazer_device_at(sys_root, &probe_spec, vid, pid, now_epoch, lkg_map)
 }
 
 fn emit_lkg_offline_for_slots(
@@ -1688,6 +1827,226 @@ fn probe_razer_duallink_entries_at(
     out
 }
 
+fn sync_wireless_sibling_lkg(
+    sys_root: &Path,
+    vid: u16,
+    wired_spec: &RazerPidSpec,
+    dev: &PeripheralBattery,
+    now_epoch: u64,
+    lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
+) {
+    let Some(sib_pid) = wired_spec.wireless_sibling_pid else {
+        return;
+    };
+    let Some(pct) = dev.percentage else {
+        return;
+    };
+    let wired_key = format!("{vid:04x}:{:04x}:pid{:04x}", wired_spec.pid, wired_spec.pid);
+    let wired_serial = lkg_map
+        .get(&wired_key)
+        .map(|e| e.serial.clone())
+        .unwrap_or_default();
+    let sib_key = format!("{vid:04x}:{sib_pid:04x}:pid{sib_pid:04x}");
+    let existing_sib_serial = lkg_map
+        .get(&sib_key)
+        .map(|e| e.serial.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(wired_serial);
+    let sib_name = resolve_razer_pid_name_at(sys_root, sib_pid);
+    lkg_map.insert(
+        sib_key,
+        RazerLkgEntry {
+            serial: existing_sib_serial,
+            name: sib_name,
+            kind: wired_spec.kind,
+            percentage: pct,
+            last_seen_epoch: now_epoch,
+        },
+    );
+    let vid_prefix = format!("{vid:04x}:");
+    let pid_suffix = format!(":pid{sib_pid:04x}");
+    for (k, entry) in lkg_map.iter_mut() {
+        if k.starts_with(&vid_prefix) && k.ends_with(&pid_suffix) {
+            entry.percentage = pct;
+            entry.last_seen_epoch = now_epoch;
+        }
+    }
+}
+
+fn collect_openrazer_wired_fallback(
+    sys_root: &Path,
+    now_epoch: u64,
+    lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
+    seen_nodes: &[(u16, u16, PathBuf)],
+    out: &mut Vec<PeripheralBattery>,
+) {
+    for spec in SUPPORTED_RAZER_PID_SPECS.iter().filter(|s| s.is_wired) {
+        if seen_nodes.iter().any(|&(_, pid, _)| pid == spec.pid) {
+            continue;
+        }
+        if let Some(dev) =
+            read_openrazer_for_spec_at(sys_root, RAZER_VENDOR_ID, spec, now_epoch, lkg_map)
+        {
+            sync_wireless_sibling_lkg(sys_root, RAZER_VENDOR_ID, spec, &dev, now_epoch, lkg_map);
+            out.push(dev);
+        }
+    }
+}
+
+fn deduplicate_wired_wireless_ghosts(out: &mut Vec<PeripheralBattery>) {
+    let active_wired: Vec<(PeripheralKind, Option<u16>)> = out
+        .iter()
+        .filter(|p| p.online)
+        .filter_map(|p| {
+            p.dongle_pid
+                .and_then(razer_pid_spec)
+                .filter(|s| s.is_wired)
+                .map(|s| (s.kind, s.wireless_sibling_pid))
+        })
+        .collect();
+    out.retain(|p| {
+        if p.online {
+            return true;
+        }
+        !active_wired.iter().any(|&(wired_kind, sib_pid)| {
+            p.kind == wired_kind
+                && (p.dongle_pid == sib_pid
+                    || p.dongle_pid.is_none()
+                    || (p.shared_dongle
+                        && p.dongle_pid.is_some_and(|dpid| {
+                            razer_pid_spec(dpid).is_some_and(|ds| !ds.is_wired)
+                        })))
+        })
+    });
+}
+
+fn probe_razer_wired_node_at<F>(
+    sys_root: &Path,
+    vid: u16,
+    spec: &RazerPidSpec,
+    dev_node: &Path,
+    now_epoch: u64,
+    lkg_map: &mut BTreeMap<String, RazerLkgEntry>,
+    open_transport: &mut F,
+) -> Vec<PeripheralBattery>
+where
+    F: FnMut(&Path) -> std::io::Result<Box<dyn RazerTransport>>,
+{
+    let mut out = Vec::new();
+    if let Some(mut dev) = read_openrazer_for_spec_at(sys_root, vid, spec, now_epoch, lkg_map) {
+        let needs_enrichment = dev.polling_hz.is_none()
+            || dev.firmware_version.is_none()
+            || (dev.kind == PeripheralKind::Mouse && dev.dpi_xy.is_none());
+        if needs_enrichment && let Ok(mut transport) = open_transport(dev_node) {
+            if dev.polling_hz.is_none() {
+                dev.polling_hz = query_razer_polling_rate(
+                    &mut *transport,
+                    RAZER_LEGACY_SLAVE_TX,
+                    RAZER_RETRY_BACKOFF,
+                );
+            }
+            if dev.kind == PeripheralKind::Mouse && dev.dpi_xy.is_none() {
+                dev.dpi_xy =
+                    query_razer_dpi_xy(&mut *transport, RAZER_LEGACY_SLAVE_TX, RAZER_RETRY_BACKOFF);
+            }
+            if dev.firmware_version.is_none() {
+                dev.firmware_version = query_razer_firmware(
+                    &mut *transport,
+                    RAZER_LEGACY_SLAVE_TX,
+                    RAZER_RETRY_BACKOFF,
+                );
+            }
+        }
+        sync_wireless_sibling_lkg(sys_root, vid, spec, &dev, now_epoch, lkg_map);
+        out.push(dev);
+        return out;
+    }
+
+    let name = resolve_razer_pid_name_at(sys_root, spec.pid);
+    let pid_key = format!("{vid:04x}:{:04x}:pid{:04x}", spec.pid, spec.pid);
+    let legacy_key = format!("{vid:04x}:{:04x}:tx1f", spec.pid);
+    let query_spec = RazerDeviceQuery {
+        kind: spec.kind,
+        name: &name,
+        lkg_key: &pid_key,
+        legacy_lkg_key: Some(&legacy_key),
+        is_master: false,
+        reject_zero_unplugged: false,
+        emit_without_lkg: false,
+        override_lkg_metadata: true,
+        shared_dongle: false,
+        dongle_pid: Some(spec.pid),
+    };
+    match open_transport(dev_node) {
+        Ok(mut transport) => {
+            let mut seen_serials = BTreeSet::new();
+            let mut ctx = RazerProbeCtx {
+                now_epoch,
+                retry_backoff: RAZER_RETRY_BACKOFF,
+                lkg_map,
+                seen_serials: &mut seen_serials,
+            };
+            query_connected_razer_device(&mut ctx, &mut *transport, &query_spec, &mut out, |_| {
+                RAZER_LEGACY_SLAVE_TX
+            });
+            if let Some(dev) = out.iter().find(|d| d.online) {
+                sync_wireless_sibling_lkg(sys_root, vid, spec, dev, now_epoch, lkg_map);
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "SysPilot: failed to open wired hidraw device {}: {err}",
+                dev_node.display()
+            );
+            emit_offline_device_entry(&query_spec, lkg_map, None, &mut out);
+        }
+    }
+    out
+}
+
+fn probe_razer_dongle_legacy_at(
+    dctx: &mut RazerDongleProbeCtx<'_>,
+    transport: &mut dyn RazerTransport,
+) -> Vec<PeripheralBattery> {
+    let mut out = Vec::new();
+    let mut known_serial = None;
+    let has_openrazer = if let Some(kbd) = read_openrazer_keyboard_at(
+        dctx.sys_root,
+        dctx.vid,
+        dctx.pid,
+        dctx.now_epoch,
+        dctx.lkg_map,
+    ) {
+        out.push(kbd);
+        let pid_key = format!("{:04x}:{:04x}:pid{:04x}", dctx.vid, dctx.pid, dctx.pid);
+        let legacy_key = format!("{:04x}:{:04x}:tx9f", dctx.vid, dctx.pid);
+        known_serial = dctx
+            .lkg_map
+            .get(&pid_key)
+            .or_else(|| dctx.lkg_map.get(&legacy_key))
+            .map(|e| e.serial.clone())
+            .filter(|s| !s.is_empty());
+        true
+    } else {
+        false
+    };
+    let keyboard_mode = if has_openrazer {
+        KeyboardSlotMode::CoveredByOpenRazer(known_serial.as_deref())
+    } else {
+        KeyboardSlotMode::Probe
+    };
+    out.extend(probe_razer_slots_with_transport_selected(
+        transport,
+        dctx.vid,
+        dctx.pid,
+        dctx.now_epoch,
+        dctx.retry_backoff,
+        dctx.lkg_map,
+        keyboard_mode,
+    ));
+    out
+}
+
 fn probe_razer_dongle_with_tracker_at(
     dctx: &mut RazerDongleProbeCtx<'_>,
     transport: &mut dyn RazerTransport,
@@ -1698,43 +2057,7 @@ fn probe_razer_dongle_with_tracker_at(
             dctx, transport, &mut seq, entries,
         )),
         Ok(_) | Err(RazerResponseError::CommandFailed(0x05)) => {
-            let mut out = Vec::new();
-            let mut known_serial = None;
-            let has_openrazer = if let Some(kbd) = read_openrazer_keyboard_at(
-                dctx.sys_root,
-                dctx.vid,
-                dctx.pid,
-                dctx.now_epoch,
-                dctx.lkg_map,
-            ) {
-                out.push(kbd);
-                let pid_key = format!("{:04x}:{:04x}:pid{:04x}", dctx.vid, dctx.pid, dctx.pid);
-                let legacy_key = format!("{:04x}:{:04x}:tx9f", dctx.vid, dctx.pid);
-                known_serial = dctx
-                    .lkg_map
-                    .get(&pid_key)
-                    .or_else(|| dctx.lkg_map.get(&legacy_key))
-                    .map(|e| e.serial.clone())
-                    .filter(|s| !s.is_empty());
-                true
-            } else {
-                false
-            };
-            let keyboard_mode = if has_openrazer {
-                KeyboardSlotMode::CoveredByOpenRazer(known_serial.as_deref())
-            } else {
-                KeyboardSlotMode::Probe
-            };
-            out.extend(probe_razer_slots_with_transport_selected(
-                transport,
-                dctx.vid,
-                dctx.pid,
-                dctx.now_epoch,
-                dctx.retry_backoff,
-                dctx.lkg_map,
-                keyboard_mode,
-            ));
-            Some(out)
+            Some(probe_razer_dongle_legacy_at(dctx, transport))
         }
         Err(err) => {
             eprintln!(
@@ -1781,10 +2104,64 @@ where
     working_tracker
         .slots
         .retain(|&(dpid, _), _| nodes.iter().any(|&(_, p, _)| p == dpid));
+    let or_wired_pids = discover_openrazer_wired_pids_at(hctx.sys_root);
     if nodes.is_empty() {
+        working_tracker.wired_pids = or_wired_pids.clone();
+        if hctx.mode == PeripheralRefreshMode::Full {
+            let mut out = Vec::new();
+            if !or_wired_pids.is_empty() {
+                collect_openrazer_wired_fallback(
+                    hctx.sys_root,
+                    hctx.now_epoch,
+                    hctx.lkg_map,
+                    &[],
+                    &mut out,
+                );
+            }
+            *hctx.tracker = working_tracker;
+            return Some((out, true));
+        }
+        if !or_wired_pids.is_empty() {
+            let prev_pids: BTreeSet<u16> = hctx
+                .prev_tier2
+                .iter()
+                .filter_map(|p| p.dongle_pid)
+                .collect();
+            if hctx.prev_tier2.iter().all(|p| p.dongle_pid.is_some()) && prev_pids == or_wired_pids
+            {
+                *hctx.tracker = working_tracker;
+                return None;
+            }
+            let mut out = Vec::new();
+            collect_openrazer_wired_fallback(
+                hctx.sys_root,
+                hctx.now_epoch,
+                hctx.lkg_map,
+                &[],
+                &mut out,
+            );
+            if !out.is_empty() {
+                *hctx.tracker = working_tracker;
+                return Some((out, true));
+            }
+        }
         *hctx.tracker = working_tracker;
-        return Some((Vec::new(), hctx.mode == PeripheralRefreshMode::Full));
+        return Some((Vec::new(), false));
     }
+
+    let mut current_wired_pids: BTreeSet<u16> = nodes
+        .iter()
+        .filter_map(|&(_, pid, _)| is_wired_razer_pid(pid).then_some(pid))
+        .collect();
+    current_wired_pids.extend(or_wired_pids.iter().copied());
+    let prev_dongle_removed = hctx.prev_tier2.iter().any(|p| {
+        p.dongle_pid.is_some_and(|dpid| {
+            !nodes.iter().any(|&(_, pid, _)| pid == dpid) && !or_wired_pids.contains(&dpid)
+        })
+    });
+    let wired_edge = current_wired_pids != working_tracker.wired_pids || prev_dongle_removed;
+    working_tracker.wired_pids = current_wired_pids;
+
     let Some(parent) = hctx.lock_path.parent() else {
         eprintln!(
             "SysPilot: invalid razer lock path without parent: {}",
@@ -1823,9 +2200,30 @@ where
                 entries: Vec<DualLinkEntry>,
             },
         }
-        let mut escalated_any = false;
+        let mut escalated_any = wired_edge;
         let mut node_results = Vec::with_capacity(nodes.len());
         for &(vid, pid, ref dev_node) in nodes {
+            if let Some(wired_spec) = razer_pid_spec(pid).filter(|s| s.is_wired) {
+                if wired_edge {
+                    let probed = probe_razer_wired_node_at(
+                        hctx.sys_root,
+                        vid,
+                        wired_spec,
+                        dev_node,
+                        hctx.now_epoch,
+                        hctx.lkg_map,
+                        &mut open_transport,
+                    );
+                    node_results.push(Tier1NodeResult::Probed(probed));
+                } else {
+                    node_results.push(Tier1NodeResult::Unchanged {
+                        vid,
+                        pid,
+                        entries: Vec::new(),
+                    });
+                }
+                continue;
+            }
             let Ok(mut transport) = open_transport(dev_node) else {
                 eprintln!(
                     "SysPilot: failed to open hidraw device during link check {}; retaining state",
@@ -1835,9 +2233,9 @@ where
             };
             let mut seq: u8 = 0;
             match query_duallink_status_with_seq(&mut *transport, &mut seq, RAZER_RETRY_BACKOFF) {
-                Ok(entries) => {
-                    if !entries.is_empty()
-                        && evaluate_duallink_escalation(pid, &entries, &mut working_tracker)
+                Ok(entries) if !entries.is_empty() => {
+                    if evaluate_duallink_escalation(pid, &entries, &mut working_tracker)
+                        || wired_edge
                     {
                         escalated_any = true;
                         let mut dctx = RazerDongleProbeCtx {
@@ -1861,12 +2259,27 @@ where
                         node_results.push(Tier1NodeResult::Unchanged { vid, pid, entries });
                     }
                 }
-                Err(RazerResponseError::CommandFailed(0x05)) => {
-                    node_results.push(Tier1NodeResult::Unchanged {
-                        vid,
-                        pid,
-                        entries: Vec::new(),
-                    });
+                Ok(_) | Err(RazerResponseError::CommandFailed(0x05)) => {
+                    if wired_edge {
+                        let mut dctx = RazerDongleProbeCtx {
+                            sys_root: hctx.sys_root,
+                            vid,
+                            pid,
+                            now_epoch: hctx.now_epoch,
+                            retry_backoff: RAZER_RETRY_BACKOFF,
+                            lkg_map: hctx.lkg_map,
+                            prev_tier2: hctx.prev_tier2,
+                            tracker: &mut working_tracker,
+                        };
+                        let probed = probe_razer_dongle_legacy_at(&mut dctx, &mut *transport);
+                        node_results.push(Tier1NodeResult::Probed(probed));
+                    } else {
+                        node_results.push(Tier1NodeResult::Unchanged {
+                            vid,
+                            pid,
+                            entries: Vec::new(),
+                        });
+                    }
                 }
                 Err(err) => {
                     eprintln!(
@@ -1918,12 +2331,45 @@ where
                 }
             }
         }
+        if wired_edge {
+            collect_openrazer_wired_fallback(
+                hctx.sys_root,
+                hctx.now_epoch,
+                hctx.lkg_map,
+                nodes,
+                &mut out,
+            );
+        } else {
+            for &pid in &or_wired_pids {
+                if !nodes.iter().any(|&(_, npid, _)| npid == pid) {
+                    out.extend(
+                        hctx.prev_tier2
+                            .iter()
+                            .filter(|p| p.dongle_pid == Some(pid))
+                            .cloned(),
+                    );
+                }
+            }
+        }
+        deduplicate_wired_wireless_ghosts(&mut out);
         *hctx.tracker = working_tracker;
         return Some((out, true));
     }
 
     let mut out = Vec::new();
     for &(vid, pid, ref dev_node) in nodes {
+        if let Some(wired_spec) = razer_pid_spec(pid).filter(|s| s.is_wired) {
+            out.extend(probe_razer_wired_node_at(
+                hctx.sys_root,
+                vid,
+                wired_spec,
+                dev_node,
+                hctx.now_epoch,
+                hctx.lkg_map,
+                &mut open_transport,
+            ));
+            continue;
+        }
         let mut transport = match open_transport(dev_node) {
             Ok(transport) => transport,
             Err(err) => {
@@ -1960,6 +2406,8 @@ where
         let probed = probe_razer_dongle_with_tracker_at(&mut dctx, &mut *transport)?;
         out.extend(probed);
     }
+    collect_openrazer_wired_fallback(hctx.sys_root, hctx.now_epoch, hctx.lkg_map, nodes, &mut out);
+    deduplicate_wired_wireless_ghosts(&mut out);
     *hctx.tracker = working_tracker;
     Some((out, true))
 }

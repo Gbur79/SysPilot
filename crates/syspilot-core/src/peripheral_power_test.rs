@@ -3441,3 +3441,941 @@ fn test_n1_hotplug_prune_and_n2_multidongle_tier1link_shared_dongle_and_order() 
     assert_eq!(slots_probe_out.len(), 1);
     assert_eq!(slots_probe_out[0].percentage, Some(55));
 }
+
+#[test]
+fn test_wired_razer_discovery_openrazer_fallback_and_tx1f_kind() {
+    let tmp = TempDir::new().unwrap();
+    let hidraw_cls = tmp.path().join("sys/class/hidraw");
+    let dev_dir = tmp.path().join("dev");
+    fs::create_dir_all(&hidraw_cls).unwrap();
+    fs::create_dir_all(&dev_dir).unwrap();
+
+    for (idx, pid, proto) in [
+        (0, 0x0290u16, "02"),
+        (1, 0x0292u16, "02"),
+        (2, 0x00B6u16, "02"),
+        (3, 0x00B7u16, "02"),
+        (4, 0x0292u16, "01"),
+    ] {
+        let usb_if = tmp
+            .path()
+            .join(format!("sys/devices/pci0/usb2/2-{idx}/2-{idx}:1.2"));
+        let hid_dev = usb_if.join(format!("0003:1532:{pid:04X}.000{idx}"));
+        fs::create_dir_all(&hid_dev).unwrap();
+        fs::write(usb_if.join("bInterfaceNumber"), "02\n").unwrap();
+        fs::write(usb_if.join("bInterfaceProtocol"), format!("{proto}\n")).unwrap();
+        fs::write(
+            hid_dev.join("uevent"),
+            format!("HID_ID=0003:00001532:0000{pid:04X}\n"),
+        )
+        .unwrap();
+        let hr = hidraw_cls.join(format!("hidraw{idx}"));
+        fs::create_dir_all(&hr).unwrap();
+        symlink(&hid_dev, hr.join("device")).unwrap();
+    }
+
+    let nodes = discover_razer_control_hidraw_nodes(tmp.path(), tmp.path());
+    let pids: Vec<u16> = nodes.iter().map(|n| n.1).collect();
+    assert_eq!(pids, vec![0x0290, 0x0292, 0x00B6, 0x00B7]);
+    assert!(!super::is_wired_razer_pid(0x0290));
+    assert!(super::is_wired_razer_pid(0x0292));
+    assert!(super::discover_openrazer_wired_pids_at(tmp.path()).is_empty());
+
+    // Cable-only 0x0292 with OpenRazer sysfs (even with nodes=[] or EACCES on hidraw)
+    let lock_path = tmp.path().join("run/razer.lock");
+    let or_kbd = tmp
+        .path()
+        .join("sys/bus/hid/drivers/razerkbd/0003:1532:0292.0012");
+    fs::create_dir_all(&or_kbd).unwrap();
+    fs::write(or_kbd.join("charge_level"), "182\n").unwrap();
+    fs::write(or_kbd.join("charge_status"), "1\n").unwrap();
+    fs::write(
+        or_kbd.join("device_type"),
+        "Razer DeathStalker V2 Pro (Wired)\n",
+    )
+    .unwrap();
+    fs::write(or_kbd.join("poll_rate"), "1000\n").unwrap();
+    fs::write(or_kbd.join("firmware_version"), "v1.5\n").unwrap();
+
+    let mut lkg = BTreeMap::new();
+    let mut tracker = PeripheralLinkTracker::default();
+    let mut hctx_empty_full = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 400,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let (empty_full_out, empty_full_esc) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_empty_full, &[], |_| unreachable!())
+            .unwrap();
+    assert!(empty_full_esc);
+    assert_eq!(empty_full_out.len(), 1);
+    assert_eq!(empty_full_out[0].kind, PeripheralKind::Keyboard);
+    assert_eq!(empty_full_out[0].percentage, Some(71));
+    assert_eq!(empty_full_out[0].charging, Some(true));
+    assert_eq!(empty_full_out[0].polling_hz, Some(1000));
+    assert_eq!(empty_full_out[0].firmware_version.as_deref(), Some("v1.5"));
+    assert_eq!(lkg.get("1532:0292:pid0292").unwrap().percentage, 71);
+    assert_eq!(lkg.get("1532:0290:pid0290").unwrap().percentage, 71);
+
+    // Steady Tier1Link with nodes=[] and OpenRazer present returns None without polling charge_level
+    fs::write(or_kbd.join("charge_level"), "255\n").unwrap();
+    let mut hctx_empty_steady = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 401,
+        lkg_map: &mut lkg,
+        prev_tier2: &empty_full_out,
+        tracker: &mut tracker,
+    };
+    assert!(
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_empty_steady, &[], |_| unreachable!())
+            .is_none()
+    );
+    assert_eq!(lkg.get("1532:0292:pid0292").unwrap().percentage, 71);
+
+    // Tier1Link with nodes=[] when OpenRazer wired sysfs first appears escalates
+    let mut hctx_empty_appear = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 402,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let (appear_out, appear_esc) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_empty_appear, &[], |_| unreachable!())
+            .unwrap();
+    assert!(appear_esc);
+    assert_eq!(appear_out[0].percentage, Some(100));
+
+    // EACCES on hidraw 0x0292 node still succeeds via OpenRazer sysfs
+    let wired_kbd_node = vec![(0x1532, 0x0292, PathBuf::from("/dev/hidraw_kbd"))];
+    let mut hctx_eacces = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 403,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let (eacces_out, eacces_esc) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_eacces, &wired_kbd_node, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap();
+    assert!(eacces_esc);
+    assert_eq!(eacces_out.len(), 1);
+    assert!(eacces_out[0].online);
+    assert_eq!(eacces_out[0].kind, PeripheralKind::Keyboard);
+
+    // OpenRazer enrichment over tx 0x1f when only poll_rate is absent (firmware_version present)
+    fs::remove_file(or_kbd.join("poll_rate")).unwrap();
+    let mut hctx_enrich = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 404,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let (enrich_out, _) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_enrich, &wired_kbd_node, |_| {
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(0x02, 0x1f, 0x01, 0x00, 0x85, &[0x01])),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x1f,
+                    0x07,
+                    0x04,
+                    0x85,
+                    &[0x00, 0x03, 0x20, 0x03, 0x20, 0x00, 0x00],
+                )),
+            ])))
+        })
+        .unwrap();
+    assert_eq!(enrich_out[0].polling_hz, Some(1000));
+    assert_eq!(enrich_out[0].dpi_xy, None);
+    assert_eq!(enrich_out[0].firmware_version.as_deref(), Some("v1.5"));
+
+    // Tier1Link with nodes=[] when OpenRazer wired sysfs disappears must clear instead of returning None
+    fs::remove_dir_all(&or_kbd).unwrap();
+    let mut hctx_empty_unplug = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 404,
+        lkg_map: &mut lkg,
+        prev_tier2: &empty_full_out,
+        tracker: &mut tracker,
+    };
+    assert_eq!(
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_empty_unplug, &[], |_| unreachable!())
+            .unwrap(),
+        (Vec::new(), false)
+    );
+
+    // Without OpenRazer sysfs: wired 0x0292 falls back to tx 0x1f with kind == Keyboard (spec.kind)
+    let mut hctx_no_or = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 405,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let (tx1f_out, _) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_no_or, &wired_kbd_node, |_| {
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(0x02, 0x1f, 0x16, 0x00, 0x82, b"WIREDKBD1")),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x80, &[0x00, 128])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x84, &[0x00, 1])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x01, 0x07, 0x82, &[0xff])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x83, &[0x03, 0x84])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x01, 0x00, 0x85, &[0x01])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x00, 0x81, &[0x01, 0x05])),
+            ])))
+        })
+        .unwrap();
+    assert_eq!(tx1f_out.len(), 1);
+    assert!(tx1f_out[0].online);
+    assert_eq!(tx1f_out[0].kind, PeripheralKind::Keyboard);
+    assert_eq!(tx1f_out[0].name, "Razer DeathStalker V2 Pro");
+    assert_eq!(tx1f_out[0].percentage, Some(50));
+    assert_eq!(tx1f_out[0].charging, Some(true));
+    assert_eq!(tx1f_out[0].dpi_xy, None);
+    assert!(!tx1f_out[0].shared_dongle);
+    assert_eq!(tx1f_out[0].dongle_pid, Some(0x0292));
+    assert_eq!(lkg.get("1532:0290:pid0290").unwrap().percentage, 50);
+
+    // EACCES without OpenRazer emits offline LKG for 0x0292
+    let mut hctx_eacces_lkg = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 406,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let (eacces_lkg_out, _) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_eacces_lkg, &wired_kbd_node, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap();
+    assert_eq!(eacces_lkg_out.len(), 1);
+    assert!(!eacces_lkg_out[0].online);
+    assert_eq!(eacces_lkg_out[0].percentage, Some(50));
+}
+
+#[test]
+fn test_mixed_mode_dedup_wired_mouse_and_tier1link_unplug_edges() {
+    let tmp = TempDir::new().unwrap();
+    let lock_path = tmp.path().join("run/razer.lock");
+
+    // 1. Mixed mode: 0x0292 wired keyboard (OpenRazer "(Wired)" suffix) + 0x0290 dongle (mouse online, 0x0290 asleep)
+    let or_kbd = tmp
+        .path()
+        .join("sys/bus/hid/drivers/razerkbd/0003:1532:0292.0012");
+    fs::create_dir_all(&or_kbd).unwrap();
+    fs::write(or_kbd.join("charge_level"), "182\n").unwrap();
+    fs::write(or_kbd.join("charge_status"), "1\n").unwrap();
+    fs::write(
+        or_kbd.join("device_type"),
+        "Razer DeathStalker V2 Pro (Wired)\n",
+    )
+    .unwrap();
+    fs::write(or_kbd.join("poll_rate"), "1000\n").unwrap();
+    fs::write(or_kbd.join("firmware_version"), "v1.5\n").unwrap();
+
+    let mut lkg = BTreeMap::new();
+    lkg.insert(
+        "1532:0290:pid0290".into(),
+        RazerLkgEntry {
+            serial: "KBD_SER".into(),
+            name: "Razer DeathStalker V2 Pro".into(),
+            kind: PeripheralKind::Keyboard,
+            percentage: 59,
+            last_seen_epoch: 100,
+        },
+    );
+    let mut tracker = PeripheralLinkTracker::default();
+    let mixed_nodes = vec![
+        (0x1532, 0x0290, PathBuf::from("/dev/hidraw_dongle")),
+        (0x1532, 0x0292, PathBuf::from("/dev/hidraw_kbd")),
+    ];
+
+    let mut hctx_mixed = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 500,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker,
+    };
+    let (mixed_out, mixed_esc) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_mixed, &mixed_nodes, |p| {
+            assert!(p.ends_with("hidraw_dongle"));
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(
+                    0x02,
+                    0x80,
+                    0x50,
+                    0x00,
+                    0xBF,
+                    &[0x02, 0x00, 0x02, 0x90, 0x01, 0x00, 0xB7],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x81,
+                    0x03,
+                    0x00,
+                    0xC5,
+                    &[0x02, 0x02, 0x90],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x02,
+                    0x16,
+                    0x00,
+                    0x82,
+                    b"DAV3PRO_SER",
+                )),
+                Ok(make_razer_resp(0x02, 0x03, 0x02, 0x07, 0x80, &[0x00, 110])),
+                Ok(make_razer_resp(0x02, 0x04, 0x02, 0x07, 0x84, &[0x00, 0])),
+                Ok(make_razer_resp(0x02, 0x05, 0x01, 0x07, 0x82, &[0x55])),
+                Ok(make_razer_resp(0x02, 0x06, 0x02, 0x07, 0x83, &[0x01, 0x2c])),
+                Ok(make_razer_resp(0x02, 0x07, 0x01, 0x00, 0x85, &[0x02])),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x08,
+                    0x07,
+                    0x04,
+                    0x85,
+                    &[0x00, 0x03, 0x20, 0x03, 0x20, 0x00, 0x00],
+                )),
+                Ok(make_razer_resp(0x02, 0x09, 0x02, 0x00, 0x81, &[0x02, 0x01])),
+            ])))
+        })
+        .unwrap();
+    assert!(mixed_esc);
+    assert_eq!(mixed_out.len(), 2);
+    assert!(mixed_out.iter().all(|d| d.online));
+    assert!(
+        mixed_out
+            .iter()
+            .any(|d| d.kind == PeripheralKind::Mouse && d.percentage == Some(43))
+    );
+    assert!(
+        mixed_out
+            .iter()
+            .any(|d| d.kind == PeripheralKind::Keyboard && d.percentage == Some(71))
+    );
+    assert_eq!(lkg.get("1532:0290:pid0290").unwrap().percentage, 71);
+    assert_eq!(lkg.get("1532:0290:pid0290").unwrap().serial, "KBD_SER");
+
+    // 2. Steady Tier1Link on mixed mode must NOT open hidraw_kbd or poll OpenRazer charge_level
+    fs::write(or_kbd.join("charge_level"), "250\n").unwrap();
+    let mut hctx_steady = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 510,
+        lkg_map: &mut lkg,
+        prev_tier2: &mixed_out,
+        tracker: &mut tracker,
+    };
+    assert!(
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_steady, &mixed_nodes, |p| {
+            assert!(p.ends_with("hidraw_dongle"));
+            Ok(Box::new(MockTransport::new(vec![Ok(make_razer_resp(
+                0x02,
+                0x80,
+                0x50,
+                0x00,
+                0xBF,
+                &[0x02, 0x00, 0x02, 0x90, 0x01, 0x00, 0xB7],
+            ))])))
+        })
+        .is_none()
+    );
+    assert_eq!(lkg.get("1532:0290:pid0290").unwrap().percentage, 71);
+
+    // 3. Unrelated dongle edge (mouse goes offline on 0x0290) keeps steady wired keyboard via prev_for_pid without polling OpenRazer
+    let mut hctx_mouse_sleep = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 515,
+        lkg_map: &mut lkg,
+        prev_tier2: &mixed_out,
+        tracker: &mut tracker,
+    };
+    let (sleep_out, sleep_esc) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_mouse_sleep, &mixed_nodes, |p| {
+            assert!(p.ends_with("hidraw_dongle"));
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(
+                    0x02,
+                    0x80,
+                    0x50,
+                    0x00,
+                    0xBF,
+                    &[0x02, 0x00, 0x02, 0x90, 0x00, 0x00, 0xB7],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x81,
+                    0x03,
+                    0x00,
+                    0xC5,
+                    &[0x02, 0x02, 0x90],
+                )),
+            ])))
+        })
+        .unwrap();
+    assert!(sleep_esc);
+    assert_eq!(sleep_out.len(), 2);
+    let offline_mouse = sleep_out
+        .iter()
+        .find(|d| d.kind == PeripheralKind::Mouse)
+        .unwrap();
+    assert!(!offline_mouse.online);
+    let kept_kbd = sleep_out
+        .iter()
+        .find(|d| d.kind == PeripheralKind::Keyboard)
+        .unwrap();
+    assert!(kept_kbd.online);
+    assert_eq!(kept_kbd.percentage, Some(71));
+
+    // 4. Unplug transition (mixed -> dongle-only with keyboard asleep): remove or_kbd (matching HID unbind),
+    //    Tier1Link detects 0x0292 removal and emits 0x0290 offline LKG at 71%
+    fs::remove_dir_all(&or_kbd).unwrap();
+    let dongle_only = vec![(0x1532, 0x0290, PathBuf::from("/dev/hidraw_dongle"))];
+    let mut hctx_unplug_kbd = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 520,
+        lkg_map: &mut lkg,
+        prev_tier2: &mixed_out,
+        tracker: &mut tracker,
+    };
+    let (unplug_out, unplug_esc) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_unplug_kbd, &dongle_only, |_| {
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(
+                    0x02,
+                    0x80,
+                    0x50,
+                    0x00,
+                    0xBF,
+                    &[0x02, 0x00, 0x02, 0x90, 0x01, 0x00, 0xB7],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x81,
+                    0x03,
+                    0x00,
+                    0xC5,
+                    &[0x02, 0x02, 0x90],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x02,
+                    0x16,
+                    0x00,
+                    0x82,
+                    b"DAV3PRO_SER",
+                )),
+                Ok(make_razer_resp(0x02, 0x03, 0x02, 0x07, 0x80, &[0x00, 110])),
+                Ok(make_razer_resp(0x02, 0x04, 0x02, 0x07, 0x84, &[0x00, 0])),
+                Ok(make_razer_resp(0x02, 0x05, 0x01, 0x07, 0x82, &[0x55])),
+                Ok(make_razer_resp(0x02, 0x06, 0x02, 0x07, 0x83, &[0x01, 0x2c])),
+                Ok(make_razer_resp(0x02, 0x07, 0x01, 0x00, 0x85, &[0x02])),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x08,
+                    0x07,
+                    0x04,
+                    0x85,
+                    &[0x00, 0x03, 0x20, 0x03, 0x20, 0x00, 0x00],
+                )),
+                Ok(make_razer_resp(0x02, 0x09, 0x02, 0x00, 0x81, &[0x02, 0x01])),
+            ])))
+        })
+        .unwrap();
+    assert!(unplug_esc);
+    assert_eq!(unplug_out.len(), 2);
+    let off_kbd = unplug_out
+        .iter()
+        .find(|d| d.kind == PeripheralKind::Keyboard)
+        .unwrap();
+    assert!(!off_kbd.online);
+    assert_eq!(off_kbd.percentage, Some(71));
+
+    // 5. Dongle removal while wired node stays connected (mixed -> wired-only) escalates Tier1Link
+    fs::create_dir_all(&or_kbd).unwrap();
+    fs::write(or_kbd.join("charge_level"), "182\n").unwrap();
+    fs::write(or_kbd.join("charge_status"), "1\n").unwrap();
+    fs::write(
+        or_kbd.join("device_type"),
+        "Razer DeathStalker V2 Pro (Wired)\n",
+    )
+    .unwrap();
+    fs::write(or_kbd.join("poll_rate"), "1000\n").unwrap();
+    fs::write(or_kbd.join("firmware_version"), "v1.5\n").unwrap();
+    let mut tracker_dongle_rm = PeripheralLinkTracker::default();
+    tracker_dongle_rm.wired_pids.insert(0x0292);
+    tracker_dongle_rm.slots.insert(
+        (0x0290, 0x00B7),
+        SlotLinkState {
+            last_connected: Some(true),
+            last_emitted_online: Some(true),
+            ..Default::default()
+        },
+    );
+    let wired_only = vec![(0x1532, 0x0292, PathBuf::from("/dev/hidraw_kbd"))];
+    let mut hctx_dongle_rm = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 525,
+        lkg_map: &mut lkg,
+        prev_tier2: &mixed_out,
+        tracker: &mut tracker_dongle_rm,
+    };
+    let (dongle_rm_out, dongle_rm_esc) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_dongle_rm, &wired_only, |_| {
+            unreachable!("OpenRazer has all attributes")
+        })
+        .unwrap();
+    assert!(dongle_rm_esc);
+    assert_eq!(dongle_rm_out.len(), 1);
+    assert_eq!(dongle_rm_out[0].kind, PeripheralKind::Keyboard);
+    assert_eq!(dongle_rm_out[0].dongle_pid, Some(0x0292));
+
+    // Steady wired-only Tier1Link (1 node) returns None without re-polling (kills pid == dpid -> !=)
+    let mut hctx_wired_steady = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 526,
+        lkg_map: &mut lkg,
+        prev_tier2: &dongle_rm_out,
+        tracker: &mut tracker_dongle_rm,
+    };
+    assert!(
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_wired_steady, &wired_only, |_| {
+            unreachable!("steady wired-only Tier1Link must not open hidraw")
+        })
+        .is_none()
+    );
+
+    // 5b. OpenRazer-only wired device (0x0292 absent from hidraw nodes) + 0x0290 dongle:
+    //     Full emits both; steady Tier1Link returns None (no 60s drop/flap);
+    //     unrelated dongle edge preserves 0x0292; dongle unplug (nodes=[]) escalates leaving [0x0292]
+    let mut lkg_or_only = BTreeMap::new();
+    let mut trk_or_only = PeripheralLinkTracker::default();
+    let mut hctx_or_full = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 527,
+        lkg_map: &mut lkg_or_only,
+        prev_tier2: &[],
+        tracker: &mut trk_or_only,
+    };
+    let (or_only_full_out, _) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_or_full, &dongle_only, |_| {
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(
+                    0x02,
+                    0x80,
+                    0x50,
+                    0x00,
+                    0xBF,
+                    &[0x02, 0x00, 0x02, 0x90, 0x01, 0x00, 0xB7],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x81,
+                    0x03,
+                    0x00,
+                    0xC5,
+                    &[0x02, 0x02, 0x90],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x02,
+                    0x16,
+                    0x00,
+                    0x82,
+                    b"DAV3_OR_ONLY",
+                )),
+                Ok(make_razer_resp(0x02, 0x03, 0x02, 0x07, 0x80, &[0x00, 110])),
+                Ok(make_razer_resp(0x02, 0x04, 0x02, 0x07, 0x84, &[0x00, 0])),
+                Ok(make_razer_resp(0x02, 0x05, 0x01, 0x07, 0x82, &[0x55])),
+                Ok(make_razer_resp(0x02, 0x06, 0x02, 0x07, 0x83, &[0x01, 0x2c])),
+                Ok(make_razer_resp(0x02, 0x07, 0x01, 0x00, 0x85, &[0x02])),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x08,
+                    0x07,
+                    0x04,
+                    0x85,
+                    &[0x00, 0x03, 0x20, 0x03, 0x20, 0x00, 0x00],
+                )),
+                Ok(make_razer_resp(0x02, 0x09, 0x02, 0x00, 0x81, &[0x02, 0x01])),
+            ])))
+        })
+        .unwrap();
+    assert_eq!(or_only_full_out.len(), 2);
+
+    let mut hctx_or_steady = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 528,
+        lkg_map: &mut lkg_or_only,
+        prev_tier2: &or_only_full_out,
+        tracker: &mut trk_or_only,
+    };
+    assert!(
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_or_steady, &dongle_only, |_| {
+            Ok(Box::new(MockTransport::new(vec![Ok(make_razer_resp(
+                0x02,
+                0x80,
+                0x50,
+                0x00,
+                0xBF,
+                &[0x02, 0x00, 0x02, 0x90, 0x01, 0x00, 0xB7],
+            ))])))
+        })
+        .is_none()
+    );
+
+    let mut hctx_or_mse_sleep = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 529,
+        lkg_map: &mut lkg_or_only,
+        prev_tier2: &or_only_full_out,
+        tracker: &mut trk_or_only,
+    };
+    let (or_mse_sleep_out, _) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_or_mse_sleep, &dongle_only, |_| {
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(
+                    0x02,
+                    0x80,
+                    0x50,
+                    0x00,
+                    0xBF,
+                    &[0x02, 0x00, 0x02, 0x90, 0x00, 0x00, 0xB7],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x81,
+                    0x03,
+                    0x00,
+                    0xC5,
+                    &[0x02, 0x02, 0x90],
+                )),
+            ])))
+        })
+        .unwrap();
+    assert_eq!(or_mse_sleep_out.len(), 2);
+    assert!(
+        or_mse_sleep_out
+            .iter()
+            .any(|d| d.online && d.dongle_pid == Some(0x0292))
+    );
+
+    let mut hctx_or_dongle_unplug = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 530,
+        lkg_map: &mut lkg_or_only,
+        prev_tier2: &or_only_full_out,
+        tracker: &mut trk_or_only,
+    };
+    let (or_dongle_unplug_out, or_dongle_unplug_esc) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_or_dongle_unplug, &[], |_| unreachable!())
+            .unwrap();
+    assert!(or_dongle_unplug_esc);
+    assert_eq!(or_dongle_unplug_out.len(), 1);
+    assert_eq!(or_dongle_unplug_out[0].dongle_pid, Some(0x0292));
+
+    // 6. Mutant killer: Tier1Link where 0x00/0xBF returns Ok(vec![]) while wired_edge == true and legacy tx 0x1f returns connected device
+    fs::remove_dir_all(&or_kbd).unwrap();
+    let mut tracker_legacy_edge = PeripheralLinkTracker::default();
+    tracker_legacy_edge.wired_pids.insert(0x0292);
+    let mut lkg_legacy_edge = BTreeMap::new();
+    let mut hctx_legacy_edge = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Tier1Link,
+        now_epoch: 530,
+        lkg_map: &mut lkg_legacy_edge,
+        prev_tier2: &[],
+        tracker: &mut tracker_legacy_edge,
+    };
+    let (leg_edge_out, leg_edge_esc) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_legacy_edge, &dongle_only, |_| {
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(0x02, 0x80, 0x50, 0x00, 0xBF, &[0x00])),
+                Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+                Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+                Ok(make_razer_resp(0x01, 0x9f, 0x16, 0x00, 0x82, b"")),
+                Ok(make_razer_resp(0x02, 0x1f, 0x16, 0x00, 0x82, b"LEG_MSE")),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x80, &[0x00, 204])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x84, &[0x00, 0])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x01, 0x07, 0x82, &[0xff])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x83, &[0x01, 0x2c])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x01, 0x00, 0x85, &[0x02])),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x1f,
+                    0x07,
+                    0x04,
+                    0x85,
+                    &[0x00, 0x03, 0x20, 0x03, 0x20, 0x00, 0x00],
+                )),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x00, 0x81, &[0x02, 0x01])),
+            ])))
+        })
+        .unwrap();
+    assert!(leg_edge_esc);
+    assert_eq!(leg_edge_out.len(), 1);
+    assert_eq!(leg_edge_out[0].kind, PeripheralKind::Mouse);
+    assert_eq!(leg_edge_out[0].percentage, Some(80));
+
+    // 7. Symmetric wired mouse (0x00B6 via OpenRazer razermouse + 0x0290 dongle with keyboard online & 0x00B7 connected=false)
+    let or_mouse = tmp
+        .path()
+        .join("sys/bus/hid/drivers/razermouse/0003:1532:00B6.0015");
+    fs::create_dir_all(&or_mouse).unwrap();
+    fs::write(or_mouse.join("charge_level"), "230\n").unwrap();
+    fs::write(or_mouse.join("charge_status"), "1\n").unwrap();
+    fs::write(
+        or_mouse.join("device_type"),
+        "Razer DeathAdder V3 Pro (Wired)\n",
+    )
+    .unwrap();
+    fs::write(or_mouse.join("poll_rate"), "1000\n").unwrap();
+    fs::write(or_mouse.join("dpi"), "1600:800\n").unwrap();
+    fs::write(or_mouse.join("firmware_version"), "v2.1\n").unwrap();
+
+    // OpenRazer keyboard on 0x0290 is online
+    let or_kbd_wireless = tmp
+        .path()
+        .join("sys/bus/hid/drivers/razerkbd/0003:1532:0290.0017");
+    fs::create_dir_all(&or_kbd_wireless).unwrap();
+    fs::write(or_kbd_wireless.join("charge_level"), "153\n").unwrap();
+    fs::write(or_kbd_wireless.join("charge_status"), "0\n").unwrap();
+    fs::write(
+        or_kbd_wireless.join("device_type"),
+        "Razer DeathStalker V2 Pro (Wireless)\n",
+    )
+    .unwrap();
+
+    lkg.insert(
+        "1532:0290:pid00b7".into(),
+        RazerLkgEntry {
+            serial: "DAV3_SER".into(),
+            name: "Razer DeathAdder V3 Pro".into(),
+            kind: PeripheralKind::Mouse,
+            percentage: 43,
+            last_seen_epoch: 100,
+        },
+    );
+    let mouse_mixed_nodes = vec![
+        (0x1532, 0x0290, PathBuf::from("/dev/hidraw_dongle")),
+        (0x1532, 0x00B6, PathBuf::from("/dev/hidraw_mouse")),
+    ];
+    let mut tracker_mouse = PeripheralLinkTracker::default();
+    let mut hctx_mouse_mixed = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 540,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker_mouse,
+    };
+    let (mouse_mixed_out, _) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_mouse_mixed, &mouse_mixed_nodes, |p| {
+            assert!(p.ends_with("hidraw_dongle"));
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(
+                    0x02,
+                    0x80,
+                    0x50,
+                    0x00,
+                    0xBF,
+                    &[0x02, 0x01, 0x02, 0x90, 0x00, 0x00, 0xB7],
+                )),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x81,
+                    0x03,
+                    0x00,
+                    0xC5,
+                    &[0x02, 0x02, 0x90],
+                )),
+                Ok(make_razer_resp(0x02, 0x82, 0x01, 0x00, 0x85, &[0x01])),
+                Ok(make_razer_resp(0x02, 0x83, 0x02, 0x00, 0x81, &[0x01, 0x05])),
+            ])))
+        })
+        .unwrap();
+    assert_eq!(mouse_mixed_out.len(), 2);
+    assert!(mouse_mixed_out.iter().all(|d| d.online));
+    let wired_mse = mouse_mixed_out
+        .iter()
+        .find(|d| d.kind == PeripheralKind::Mouse)
+        .unwrap();
+    assert_eq!(wired_mse.percentage, Some(90));
+    assert_eq!(wired_mse.dpi_xy, Some((1600, 800)));
+    assert_eq!(wired_mse.charging, Some(true));
+    assert_eq!(lkg.get("1532:00b6:pid00b6").unwrap().percentage, 90);
+    assert_eq!(lkg.get("1532:00b7:pid00b7").unwrap().percentage, 90);
+    assert_eq!(lkg.get("1532:0290:pid00b7").unwrap().percentage, 90);
+    // Unrelated PID key 1532:0290:pid0290 must NOT be overwritten by mouse LKG sync
+    assert_eq!(lkg.get("1532:0290:pid0290").unwrap().percentage, 60);
+
+    // Invalid dpi strings in razermouse + partial dpi enrichment + wired 0x00B6 without OpenRazer (tx 0x1f queries DPI)
+    assert_eq!(super::parse_openrazer_dpi("0:800"), None);
+    assert_eq!(super::parse_openrazer_dpi("800:0"), None);
+    assert_eq!(super::parse_openrazer_dpi("bad"), None);
+    fs::remove_file(or_mouse.join("dpi")).unwrap();
+    let wired_mouse_node = vec![(0x1532, 0x00B6, PathBuf::from("/dev/hidraw_mouse"))];
+    let mut hctx_mouse_dpi_enrich = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 544,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker_mouse,
+    };
+    let (mouse_dpi_out, _) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_mouse_dpi_enrich, &wired_mouse_node, |_| {
+            Ok(Box::new(MockTransport::new(vec![Ok(make_razer_resp(
+                0x02,
+                0x1f,
+                0x07,
+                0x04,
+                0x85,
+                &[0x00, 0x03, 0x20, 0x03, 0x20, 0x00, 0x00],
+            ))])))
+        })
+        .unwrap();
+    assert_eq!(mouse_dpi_out[0].dpi_xy, Some((800, 800)));
+
+    fs::remove_dir_all(&or_mouse).unwrap();
+    let mut hctx_mouse_tx1f = RazerHyperspeedCtx {
+        sys_root: tmp.path(),
+        lock_path: &lock_path,
+        mode: PeripheralRefreshMode::Full,
+        now_epoch: 545,
+        lkg_map: &mut lkg,
+        prev_tier2: &[],
+        tracker: &mut tracker_mouse,
+    };
+    let (mouse_tx1f_out, _) =
+        probe_razer_hyperspeed_with_nodes_at(&mut hctx_mouse_tx1f, &wired_mouse_node, |_| {
+            Ok(Box::new(MockTransport::new(vec![
+                Ok(make_razer_resp(0x02, 0x1f, 0x16, 0x00, 0x82, b"WIREDMSE1")),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x80, &[0x00, 204])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x84, &[0x00, 0])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x01, 0x07, 0x82, &[0x55])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x07, 0x83, &[0x01, 0x2c])),
+                Ok(make_razer_resp(0x02, 0x1f, 0x01, 0x00, 0x85, &[0x02])),
+                Ok(make_razer_resp(
+                    0x02,
+                    0x1f,
+                    0x07,
+                    0x04,
+                    0x85,
+                    &[0x00, 0x06, 0x40, 0x06, 0x40, 0x00, 0x00],
+                )),
+                Ok(make_razer_resp(0x02, 0x1f, 0x02, 0x00, 0x81, &[0x02, 0x01])),
+            ])))
+        })
+        .unwrap();
+    assert_eq!(mouse_tx1f_out.len(), 1);
+    assert_eq!(mouse_tx1f_out[0].kind, PeripheralKind::Mouse);
+    assert_eq!(mouse_tx1f_out[0].dpi_xy, Some((1600, 1600)));
+    assert_eq!(mouse_tx1f_out[0].percentage, Some(80));
+
+    // Direct deduplicate_wired_wireless_ghosts boundary assertions
+    let mk_dev =
+        |name: &str, kind: PeripheralKind, online: bool, shared: bool, dpid: Option<u16>| {
+            PeripheralBattery {
+                name: name.into(),
+                kind,
+                percentage: Some(50),
+                charging: None,
+                online,
+                source: PeripheralSource::RazerHidraw,
+                last_seen_epoch: Some(1),
+                capacity_level: None,
+                low_battery_threshold_pct: None,
+                idle_timer_secs: None,
+                polling_hz: None,
+                dpi_xy: None,
+                firmware_version: None,
+                shared_dongle: shared,
+                dongle_pid: dpid,
+            }
+        };
+    let mut dedup_list = vec![
+        mk_dev(
+            "Wired Kbd",
+            PeripheralKind::Keyboard,
+            true,
+            false,
+            Some(0x0292),
+        ),
+        mk_dev(
+            "Sib 0290",
+            PeripheralKind::Keyboard,
+            false,
+            false,
+            Some(0x0290),
+        ),
+        mk_dev("LKG None", PeripheralKind::Keyboard, false, false, None),
+        mk_dev(
+            "Other 0291 Unshared",
+            PeripheralKind::Keyboard,
+            false,
+            false,
+            Some(0x0291),
+        ),
+        mk_dev(
+            "Other 0291 Shared",
+            PeripheralKind::Keyboard,
+            false,
+            true,
+            Some(0x0291),
+        ),
+    ];
+    super::deduplicate_wired_wireless_ghosts(&mut dedup_list);
+    let kept_names: Vec<&str> = dedup_list.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(
+        kept_names,
+        vec!["Wired Kbd", "Other 0291 Unshared", "Other 0291 Shared"]
+    );
+}

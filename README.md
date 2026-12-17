@@ -87,7 +87,7 @@ By having the local Rust sentinel and triage engine perform 100% of the heavy li
   - Automatically escalates Rust Tray Sentinel status and tooltip when actionable security advisories are detected, paired with an interactive `[🔍 INSPECT CVE]` terminal audit.
 - **Wireless Peripheral Battery Monitoring (`syspilot-core::peripheral_power`):**
   - **Tier 1 (Zero-Config `sysfs`):** Automatically monitors wireless keyboards, mice, and gamepads exposed under `/sys/class/power_supply/*` (`scope == "Device"`, e.g. Logitech Unifying/Bolt, Bluetooth HOGP) in the Tray Sentinel tooltip and low-battery (`<= 10%`) `POD 00` / `Exception Telemetry` alerts.
-  - **Tier 2 (OpenRazer `sysfs` + Isolated Razer HyperSpeed DualLink):** Queries `0x00/0xBF` (`GET_MULTIDEVICE_STATUS_V2`) on Razer `1532:0290` control `hidraw` interface `02` (never keyboard input `00`/`01`/`03`/`04`) on a `60s` `Tier1Link` cadence with zero RF wakeup, escalating immediately to a `Full` probe on wake/link edges (`613s` periodic `Full` cadence). Gates OpenRazer `razerkbd` `sysfs` reads (`charge_level`/`charge_status`) behind `primary_connected == true`, polls secondary `0x1f` / DualLink slots under advisory `flock`, retains cached state on contention/transient misses, and preserves Last-Known-Good offline percentages (`offline (last X%)`) keyed by `pid{:04x}`.
+  - **Tier 2 (OpenRazer `sysfs` + Isolated Razer HyperSpeed DualLink & Wired Mode):** Queries `0x00/0xBF` (`GET_MULTIDEVICE_STATUS_V2`) on Razer wireless `1532:0290`/`00b7` control `hidraw` interface `02` (never keyboard input `00`/`01`/`03`/`04`) on a `60s` `Tier1Link` cadence with zero RF wakeup, escalating immediately to a `Full` probe on wake or wired/dongle topology edges (`613s` periodic `Full` cadence). Supports wired USB mode (`1532:0292` DeathStalker V2 Pro, `1532:00b6` DeathAdder V3 Pro) via OpenRazer `razerkbd`/`razermouse` `sysfs` (`charge_level`, `charge_status`, `poll_rate`, `dpi`, `firmware_version`) or `tx 0x1f` `hidraw` fallback, syncs wireless sibling LKG caches across cable unplugs, deduplicates mixed-mode offline wireless ghosts, retains cached state on contention/transient misses, and preserves Last-Known-Good offline percentages (`offline (last X%)`) keyed by `pid{:04x}`.
 - **Hardware Firmware & Peripherals Telemetry (`fwupd` / LVFS):**
   - Full visibility into firmware status for NVMe/SATA SSDs, wireless dongles (Logitech Unifying), TPMs, and motherboard UEFI.
   - **12h Clean-Only Probe Cache (`firmware_cache.json`):** Caches verified clean (`updates_count == 0`) `fwupdmgr` results in an atomic `0600`, symlink-safe sidecar under `$XDG_STATE_HOME/syspilot/` gated by host `btime` and 12h TTL (`43_200s`) to eliminate redundant cold-start D-Bus waits; bypassed unconditionally by GUI `04 REFRESH DATA` and post-task triage.
@@ -176,7 +176,7 @@ cargo build --release --locked
 cp target/release/syspilot target/release/syspilot-tray target/release/syspilot-gui bin/syspilot-faf-repair ~/.local/bin/
 install -Dm755 bin/syspilot ~/.local/lib/syspilot/bin/syspilot
 
-# Optional (source installs with Razer 1532:0290 HyperSpeed dongle; packaged builds install this automatically):
+# Optional (source installs with Razer 1532:0290/0292/00b6/00b7 devices; packaged builds install this automatically):
 sudo install -Dm644 packaging/65-razer-hyperspeed-uaccess.rules /etc/udev/rules.d/65-razer-hyperspeed-uaccess.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw
 ```
@@ -279,7 +279,7 @@ sysPilot/
 │   └── syspilot.desktop         # XDG autostart entry for background tray sentinel
 ├── packaging/
 │   ├── 65-razer-hyperspeed-uaccess.rules # Control-interface-only uaccess rule for Razer HyperSpeed hidraw
-│   ├── PKGBUILD                 # Pure Rust Arch Linux / AUR package specification (v2.1.21)
+│   ├── PKGBUILD                 # Pure Rust Arch Linux / AUR package specification (v2.1.22)
 │   └── syspilot.desktop         # Application menu desktop launcher (Exec=syspilot --gui)
 └── systemd/
     └── syspilot-tray.service    # User systemd service for 24/7 Rust Sentinel

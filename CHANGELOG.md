@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.22] - 2026-12-17
+
+### Added & Fixed / Wired Razer USB Mode, `razermouse` Sysfs & Mixed-Mode Deduplication (`BP-NEON-20261217-SYSPILOT-WIRED-RAZER-IMPL`)
+- **Expanded Control-Interface PID Topology & `udev` `uaccess` (`crates/syspilot-core/src/peripheral_power.rs`, `packaging/65-razer-hyperspeed-uaccess.rules`):** Replaced bare `0x0290` allowlisting with `RazerPidSpec` (`SUPPORTED_RAZER_PID_SPECS`) covering `0x0290` (DeathStalker V2 Pro dongle), `0x0292` (DeathStalker V2 Pro Wired), `0x00B7` (DeathAdder V3 Pro wireless), and `0x00B6` (DeathAdder V3 Pro Wired), and expanded `ENV{ID_USB_MODEL_ID}=="0290|0292|00b6|00b7"` on `SUBSYSTEM=="hidraw"`, `ENV{ID_USB_INTERFACE_NUM}=="02"`, `TAG+="uaccess"`.
+- **Wired Probe Path, Unified OpenRazer `razerkbd`/`razermouse` & `tx 0x1f` Fallback (`crates/syspilot-core/src/peripheral_power.rs`):** Generalized `read_openrazer_device_at()` across `razerkbd` and `razermouse` (`charge_level`, `charge_status`, `device_type`, `poll_rate`, `firmware_version`, and `dpi` `"%u:%u"` via `parse_openrazer_dpi()`), skipped DualLink `0x00/0xBF` and `0x00/0xC5` on wired nodes, enriched missing attributes over legacy `tx 0x1f`, used `spec.kind` as single source of truth on `tx 0x1f` fallback (fixing wired keyboard -> `Mouse` misclassification), and supported OpenRazer sysfs fallback when control `hidraw` nodes are absent or return `EACCES`.
+- **Cross-Node Sibling Deduplication & Wireless LKG Sync (`crates/syspilot-core/src/peripheral_power.rs`):** Added `deduplicate_wired_wireless_ghosts()` to suppress mixed-mode `online: false` wireless ghosts matching an active wired sibling (regardless of OpenRazer ` (Wired)` naming suffixes, while preserving unrelated dongles), and `sync_wireless_sibling_lkg()` to keep both wired and paired wireless LKG entries (`1532:<sib>:pid<sib>` and `1532:*:pid<sib>`) up to date across cable unplugs.
+- **`Tier1Link` (`60s`) Wired & Dongle Topology-Edge Escalation (`crates/syspilot-core/src/peripheral_power.rs`):** Extended `PeripheralLinkTracker` with `wired_pids` and `discover_openrazer_wired_pids_at()`, avoiding OpenRazer `charge_level`/`charge_status` polling on steady wired nodes in `Tier1Link` while escalating cleanly on wired plug/unplug, dongle unplug while a wired device stays connected (`prev_dongle_removed`), and OpenRazer-only wired transitions.
+
 ## [2.1.21] - 2026-12-16
 
 ### Fixed & Hardened / Peripheral Wake Detection & DualLink Polling (`BP-NEON-20261216-PERIPH-WAKE-02`)

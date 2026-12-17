@@ -4229,9 +4229,9 @@ fn test_check_official_updates_at_timeout_and_healing() {
         std::fs::write(&script_path, script_content).unwrap();
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // 1. Run with 300ms timeout -> triggers timeout & process-group kill (headroom under cargo-mutants load)
+        // 1. Run with 1000ms timeout -> triggers timeout & process-group kill (headroom under llvm-cov/cargo-mutants load)
         let res =
-            check_official_updates_at(Some(&script_path), &runtime_dir, Duration::from_millis(300))
+            check_official_updates_at(Some(&script_path), &runtime_dir, Duration::from_millis(1000))
                 .await;
         assert!(matches!(res, Err(UpdateCheckError::Timeout(_))), "expected Timeout, got: {res:?}");
 

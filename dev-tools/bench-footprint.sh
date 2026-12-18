@@ -50,7 +50,6 @@ done
 
 spawned_pid=""
 tmp_state=""
-# shellcheck disable=SC2329
 cleanup() {
     if [[ -n "$spawned_pid" ]]; then
         pkill -TERM -P "$spawned_pid" 2>/dev/null || true

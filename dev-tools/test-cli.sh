@@ -35,11 +35,11 @@ export XDG_CONFIG_HOME="$sandbox/config"
 export XDG_BIN_HOME="$sandbox/bin"
 mkdir -p "$HOME" "$XDG_STATE_HOME/system-health" "$XDG_CONFIG_HOME/syspilot" "$XDG_BIN_HOME"
 
-unset CARGO_TARGET_DIR SYSPILOT_SYS_HEALTH SYSPILOT_MAX_STATUS_AGE SYSPILOT_TERMINAL SYSPILOT_COPILOT_CMD SYSPILOT_GOOSE_RECIPE
+unset CARGO_TARGET_DIR SYSPILOT_PROJECT_ROOT SYSPILOT_GUI_BIN SYSPILOT_COV_LOG SYSPILOT_COV_DIFF SYSPILOT_COV_FAIL_UNDER SYSPILOT_MUTANTS_FILTER SYSPILOT_MUTANTS_ONLY SYSPILOT_MUTANTS_TMPDIR SYSPILOT_STRICT_FOOTPRINT SYSPILOT_SKIP_HYGIENE SYSPILOT_CARGO_MUTANTS_BIN SYSPILOT_UDEV_RULES_DIR SYSPILOT_GUI_SMOKE_LOCK SYSPILOT_GUI_SMOKE_NO_LOCK SYSPILOT_SYS_HEALTH SYSPILOT_MAX_STATUS_AGE SYSPILOT_TERMINAL SYSPILOT_COPILOT_CMD SYSPILOT_GOOSE_RECIPE
 export SYSPILOT_SHELL_FALLBACK_BIN="${SYSPILOT_SHELL_FALLBACK_BIN:-$project_root/bin/syspilot}"
 
 tests_passed=0
-total_tests=24
+total_tests=25
 current_test=""
 
 fail() {
@@ -283,12 +283,15 @@ grep -q "pkgver=$expected_ver" "$pkgbuild" || fail "PKGBUILD pkgver mismatch (ex
 # 11e. Shellcheck validation if available
 shellcheck_status="CLEAN"
 if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck -s bash "$project_root/bin/syspilot" >/dev/null 2>&1 || fail "shellcheck failed on bin/syspilot"
-    shellcheck -s bash "$project_root/dev-tools/build-and-install.sh" >/dev/null 2>&1 || fail "shellcheck failed on build-and-install.sh"
-    shellcheck -s bash "$project_root/dev-tools/verify-rust.sh" >/dev/null 2>&1 || fail "shellcheck failed on verify-rust.sh"
-    shellcheck -s bash "$project_root/dev-tools/bench-footprint.sh" >/dev/null 2>&1 || fail "shellcheck failed on bench-footprint.sh"
-    shellcheck -s bash "$project_root/dev-tools/smoke-gui.sh" >/dev/null 2>&1 || fail "shellcheck failed on smoke-gui.sh"
-    shellcheck -s bash "$project_root/dev-tools/test-cli.sh" >/dev/null 2>&1 || fail "shellcheck failed on test-cli.sh"
+    shellcheck -s bash -S warning "$project_root/bin/syspilot" >/dev/null 2>&1 || fail "shellcheck failed on bin/syspilot"
+    shellcheck -s bash -S warning "$project_root/dev-tools/build-and-install.sh" >/dev/null 2>&1 || fail "shellcheck failed on build-and-install.sh"
+    shellcheck -s bash -S warning "$project_root/dev-tools/verify-rust.sh" >/dev/null 2>&1 || fail "shellcheck failed on verify-rust.sh"
+    shellcheck -s bash -S warning "$project_root/dev-tools/bench-footprint.sh" >/dev/null 2>&1 || fail "shellcheck failed on bench-footprint.sh"
+    shellcheck -s bash -S warning "$project_root/dev-tools/smoke-gui.sh" >/dev/null 2>&1 || fail "shellcheck failed on smoke-gui.sh"
+    shellcheck -s bash -S warning "$project_root/dev-tools/test-cli.sh" >/dev/null 2>&1 || fail "shellcheck failed on test-cli.sh"
+    if [[ -f "$project_root/dev-tools/test-tooling-real.sh" ]]; then
+        shellcheck -s bash -S warning "$project_root/dev-tools/test-tooling-real.sh" >/dev/null 2>&1 || fail "shellcheck failed on test-tooling-real.sh"
+    fi
 else
     shellcheck_status="SKIP(not_installed)"
 fi
@@ -1512,6 +1515,81 @@ udev_warn_err=$(PATH="$t24_td/bin:$PATH" HOME="$t24_td/home" XDG_BIN_HOME="$t24_
 [[ "$udev_warn_err" == *"legacy $t24_td/udev/60-razer-hyperspeed-uaccess.rules detected"* ]] || { rm -rf "$t24_td"; fail "missing legacy 60- udev migration notice: $udev_warn_err"; }
 
 rm -rf "$t24_td"
+pass_step
+
+# -----------------------------------------------------------------------------
+# Test 25: CARGO_TARGET_DIR / SYSPILOT_PROJECT_ROOT isolation & shellcheck -S warning
+# -----------------------------------------------------------------------------
+current_test="env_isolation_and_shellcheck_consistency"
+if [[ "${SYSPILOT_TEST_CLI_INNER:-0}" != "1" ]]; then
+    ext_td=$(mktemp -d "/tmp/syspilot-test-extenv.XXXXXX")
+    mkdir -p "$ext_td/ext-target/debug" "$ext_td/ext-ws/crates/bad_mod/src" "$ext_td/clean-ws/crates/ok_mod/src"
+    printf '/tmp/foreign-canonical-workspace\n' > "$ext_td/ext-target/.syspilot-target-workspace"
+    printf 'foreign-cli-bin\n' > "$ext_td/ext-target/debug/syspilot"
+    printf 'foreign-tray-bin\n' > "$ext_td/ext-target/debug/syspilot-tray"
+    printf 'foreign-gui-bin\n' > "$ext_td/ext-target/debug/syspilot-gui"
+    cli_inode=$(stat -c '%i' "$ext_td/ext-target/debug/syspilot")
+    tray_inode=$(stat -c '%i' "$ext_td/ext-target/debug/syspilot-tray")
+    gui_inode=$(stat -c '%i' "$ext_td/ext-target/debug/syspilot-gui")
+
+    inner_out=$(SYSPILOT_TEST_CLI_INNER=1 SYSPILOT_CLI_BIN="$CLI" CARGO_TARGET_DIR="$ext_td/ext-target" SYSPILOT_PROJECT_ROOT="$ext_td/ext-ws" "$project_root/dev-tools/test-cli.sh" -q 2>&1) || {
+        rm -rf "$ext_td"
+        fail "inner test-cli.sh under external CARGO_TARGET_DIR/SYSPILOT_PROJECT_ROOT failed: $inner_out"
+    }
+    [[ "$inner_out" == *"CLI_VERIFY: PASS"* ]] || { rm -rf "$ext_td"; fail "inner test-cli.sh missing CLI_VERIFY: PASS: $inner_out"; }
+    [[ "$(cat "$ext_td/ext-target/.syspilot-target-workspace" 2>/dev/null || true)" == "/tmp/foreign-canonical-workspace" ]] || {
+        rm -rf "$ext_td"
+        fail "test-cli.sh overwrote external .syspilot-target-workspace"
+    }
+    [[ -f "$ext_td/ext-target/debug/syspilot" && -f "$ext_td/ext-target/debug/syspilot-tray" && -f "$ext_td/ext-target/debug/syspilot-gui" ]] || {
+        rm -rf "$ext_td"
+        fail "test-cli.sh deleted external target/debug/syspilot* binaries"
+    }
+    [[ "$(stat -c '%i' "$ext_td/ext-target/debug/syspilot")" == "$cli_inode" \
+        && "$(stat -c '%i' "$ext_td/ext-target/debug/syspilot-tray")" == "$tray_inode" \
+        && "$(stat -c '%i' "$ext_td/ext-target/debug/syspilot-gui")" == "$gui_inode" ]] || {
+        rm -rf "$ext_td"
+        fail "test-cli.sh modified external target/debug/syspilot* binaries"
+    }
+
+    # Verify lint-universalism.sh honors SYSPILOT_PROJECT_ROOT
+    mkdir -p "$ext_td/clean-ws/crates/syspilot-core/src" "$ext_td/clean-ws/crates/syspilot-tray/src" "$ext_td/clean-ws/crates/syspilot-gui/src"
+    printf 'pub fn leak() -> std::path::PathBuf { std::path::PathBuf::from("/etc/passwd") }\n' > "$ext_td/ext-ws/crates/bad_mod/src/lib.rs"
+    printf 'pub struct SummaryChecks {}\n' > "$ext_td/clean-ws/crates/syspilot-core/src/triage.rs"
+    printf 'pub struct SystemSnapshot {}\n' > "$ext_td/clean-ws/crates/syspilot-core/src/models.rs"
+    printf '// clean view\n' > "$ext_td/clean-ws/crates/syspilot-core/src/view.rs"
+    printf 'fn main() { if unsafe { libc::getuid() == 0 } { return; } }\n' > "$ext_td/clean-ws/crates/syspilot-tray/src/main.rs"
+    printf 'fn main() { if unsafe { libc::getuid() == 0 } { return; } }\n' > "$ext_td/clean-ws/crates/syspilot-gui/src/main.rs"
+    printf 'pub fn clean() -> u8 { 1 }\n' > "$ext_td/clean-ws/crates/ok_mod/src/lib.rs"
+    git -C "$ext_td/clean-ws" init -q 2>/dev/null || true
+    if SYSPILOT_PROJECT_ROOT="$ext_td/ext-ws" "$project_root/dev-tools/lint-universalism.sh" -q >/dev/null 2>&1; then
+        rm -rf "$ext_td"
+        fail "lint-universalism.sh ignored SYSPILOT_PROJECT_ROOT on violation fixture"
+    fi
+    lint_clean_out=$(SYSPILOT_PROJECT_ROOT="$ext_td/clean-ws" "$project_root/dev-tools/lint-universalism.sh" -q 2>&1) || {
+        rm -rf "$ext_td"
+        fail "lint-universalism.sh failed on clean SYSPILOT_PROJECT_ROOT: $lint_clean_out"
+    }
+    [[ "$lint_clean_out" == *"LINT_UNIVERSALISM: PASS"* ]] || { rm -rf "$ext_td"; fail "unexpected lint-universalism.sh output: $lint_clean_out"; }
+
+    # Verify shellcheck -s bash -S warning passes trap cleanup without SC2329 suppression
+    if command -v shellcheck >/dev/null 2>&1; then
+        cat > "$ext_td/trap_cleanup.sh" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+cleanup() {
+    rm -f /tmp/nonexistent_probe
+}
+trap cleanup EXIT
+exit 0
+EOF
+        shellcheck -s bash -S warning "$ext_td/trap_cleanup.sh" >/dev/null 2>&1 || {
+            rm -rf "$ext_td"
+            fail "shellcheck -s bash -S warning unexpectedly failed on trap cleanup without SC2329 suppression"
+        }
+    fi
+    rm -rf "$ext_td"
+fi
 pass_step
 
 # -----------------------------------------------------------------------------

@@ -365,7 +365,7 @@ fi
 
 # 2b. Universalism Linter
 lint_out=""
-if ! lint_out=$("$script_dir/lint-universalism.sh" -q 2>&1); then
+if ! lint_out=$(SYSPILOT_PROJECT_ROOT="$project_root" "$script_dir/lint-universalism.sh" -q 2>&1); then
     echo "$lint_out" > "$err_log"
     if (( quiet )); then
         echo "RUST_VERIFY: FAIL | TESTS: UNTESTED | CLIPPY: PASS | FMT: PASS | LINT: FAIL | TARGET: syspilot-workspace"
@@ -481,7 +481,7 @@ else
     fi
 
     if (( !stale_release && !no_release )); then
-        footprint_out=$("$script_dir/bench-footprint.sh" --smoke -q 2>&1) || footprint_rc=$?
+        footprint_out=$(SYSPILOT_PROJECT_ROOT="$project_root" "$script_dir/bench-footprint.sh" --smoke -q 2>&1) || footprint_rc=$?
         if [[ "$footprint_out" == *"STALE_RELEASE: YES"* ]]; then
             stale_release=1
         elif (( footprint_rc != 0 )) && [[ "$footprint_out" == *"binary not found"* ]]; then
@@ -540,7 +540,7 @@ else
         fi
         debug_tray_bin="$cargo_target_base/debug/syspilot-tray"
         struct_out=""
-        if ! struct_out=$("$script_dir/bench-footprint.sh" --smoke -q --bin "$debug_tray_bin" --structural-only 2>&1); then
+        if ! struct_out=$(SYSPILOT_PROJECT_ROOT="$project_root" "$script_dir/bench-footprint.sh" --smoke -q --bin "$debug_tray_bin" --structural-only 2>&1); then
             echo "$struct_out" > "$err_log"
             if (( quiet )); then
                 echo "RUST_VERIFY: FAIL | TESTS: PASS | CLIPPY: PASS | FMT: PASS | FOOTPRINT: FAIL | TARGET: syspilot-tray"
@@ -564,7 +564,7 @@ gui_smoke_tag=""
 if (( gui_smoke )); then
     smoke_out=""
     smoke_rc=0
-    smoke_out=$("$script_dir/smoke-gui.sh" -q 2>&1) || smoke_rc=$?
+    smoke_out=$(SYSPILOT_PROJECT_ROOT="$project_root" "$script_dir/smoke-gui.sh" -q 2>&1) || smoke_rc=$?
     if (( smoke_rc != 0 )); then
         echo "$smoke_out" > "$err_log"
         if (( quiet )); then
@@ -927,7 +927,6 @@ if [[ -n "$mutants_target" ]] || [[ -n "$mutants_filter" ]] || (( mutants_diff )
         fi
         "$real_cargo" clean --target-dir "$cargo_target_base" -p "$pkg" >/dev/null 2>&1 || true
     }
-    # shellcheck disable=SC2329
     cleanup_mutants() {
         local pkg clean_failed=0
         for pkg in ${mut_dirty_pkgs[@]+"${mut_dirty_pkgs[@]}"}; do

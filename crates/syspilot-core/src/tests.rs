@@ -5902,16 +5902,58 @@ fn test_patch050_sanitizer_alpm_packages_and_gpu_crash_bundle_matrix() {
             " ".repeat(8200)
         ),
     );
+    // Pre-filter and post-parse edge cases:
+    rig.write(
+        "/var/lib/pacman/local/unrelated-1.0-1/desc",
+        "%NAME%\nlinux-spoof\n\n%VERSION%\n1.0-1\n",
+    );
+    rig.write(
+        "/var/lib/pacman/local/linux-fake-1.0-1/desc",
+        "%NAME%\nbash\n\n%VERSION%\n5.2-1\n",
+    );
+    rig.write(
+        "/var/lib/pacman/local/LINUX-LTS-6.12-1/desc",
+        "%NAME%\nlinux-lts\n\n%VERSION%\n6.12-1\n",
+    );
+    rig.write(
+        "/var/lib/pacman/local/dk-1.0-1/desc",
+        "%NAME%\ndkms\n\n%VERSION%\n3.0-1\n",
+    );
+    rig.write(
+        "/var/lib/pacman/local/ół-1.0-1/desc",
+        "%NAME%\nlinux-utf8\n\n%VERSION%\n1.0-1\n",
+    );
 
     let pkgs = collect_gpu_kernel_packages_at(rig.root());
     assert_eq!(
         pkgs,
         vec![
             "lib32-nvidia-580xx-utils=580.95.05-1".to_string(),
+            "linux-lts=6.12-1".to_string(),
             "linux-zen=7.2.14.zen1-1".to_string(),
             "mesa=24.0-1".to_string(),
         ]
     );
+
+    let cached_snap = crate::models::SystemSnapshot {
+        os: "TestOS".to_string(),
+        kernel: "6.12-test".to_string(),
+        ..Default::default()
+    };
+    let cached_safety = crate::reboot_safety::RebootSafetyStatus::default();
+    let cached_gaming = crate::gaming::GamingReadinessStatus::default();
+    reset_spawn_count();
+    let reused_md = crate::copilot::build_ai_telemetry_markdown_from_inputs_at(
+        rig.root(),
+        &cached_snap,
+        "Cached Test GPU 9999",
+        &cached_safety,
+        &cached_gaming,
+    );
+    assert_eq!(spawn_count(), 0);
+    assert!(reused_md.contains("- **OS**: TestOS | **Kernel**: 6.12-test\n"));
+    assert!(reused_md.contains("- **GPU**: Cached Test GPU 9999\n"));
+    assert!(reused_md.contains("linux-lts=6.12-1"));
 
     let raw = concat!(
         "Host archbox architecture /home/john.doe_1-test/notes\n",

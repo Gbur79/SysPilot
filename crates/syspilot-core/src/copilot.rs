@@ -1,6 +1,7 @@
 #[cfg(test)]
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -784,8 +785,12 @@ fn is_gpu_kernel_pkg(name: &str) -> bool {
         "xf86-video-",
         "dkms",
     ];
-    let lower = name.to_ascii_lowercase();
-    PREFIXES.iter().any(|p| lower.starts_with(p))
+    let bytes = name.as_bytes();
+    PREFIXES.iter().any(|p| {
+        bytes
+            .get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p.as_bytes()))
+    })
 }
 
 fn parse_alpm_desc_name_version(content: &str) -> Option<(String, String)> {
@@ -816,6 +821,13 @@ pub fn collect_gpu_kernel_packages_at(root: &Path) -> Vec<String> {
     };
     let mut found = BTreeSet::new();
     for entry in entries.flatten() {
+        let dir_name = entry.file_name();
+        let Some(dir_name) = dir_name.to_str() else {
+            continue;
+        };
+        if !is_gpu_kernel_pkg(dir_name) {
+            continue;
+        }
         if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
             continue;
         }
@@ -842,36 +854,25 @@ pub fn collect_gpu_kernel_packages_at(root: &Path) -> Vec<String> {
     found.into_iter().take(24).collect()
 }
 
-pub fn build_ai_telemetry_markdown_at(root: &Path, status_path: &Path) -> String {
-    let snap = crate::models::read_system_snapshot_or_fallback(status_path);
-    let gpu = crate::models::detect_gpu_at(root);
-    let safety = crate::reboot_safety::check_reboot_safety_at(root);
-    let gaming = crate::gaming::check_gaming_readiness_at(root);
+pub fn build_ai_telemetry_markdown_from_inputs_at(
+    root: &Path,
+    snap: &crate::models::SystemSnapshot,
+    gpu: &str,
+    safety: &crate::reboot_safety::RebootSafetyStatus,
+    gaming: &crate::gaming::GamingReadinessStatus,
+) -> String {
     let pacnew = crate::triage::find_pacnew_files_at(root);
     let gpu_pkgs = collect_gpu_kernel_packages_at(root);
 
-    let mut md = String::new();
+    let mut md = String::with_capacity(512);
     md.push_str("### SysPilot AI Telemetry\n");
-    md.push_str(&format!(
-        "- **Flight Status**: {}\n",
-        snap.effective_status()
-    ));
-    md.push_str(&format!(
-        "- **OS**: {} | **Kernel**: {}\n",
-        snap.os, snap.kernel
-    ));
-    md.push_str(&format!("- **GPU**: {}\n", gpu));
+    let _ = writeln!(md, "- **Flight Status**: {}", snap.effective_status());
+    let _ = writeln!(md, "- **OS**: {} | **Kernel**: {}", snap.os, snap.kernel);
+    let _ = writeln!(md, "- **GPU**: {gpu}");
     if let Some(bios) = &safety.bios_info {
-        md.push_str(&format!(
-            "- **DMI BIOS**: {} ({})\n",
-            bios.version, bios.date
-        ));
+        let _ = writeln!(md, "- **DMI BIOS**: {} ({})", bios.version, bios.date);
     }
     for link in &safety.pcie_links {
-        let w = match (link.current_width, link.effective_max_width) {
-            (Some(c), Some(m)) => format!("x{c}/x{m}"),
-            _ => "unknown".to_string(),
-        };
         let state = if link.runtime_suspended {
             "D3cold suspended"
         } else if link.degraded {
@@ -879,57 +880,64 @@ pub fn build_ai_telemetry_markdown_at(root: &Path, status_path: &Path) -> String
         } else {
             "nominal"
         };
-        md.push_str(&format!(
-            "- **PCIe Link ({})**: width={w}, speed={} / {}, state={state}\n",
-            link.bdf, link.current_speed, link.max_speed
-        ));
+        match (link.current_width, link.effective_max_width) {
+            (Some(c), Some(m)) => {
+                let _ = writeln!(
+                    md,
+                    "- **PCIe Link ({})**: width=x{c}/x{m}, speed={} / {}, state={state}",
+                    link.bdf, link.current_speed, link.max_speed
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    md,
+                    "- **PCIe Link ({})**: width=unknown, speed={} / {}, state={state}",
+                    link.bdf, link.current_speed, link.max_speed
+                );
+            }
+        }
     }
     if !gpu_pkgs.is_empty() {
-        md.push_str(&format!(
-            "- **Kernel/GPU Packages**: {}\n",
-            gpu_pkgs.join(", ")
-        ));
+        let _ = writeln!(md, "- **Kernel/GPU Packages**: {}", gpu_pkgs.join(", "));
     }
-    md.push_str(&format!(
-        "- **Updates**: {} total ({} core, {} regular, {} AUR) [State: {:?}]\n",
+    let _ = writeln!(
+        md,
+        "- **Updates**: {} total ({} core, {} regular, {} AUR) [State: {:?}]",
         snap.updates_total,
         snap.core_updates,
         snap.regular_updates,
         snap.aur_updates,
         snap.updates_check_state
-    ));
+    );
     if snap.standalone_updates > 0 {
         let tools = if snap.standalone_tools.is_empty() {
             "standalone tools".to_string()
         } else {
             snap.standalone_tools.join(", ")
         };
-        md.push_str(&format!(
-            "- **Standalone Tools**: {} pending ({tools})\n",
+        let _ = writeln!(
+            md,
+            "- **Standalone Tools**: {} pending ({tools})",
             snap.standalone_updates
-        ));
+        );
     }
-    md.push_str(&format!(
-        "- **Reboot Safety**: Pending={}, BlackScreenRisk={}, PcieDegraded={}\n",
+    let _ = writeln!(
+        md,
+        "- **Reboot Safety**: Pending={}, BlackScreenRisk={}, PcieDegraded={}",
         snap.reboot_pending, safety.black_screen_risk, safety.pcie_degraded
-    ));
+    );
     if !safety.issues.is_empty() {
-        md.push_str(&format!(
-            "  - Safety Issues: {}\n",
-            safety.issues.join("; ")
-        ));
+        let _ = writeln!(md, "  - Safety Issues: {}", safety.issues.join("; "));
     }
-    md.push_str(&format!(
-        "- **Gaming Readiness**: Applicable={}, Ready={}\n",
+    let _ = writeln!(
+        md,
+        "- **Gaming Readiness**: Applicable={}, Ready={}",
         gaming.applicable, gaming.ready
-    ));
+    );
     if !gaming.warnings.is_empty() {
-        md.push_str(&format!(
-            "  - Gaming Warnings: {}\n",
-            gaming.warnings.join("; ")
-        ));
+        let _ = writeln!(md, "  - Gaming Warnings: {}", gaming.warnings.join("; "));
     }
-    md.push_str(&format!("- **Pacnew Count**: {}\n", pacnew.len()));
+    let _ = writeln!(md, "- **Pacnew Count**: {}", pacnew.len());
     let gpu_alerts: Vec<String> = snap
         .actionable_remediations
         .iter()
@@ -945,25 +953,31 @@ pub fn build_ai_telemetry_markdown_at(root: &Path, status_path: &Path) -> String
         })
         .collect();
     if !gpu_alerts.is_empty() {
-        md.push_str(&format!(
-            "- **GPU/PCIe Alerts**: {}\n",
-            gpu_alerts.join("; ")
-        ));
+        let _ = writeln!(md, "- **GPU/PCIe Alerts**: {}", gpu_alerts.join("; "));
     }
     if !snap.status_reasons.is_empty() {
-        md.push_str(&format!(
-            "- **Status Reasons**: {}\n",
+        let _ = writeln!(
+            md,
+            "- **Status Reasons**: {}",
             snap.status_reasons.join("; ")
-        ));
+        );
     }
     if let Some(err) = &snap.sys_health_parse_error {
-        md.push_str(&format!("- **SysHealth Parse Error**: {}\n", err));
+        let _ = writeln!(md, "- **SysHealth Parse Error**: {err}");
     }
     if snap.mirrors.is_some() {
         let m = crate::view::format_mirrorlist_state(snap.mirrors.as_ref());
-        md.push_str(&format!("- **Mirrors**: {} ({})\n", m.status, m.details));
+        let _ = writeln!(md, "- **Mirrors**: {} ({})", m.status, m.details);
     }
     sanitize_telemetry_text_at(root, &md)
+}
+
+pub fn build_ai_telemetry_markdown_at(root: &Path, status_path: &Path) -> String {
+    let snap = crate::models::read_system_snapshot_or_fallback(status_path);
+    let gpu = crate::models::detect_gpu_at(root);
+    let safety = crate::reboot_safety::check_reboot_safety_at(root);
+    let gaming = crate::gaming::check_gaming_readiness_at(root);
+    build_ai_telemetry_markdown_from_inputs_at(root, &snap, &gpu, &safety, &gaming)
 }
 
 pub fn build_ai_telemetry_markdown() -> String {

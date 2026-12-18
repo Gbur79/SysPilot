@@ -132,6 +132,7 @@ cargo_target_base="${CARGO_TARGET_DIR:-$target_dir/target}"
 if [[ "$cargo_target_base" != /* ]]; then
     cargo_target_base="$target_dir/$cargo_target_base"
 fi
+cur_ws=$(readlink -f -- "$target_dir" 2>/dev/null || printf '%s' "$target_dir")
 
 probe_target_space() {
     local probe="$1"
@@ -226,11 +227,10 @@ hygiene_prune_targets() {
         printf '%s\n' "$rustc_ver" > "$stamp_file" 2>/dev/null || true
     fi
 
-    local lock_sha="" lock_stamp="$cargo_target_base/.syspilot-lock-sha256" lock_changed=0
+    local lock_sha="" lock_stamp="$cargo_target_base/.syspilot-lock-sha256" lock_changed=0 prev_lock=""
     if [[ -f "$target_dir/Cargo.lock" ]] && command -v sha256sum >/dev/null 2>&1; then
         lock_sha=$(sha256sum "$target_dir/Cargo.lock" 2>/dev/null | awk '{print $1}' || true)
         if [[ -n "$lock_sha" ]]; then
-            local prev_lock=""
             if [[ -f "$lock_stamp" ]]; then
                 IFS= read -r prev_lock < "$lock_stamp" || prev_lock=""
             fi
@@ -242,10 +242,25 @@ hygiene_prune_targets() {
         fi
     fi
 
+    local ws_target_stamp="$cargo_target_base/.syspilot-target-workspace" prev_target_ws=""
+    if [[ -d "$cargo_target_base/debug" ]]; then
+        if [[ -f "$ws_target_stamp" ]]; then
+            IFS= read -r prev_target_ws < "$ws_target_stamp" || prev_target_ws=""
+        fi
+        if [[ -z "$prev_target_ws" || "$prev_target_ws" != "$cur_ws" ]]; then
+            local clean_lock_args=()
+            [[ -f "$target_dir/Cargo.lock" ]] && clean_lock_args+=(--locked)
+            if "$real_cargo" clean --target-dir "$cargo_target_base" --workspace --profile dev ${clean_lock_args[@]+"${clean_lock_args[@]}"} >/dev/null 2>&1; then
+                rm -rf -- "$cargo_target_base/debug"/syspilot* 2>/dev/null || true
+                printf '%s\n' "$cur_ws" > "$ws_target_stamp" 2>/dev/null || true
+            fi
+        fi
+    fi
+
     local cov_target="$cargo_target_base/llvm-cov-target"
     if (( !run_cov )) && [[ -d "$cov_target" ]]; then
         local prune_cov=0
-        if (( lock_changed )) || { [[ -f "$target_dir/Cargo.lock" && "$target_dir/Cargo.lock" -nt "$cov_target" ]]; }; then
+        if (( lock_changed )) || { [[ -z "$lock_sha" || -z "$prev_lock" ]] && [[ -f "$target_dir/Cargo.lock" && "$target_dir/Cargo.lock" -nt "$cov_target" ]]; }; then
             prune_cov=1
         elif [[ -z "$(find "$cov_target" -maxdepth 2 -mmin -1440 -print -quit 2>/dev/null || true)" ]]; then
             prune_cov=1
@@ -420,6 +435,9 @@ if (( gui_count == 0 )); then
     fi
     exit 1
 fi
+if [[ -d "$cargo_target_base/debug" && ! -f "$cargo_target_base/.syspilot-target-workspace" ]]; then
+    printf '%s\n' "$cur_ws" > "$cargo_target_base/.syspilot-target-workspace" 2>/dev/null || true
+fi
 
 # 4. Footprint Benchmark
 footprint_out=""
@@ -565,6 +583,32 @@ if (( gui_smoke )); then
 fi
 
 # 4b. Optional Fast LLVM Coverage Pre-Gate (--cov / --coverage)
+emit_cov_cmd_fail() {
+    local step="$1" rc="$2" out="$3" target_lbl="$4"
+    echo "$out" > "$err_log"
+    local hint=""
+    if [[ "$out" == *"no such command"* ]]; then
+        hint=" (Hint: sudo pacman -S cargo-llvm-cov)"
+    elif [[ "$out" == *"llvm-tools-preview"* ]]; then
+        hint=" (Hint: install llvm or set LLVM_COV/LLVM_PROFDATA)"
+    fi
+    if (( quiet )); then
+        echo "RUST_VERIFY: FAIL | TESTS: PASS | COV: FAIL | TARGET: ${target_lbl}"
+        echo "DIAG_1: STEP=${step};EXIT=${rc};TARGET=${target_lbl}"
+        local first_line
+        first_line=$(echo "$out" | { grep -m1 "error:" || true; } | tr '|' '_')
+        if [[ -z "$first_line" ]]; then
+            first_line=$(echo "$out" | head -n 1 | tr '|' '_')
+        fi
+        echo "DIAG_2: SUMMARY=${first_line:-cargo llvm-cov failed}${hint}"
+        echo "FULL_LOG: $err_log"
+    else
+        echo "cargo llvm-cov failed${hint}:" >&2
+        echo "$out" >&2
+    fi
+    exit 1
+}
+
 cov_tag=""
 if (( run_cov )); then
     export PATH="$HOME/.local/bin:$PATH"
@@ -624,37 +668,44 @@ if (( run_cov )); then
         fi
     fi
 
+    cov_target="$cargo_target_base/llvm-cov-target"
+    ws_stamp="$cov_target/.syspilot-cov-workspace"
+    prev_ws=""
+    if [[ -d "$cov_target" ]]; then
+        if [[ -f "$ws_stamp" ]]; then
+            IFS= read -r prev_ws < "$ws_stamp" || prev_ws=""
+        fi
+        if [[ -z "$prev_ws" || "$prev_ws" != "$cur_ws" ]]; then
+            cov_clean_out=""
+            cov_clean_rc=0
+            cov_clean_out=$(CARGO_TARGET_DIR="$cargo_target_base" cargo llvm-cov clean --workspace --locked 2>&1) || cov_clean_rc=$?
+            if (( cov_clean_rc != 0 )); then
+                emit_cov_cmd_fail "cov_clean" "$cov_clean_rc" "$cov_clean_out" "$cov_target_label"
+            fi
+            rm -rf -- \
+                "$cov_target"/*.profraw \
+                "$cov_target"/*.profdata \
+                "$cov_target"/*-profraw-list \
+                "$cov_target/debug"/syspilot* 2>/dev/null || true
+            printf '%s\n' "$cur_ws" > "$ws_stamp" 2>/dev/null || true
+            prev_ws="$cur_ws"
+        fi
+    fi
+
     cov_json=$(mktemp "/tmp/syspilot-cov.XXXXXX")
     cov_log="${SYSPILOT_COV_LOG:-/tmp/syspilot-cov-report.log}"
     cov_out=""
     cov_rc=0
-    cov_out=$(cargo llvm-cov "${cov_scope_args[@]}" --locked --no-cfg-coverage --json --summary-only --output-path "$cov_json" 2>&1) || cov_rc=$?
+    cov_out=$(CARGO_TARGET_DIR="$cargo_target_base" cargo llvm-cov "${cov_scope_args[@]}" --locked --no-cfg-coverage --json --summary-only --output-path "$cov_json" 2>&1) || cov_rc=$?
     if (( cov_rc != 0 )); then
         rm -f "$cov_json"
-        echo "$cov_out" > "$err_log"
-        cov_hint=""
-        if [[ "$cov_out" == *"no such command"* ]]; then
-            cov_hint=" (Hint: sudo pacman -S cargo-llvm-cov)"
-        elif [[ "$cov_out" == *"llvm-tools-preview"* ]]; then
-            cov_hint=" (Hint: install llvm or set LLVM_COV/LLVM_PROFDATA)"
-        fi
-        if (( quiet )); then
-            echo "RUST_VERIFY: FAIL | TESTS: PASS | COV: FAIL | TARGET: ${cov_target_label}"
-            echo "DIAG_1: STEP=cov;EXIT=${cov_rc};TARGET=${cov_target_label}"
-            first_line=$(echo "$cov_out" | { grep -m1 "error:" || true; } | tr '|' '_')
-            if [[ -z "$first_line" ]]; then
-                first_line=$(echo "$cov_out" | head -n 1 | tr '|' '_')
-            fi
-            echo "DIAG_2: SUMMARY=${first_line:-cargo llvm-cov failed}${cov_hint}"
-            echo "FULL_LOG: $err_log"
-        else
-            echo "cargo llvm-cov failed${cov_hint}:" >&2
-            echo "$cov_out" >&2
-        fi
-        exit 1
+        emit_cov_cmd_fail "cov" "$cov_rc" "$cov_out" "$cov_target_label"
+    fi
+    if [[ -d "$cov_target" && "$prev_ws" != "$cur_ws" ]]; then
+        printf '%s\n' "$cur_ws" > "$ws_stamp" 2>/dev/null || true
     fi
 
-    missing_out=$(cargo llvm-cov report ${cov_report_args[@]+"${cov_report_args[@]}"} --show-missing-lines 2>&1 || true)
+    missing_out=$(CARGO_TARGET_DIR="$cargo_target_base" cargo llvm-cov report ${cov_report_args[@]+"${cov_report_args[@]}"} --show-missing-lines 2>&1 || true)
     mapfile -t cov_changed_rs < <(git diff --name-only HEAD -- '*.rs')
     mapfile -t cov_untracked_rs < <(git ls-files --others --exclude-standard -- 'crates/*.rs')
 

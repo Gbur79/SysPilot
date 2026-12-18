@@ -470,6 +470,9 @@ elif [[ "\$1" == "llvm-cov" ]]; then
         echo "error: no such command: \`llvm-cov\`" >&2
         exit 101
     fi
+    if [[ "\$2" == "clean" ]]; then
+        exit 0
+    fi
     if [[ "\$2" == "report" ]]; then
         echo "Filename   Regions   Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover"
         exit 0
@@ -579,6 +582,78 @@ if PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_td" SYSPILOT_COV_LOG="$c
     fail "verify-rust.sh should fail when cargo-llvm-cov is missing"
 fi
 grep -q "cargo-llvm-cov" "$cov_td/fail_missing.out" || { rm -rf "$cov_td"; fail "expected cargo-llvm-cov install hint on missing subcommand"; }
+
+# 15c. Workspace-Stamped Clean across shared CARGO_TARGET_DIR/debug and llvm-cov-target worktrees
+shared_tgt="$cov_td/shared-target"
+mkdir -p "$shared_tgt/debug/deps" "$shared_tgt/llvm-cov-target/debug/deps"
+printf 'ext_dbg' > "$shared_tgt/debug/deps/external_dep.rlib"
+printf 'stale_dbg_gui' > "$shared_tgt/debug/syspilot-gui"
+printf 'stale_dbg_cli' > "$shared_tgt/debug/syspilot"
+printf 'ext' > "$shared_tgt/llvm-cov-target/debug/deps/external_dep.rlib"
+printf 'stale_profraw' > "$shared_tgt/llvm-cov-target/foreign-1.profraw"
+printf 'stale_profdata' > "$shared_tgt/llvm-cov-target/foreign.profdata"
+printf 'stale_list' > "$shared_tgt/llvm-cov-target/foreign-profraw-list"
+printf 'stale_gui' > "$shared_tgt/llvm-cov-target/debug/syspilot-gui"
+printf 'stale_cli' > "$shared_tgt/llvm-cov-target/debug/syspilot"
+printf 'lock_v1\n' > "$cov_td/Cargo.lock"
+: > "$cov_td/cargo.log"
+CARGO_TARGET_DIR="$shared_tgt" PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_td" SYSPILOT_COV_LOG="$cov_td/cov.log" "$cov_td/dev-tools/verify-rust.sh" --cov -q >/dev/null 2>&1 || { rm -rf "$cov_td"; fail "verify-rust.sh --cov missing-stamp clean failed"; }
+grep -qFx "CARGO:clean --target-dir $shared_tgt --workspace --profile dev --locked" "$cov_td/cargo.log" || { rm -rf "$cov_td"; fail "expected cargo clean --workspace --profile dev on unstamped debug target"; }
+grep -qFx "CARGO:llvm-cov clean --workspace --locked" "$cov_td/cargo.log" || { rm -rf "$cov_td"; fail "expected cargo llvm-cov clean on unstamped llvm-cov-target"; }
+[[ ! -f "$shared_tgt/debug/syspilot-gui" && ! -f "$shared_tgt/debug/syspilot" ]] || { rm -rf "$cov_td"; fail "stale shared debug/syspilot* binaries were not removed"; }
+[[ -f "$shared_tgt/debug/deps/external_dep.rlib" ]] || { rm -rf "$cov_td"; fail "shared debug external dependency cache must be preserved"; }
+[[ ! -f "$shared_tgt/llvm-cov-target/foreign-1.profraw" && ! -f "$shared_tgt/llvm-cov-target/foreign.profdata" && ! -f "$shared_tgt/llvm-cov-target/foreign-profraw-list" ]] || { rm -rf "$cov_td"; fail "stale profraw/profdata/profraw-list were not removed on unstamped llvm-cov-target"; }
+[[ ! -f "$shared_tgt/llvm-cov-target/debug/syspilot-gui" && ! -f "$shared_tgt/llvm-cov-target/debug/syspilot" ]] || { rm -rf "$cov_td"; fail "stale debug/syspilot* binaries were not removed on unstamped llvm-cov-target"; }
+[[ -f "$shared_tgt/llvm-cov-target/debug/deps/external_dep.rlib" ]] || { rm -rf "$cov_td"; fail "external dependency cache must be preserved during workspace-stamped clean"; }
+cur_ws_canon=$(readlink -f -- "$cov_td")
+[[ "$(cat "$shared_tgt/.syspilot-target-workspace" 2>/dev/null || true)" == "$cur_ws_canon" ]] || { rm -rf "$cov_td"; fail "expected .syspilot-target-workspace to record $cur_ws_canon"; }
+[[ "$(cat "$shared_tgt/llvm-cov-target/.syspilot-cov-workspace" 2>/dev/null || true)" == "$cur_ws_canon" ]] || { rm -rf "$cov_td"; fail "expected .syspilot-cov-workspace to record $cur_ws_canon"; }
+
+# Same worktree: zero clean on both debug and llvm-cov-target
+: > "$cov_td/cargo.log"
+CARGO_TARGET_DIR="$shared_tgt" PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_td" SYSPILOT_COV_LOG="$cov_td/cov.log" "$cov_td/dev-tools/verify-rust.sh" --cov -q >/dev/null 2>&1 || { rm -rf "$cov_td"; fail "verify-rust.sh --cov same-worktree run failed"; }
+if grep -qE "^CARGO:(clean --target-dir .*--workspace|llvm-cov clean)" "$cov_td/cargo.log"; then
+    rm -rf "$cov_td"
+    fail "verify-rust.sh --cov must not clean target or llvm-cov-target when worktree is unchanged"
+fi
+
+# Worktree switch with identical Cargo.lock (newer mtime): non-cov cleans debug workspace + preserves cov cache; --cov cleans cov foreign artifacts
+cov_wt2="$cov_td/wt2"
+mkdir -p "$cov_wt2/dev-tools" "$cov_wt2/crates/syspilot-core/src"
+cp "$cov_td/Cargo.toml" "$cov_wt2/Cargo.toml"
+cp "$cov_td/Cargo.lock" "$cov_wt2/Cargo.lock"
+cp "$cov_td/crates/syspilot-core/src/lib.rs" "$cov_wt2/crates/syspilot-core/src/lib.rs"
+cp "$cov_td/dev-tools/lint-universalism.sh" "$cov_td/dev-tools/bench-footprint.sh" "$cov_td/dev-tools/verify-rust.sh" "$cov_wt2/dev-tools/"
+touch -d "+10 seconds" "$cov_wt2/Cargo.lock"
+: > "$cov_td/cargo.log"
+CARGO_TARGET_DIR="$shared_tgt" PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_wt2" "$cov_wt2/dev-tools/verify-rust.sh" -q >/dev/null 2>&1 || { rm -rf "$cov_td"; fail "verify-rust.sh non-cov in wt2 failed"; }
+grep -qFx "CARGO:clean --target-dir $shared_tgt --workspace --profile dev --locked" "$cov_td/cargo.log" || { rm -rf "$cov_td"; fail "expected debug workspace clean on worktree switch"; }
+[[ -f "$shared_tgt/llvm-cov-target/debug/deps/external_dep.rlib" ]] || { rm -rf "$cov_td"; fail "non-cov run in worktree with identical Cargo.lock must preserve llvm-cov-target"; }
+wt2_canon=$(readlink -f -- "$cov_wt2")
+[[ "$(cat "$shared_tgt/.syspilot-target-workspace" 2>/dev/null || true)" == "$wt2_canon" ]] || { rm -rf "$cov_td"; fail "expected .syspilot-target-workspace to update to $wt2_canon"; }
+
+printf 'wt1_profraw' > "$shared_tgt/llvm-cov-target/wt1.profraw"
+printf 'wt1_profdata' > "$shared_tgt/llvm-cov-target/wt1.profdata"
+printf 'wt1_list' > "$shared_tgt/llvm-cov-target/wt1-profraw-list"
+printf 'wt1_tray' > "$shared_tgt/llvm-cov-target/debug/syspilot-tray"
+: > "$cov_td/cargo.log"
+CARGO_TARGET_DIR="$shared_tgt" PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_wt2" SYSPILOT_COV_LOG="$cov_td/cov.log" "$cov_wt2/dev-tools/verify-rust.sh" --cov -q >/dev/null 2>&1 || { rm -rf "$cov_td"; fail "verify-rust.sh --cov worktree switch failed"; }
+grep -qFx "CARGO:llvm-cov clean --workspace --locked" "$cov_td/cargo.log" || { rm -rf "$cov_td"; fail "expected cargo llvm-cov clean on worktree switch"; }
+if grep -qFx "CARGO:clean --target-dir $shared_tgt --workspace --profile dev --locked" "$cov_td/cargo.log"; then
+    rm -rf "$cov_td"
+    fail "debug workspace must not re-clean when already stamped to wt2"
+fi
+[[ ! -f "$shared_tgt/llvm-cov-target/wt1.profraw" && ! -f "$shared_tgt/llvm-cov-target/wt1.profdata" && ! -f "$shared_tgt/llvm-cov-target/wt1-profraw-list" && ! -f "$shared_tgt/llvm-cov-target/debug/syspilot-tray" ]] || { rm -rf "$cov_td"; fail "foreign worktree artifacts were not removed on worktree switch"; }
+[[ -f "$shared_tgt/llvm-cov-target/debug/deps/external_dep.rlib" ]] || { rm -rf "$cov_td"; fail "external dependency cache lost on worktree switch"; }
+[[ "$(cat "$shared_tgt/llvm-cov-target/.syspilot-cov-workspace" 2>/dev/null || true)" == "$wt2_canon" ]] || { rm -rf "$cov_td"; fail "expected .syspilot-cov-workspace to update to $wt2_canon"; }
+
+# Failed clean must fail closed and keep previous workspace stamp
+if CARGO_TARGET_DIR="$shared_tgt" PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_td" SYSPILOT_COV_LOG="$cov_td/cov.log" STUB_COV_MISSING=1 "$cov_td/dev-tools/verify-rust.sh" --cov -q >"$cov_td/fail_clean.out" 2>&1; then
+    rm -rf "$cov_td"
+    fail "verify-rust.sh --cov should fail when cargo llvm-cov clean fails"
+fi
+grep -q "STEP=cov_clean" "$cov_td/fail_clean.out" || { rm -rf "$cov_td"; fail "expected STEP=cov_clean on clean failure: $(cat "$cov_td/fail_clean.out")"; }
+[[ "$(cat "$shared_tgt/llvm-cov-target/.syspilot-cov-workspace" 2>/dev/null || true)" == "$wt2_canon" ]] || { rm -rf "$cov_td"; fail ".syspilot-cov-workspace must not change when clean fails"; }
 rm -rf "$cov_td"
 pass_step
 
@@ -1092,6 +1167,9 @@ if [[ "$1" == "test" ]]; then
     echo "Running unittests (syspilot_gui)"
     echo "test result: ok. 1 passed; 0 failed;"
 elif [[ "$1" == "llvm-cov" ]]; then
+    if [[ "$2" == "clean" ]]; then
+        exit 0
+    fi
     for ((i=1; i<=$#; i++)); do
         if [[ "${!i}" == "--output-path" ]]; then
             j=$((i + 1))

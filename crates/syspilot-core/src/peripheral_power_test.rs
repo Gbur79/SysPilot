@@ -624,6 +624,18 @@ fn test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev() {
     assert_eq!(probed, Some(Vec::new()));
 
     // Contended flock must return None and preserve cached tier2_devices in refresh_peripherals_state_at
+    assert_eq!(
+        super::active_razer_flock_retry_delay(),
+        Duration::from_millis(25)
+    );
+    struct FlockDelayResetGuard;
+    impl Drop for FlockDelayResetGuard {
+        fn drop(&mut self) {
+            super::set_test_razer_flock_retry_delay(None);
+        }
+    }
+    let _flock_delay_guard = FlockDelayResetGuard;
+    super::set_test_razer_flock_retry_delay(Some(Duration::ZERO));
     let cache_path = tmp.path().join("run/peripheral-battery.json");
     let seed = PeripheralBatteryCache {
         schema_version: 1,

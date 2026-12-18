@@ -66,6 +66,25 @@ const RAZER_RETRY_BACKOFF: Duration = Duration::from_millis(60);
 const RAZER_MAX_RETRIES: usize = 2;
 const RAZER_FLOCK_MAX_ATTEMPTS: usize = 10;
 const RAZER_FLOCK_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RAZER_FLOCK_RETRY_DELAY: std::cell::RefCell<Option<Duration>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_razer_flock_retry_delay(delay: Option<Duration>) {
+    TEST_RAZER_FLOCK_RETRY_DELAY.with(|d| *d.borrow_mut() = delay);
+}
+
+pub(crate) fn active_razer_flock_retry_delay() -> Duration {
+    #[cfg(test)]
+    if let Some(delay) = TEST_RAZER_FLOCK_RETRY_DELAY.with(|d| *d.borrow()) {
+        return delay;
+    }
+    RAZER_FLOCK_RETRY_DELAY
+}
 const RAZER_STATUS_BUSY: u8 = 0x01;
 const RAZER_STATUS_OK: u8 = 0x02;
 const RAZER_STATUS_TIMEOUT: u8 = 0x04;
@@ -2179,7 +2198,7 @@ where
     let _lock = match acquire_razer_flock_with(
         hctx.lock_path,
         RAZER_FLOCK_MAX_ATTEMPTS,
-        RAZER_FLOCK_RETRY_DELAY,
+        active_razer_flock_retry_delay(),
     ) {
         Ok(lock) => lock,
         Err(err) => {

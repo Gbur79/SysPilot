@@ -685,8 +685,12 @@ fn test_detached_gui_reaper_isolation() {
         .try_send(TrackedProcess::Detached(detached_child))
         .expect("Failed to send detached child to reaper");
 
-    // Allow reaper to reap the exited child
-    thread::sleep(Duration::from_millis(300));
+    // Allow reaper to reap the exited child (poll interval is 15ms in cfg(test))
+    assert!(
+        crate::terminal::reaper_poll_interval() >= Duration::from_millis(10),
+        "reaper poll interval must remain bounded away from zero"
+    );
+    thread::sleep(Duration::from_millis(60));
 
     // Active terminal slots must remain 1
     assert_eq!(
@@ -707,7 +711,7 @@ fn test_detached_gui_reaper_isolation() {
     // Poll until reaper reaps the child and releases the slot (up to 2 seconds)
     let start = std::time::Instant::now();
     while active_terminals_count() != 0 && start.elapsed() < Duration::from_secs(2) {
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(10));
     }
 
     // Active terminal slots must now be decremented to 0
@@ -2485,7 +2489,7 @@ fn test_firmware_cache_probe_and_triage_bypass() {
 
         let bin_dir = tmp_dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let _ = write_mock_executable(&bin_dir, "checkupdates", "#!/bin/sh\nexit 2\n");
+        let checkupdates_bin = write_mock_executable(&bin_dir, "checkupdates", "#!/bin/sh\nexit 2\n");
         let yay_bin = write_mock_executable(&bin_dir, "yay", "#!/bin/sh\nexit 0\n");
         let state_dir = tmp_dir.path().join("triage_state");
         let root = rig.root();
@@ -2501,6 +2505,10 @@ fn test_firmware_cache_probe_and_triage_bypass() {
         std::fs::write(&mode_file, "clean").unwrap();
         std::fs::write(&count_file, "").unwrap();
         env.set("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
+        env.set("SYSPILOT_BIN_CHECKUPDATES", &checkupdates_bin);
+        env.set("SYSPILOT_BIN_YAY", &yay_bin);
+        env.set("SYSPILOT_BIN_PARU", "/nonexistent/bin");
+        env.set("SYSPILOT_BIN_SYS_HEALTH", "/nonexistent/bin");
         env.set("XDG_RUNTIME_DIR", tmp_dir.path());
         env.set("SYSPILOT_STATUS_PATH", &status_out);
         crate::updater::set_test_updater_bins(Some(yay_bin));
@@ -4225,18 +4233,28 @@ fn test_check_official_updates_at_timeout_and_healing() {
         let runtime_dir = temp.path().join("runtime");
         let script_path = temp.path().join("fake_checkupdates.sh");
 
-        let script_content = "#!/bin/sh\nmkdir -p \"$CHECKUPDATES_DB\"\ntouch \"$CHECKUPDATES_DB/db.lck\"\nsleep 30\nexit 0\n";
+        let script_content = "#!/bin/sh\n: > \"$CHECKUPDATES_DB/db.lck\"\nexec sleep 30\n";
         std::fs::write(&script_path, script_content).unwrap();
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // 1. Run with 1000ms timeout -> triggers timeout & process-group kill (headroom under llvm-cov/cargo-mutants load)
-        let res =
-            check_official_updates_at(Some(&script_path), &runtime_dir, Duration::from_millis(1000))
-                .await;
-        assert!(matches!(res, Err(UpdateCheckError::Timeout(_))), "expected Timeout, got: {res:?}");
+        // 1. Parameterized timeout (default 200ms vs ~2ms shell builtin touch) -> triggers timeout & process-group kill
+        let timeout_dur = crate::firmware::parse_timeout_ms(
+            std::env::var("SYSPILOT_TEST_CHECKUPDATES_TIMEOUT_MS")
+                .ok()
+                .as_deref(),
+            200,
+        );
+        let res = check_official_updates_at(Some(&script_path), &runtime_dir, timeout_dur).await;
+        assert!(
+            matches!(res, Err(UpdateCheckError::Timeout(_))),
+            "expected Timeout, got: {res:?}"
+        );
 
         let db_lck = runtime_dir.join("db/db.lck");
-        assert!(db_lck.exists(), "expected stale db.lck at {db_lck:?} after timeout");
+        assert!(
+            db_lck.exists(),
+            "expected stale db.lck at {db_lck:?} after timeout"
+        );
 
         // 2. Next run with fast script -> heals stale db.lck before spawning
         let fast_script = temp.path().join("fast_checkupdates.sh");
@@ -6820,7 +6838,7 @@ fn test_terminal_spawn_lifecycle_and_reaper_panic_isolation() {
     while (cb_count.load(Ordering::SeqCst) < 3 || active_terminals_count() != 0)
         && start.elapsed() < Duration::from_secs(4)
     {
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(cb_count.load(Ordering::SeqCst), 3);
     assert_eq!(active_terminals_count(), 0);
@@ -6845,7 +6863,7 @@ fn test_terminal_spawn_lifecycle_and_reaper_panic_isolation() {
 
     let start = Instant::now();
     while active_terminals_count() != 0 && start.elapsed() < Duration::from_secs(3) {
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(active_terminals_count(), 0);
 
@@ -6866,7 +6884,7 @@ fn test_terminal_spawn_lifecycle_and_reaper_panic_isolation() {
     while (!after_panic.load(Ordering::SeqCst) || active_terminals_count() != 0)
         && start.elapsed() < Duration::from_secs(3)
     {
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
         after_panic.load(Ordering::SeqCst),

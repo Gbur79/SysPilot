@@ -48,6 +48,7 @@ if [[ "$target_base" != /* ]]; then
     target_base="$project_root/$target_base"
 fi
 if (( ! release_only )); then
+    cargo fmt --check
     cargo clippy --locked --all-targets -- -D warnings
     cargo test --locked
 fi

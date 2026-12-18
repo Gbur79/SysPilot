@@ -151,6 +151,17 @@ fn invoke_reaper_callback(callback: Box<dyn FnOnce() + Send + 'static>) {
     }
 }
 
+pub(crate) fn reaper_poll_interval() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(15)
+    }
+    #[cfg(not(test))]
+    {
+        Duration::from_millis(100)
+    }
+}
+
 pub(crate) fn reaper() -> &'static mpsc::SyncSender<TrackedProcess> {
     static REAPER: OnceLock<mpsc::SyncSender<TrackedProcess>> = OnceLock::new();
     REAPER.get_or_init(|| {
@@ -166,7 +177,7 @@ pub(crate) fn reaper() -> &'static mpsc::SyncSender<TrackedProcess> {
                             Err(_) => break,
                         }
                     } else {
-                        match rx.recv_timeout(Duration::from_millis(100)) {
+                        match rx.recv_timeout(reaper_poll_interval()) {
                             Ok(proc) => children.push(proc),
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => {}

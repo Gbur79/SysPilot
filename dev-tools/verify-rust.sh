@@ -25,6 +25,7 @@ mutants_filter="${SYSPILOT_MUTANTS_FILTER:-}"
 mutants_diff=0
 mutants_list=0
 run_cov=0
+cov_diff_only="${SYSPILOT_COV_DIFF:-0}"
 gui_smoke=0
 skip_footprint=0
 mutants_only="${SYSPILOT_MUTANTS_ONLY:-0}"
@@ -54,6 +55,11 @@ while (( $# > 0 )); do
             ;;
         --cov|--coverage)
             run_cov=1
+            shift
+            ;;
+        --cov-diff)
+            run_cov=1
+            cov_diff_only=1
             shift
             ;;
         --cov-fail-under)
@@ -152,8 +158,8 @@ low_space_hint() {
 
 hygiene_prune_targets() {
     [[ "${SYSPILOT_SKIP_HYGIENE:-0}" == "1" ]] && return 0
-    local max_gib="${SYSPILOT_TARGET_MAX_GIB:-16}"
-    [[ "$max_gib" =~ ^[1-9][0-9]*$ ]] || max_gib=16
+    local max_gib="${SYSPILOT_TARGET_MAX_GIB:-28}"
+    [[ "$max_gib" =~ ^[1-9][0-9]*$ ]] || max_gib=28
     local max_kb=$((max_gib * 1024 * 1024))
 
     local stray_target real_base real_stray
@@ -255,11 +261,20 @@ hygiene_prune_targets() {
         fi
     fi
 
-    local cur_kb
+    local cur_kb cov_kb=0
     cur_kb=$(du -sk "$cargo_target_base" 2>/dev/null | awk '{print $1}' || echo 0)
+    if (( run_cov )) && [[ -d "$cov_target" && "$cov_target" == "$cargo_target_base"/* ]]; then
+        cov_kb=$(du -sk "$cov_target" 2>/dev/null | awk '{print $1}' || echo 0)
+        if [[ "$cur_kb" =~ ^[0-9]+$ && "$cov_kb" =~ ^[0-9]+$ ]] && (( cur_kb >= cov_kb )); then
+            cur_kb=$((cur_kb - cov_kb))
+        fi
+    fi
     if [[ "$cur_kb" =~ ^[0-9]+$ ]] && (( cur_kb > max_kb )); then
         rm -rf -- "$cargo_target_base/debug/incremental" 2>/dev/null || true
         cur_kb=$(du -sk "$cargo_target_base" 2>/dev/null | awk '{print $1}' || echo 0)
+        if (( run_cov )) && [[ -d "$cov_target" && "$cov_target" == "$cargo_target_base"/* ]] && [[ "$cur_kb" =~ ^[0-9]+$ && "$cov_kb" =~ ^[0-9]+$ ]] && (( cur_kb >= cov_kb )); then
+            cur_kb=$((cur_kb - cov_kb))
+        fi
         if [[ "$cur_kb" =~ ^[0-9]+$ ]] && (( cur_kb > max_kb )); then
             rm -rf -- \
                 "$cargo_target_base/debug/deps" \
@@ -561,11 +576,59 @@ if (( run_cov )); then
         LLVM_PROFDATA="$(command -v llvm-profdata)"
         export LLVM_PROFDATA
     fi
+    cov_scope_args=(--workspace)
+    cov_report_args=()
+    cov_target_label="syspilot-workspace"
+    if (( cov_diff_only )); then
+        mapfile -t cov_changed_all < <(
+            { git diff --name-only HEAD 2>/dev/null || true; git ls-files --others --exclude-standard 2>/dev/null || true; } | sort -u
+        )
+        cov_fallback_ws=0
+        cov_pkgs=()
+        if (( ${#cov_changed_all[@]} == 0 )); then
+            cov_fallback_ws=1
+        else
+            for cp in "${cov_changed_all[@]}"; do
+                [[ -n "$cp" ]] || continue
+                case "$cp" in
+                    Cargo.toml|Cargo.lock|crates/*/Cargo.toml|.cargo/*|rust-toolchain|rust-toolchain.toml)
+                        cov_fallback_ws=1
+                        break
+                        ;;
+                    crates/*/*)
+                        cpkg="${cp#crates/}"
+                        cpkg="${cpkg%%/*}"
+                        if [[ -d "$target_dir/crates/$cpkg" ]]; then
+                            seen_pkg=0
+                            for existing_pkg in ${cov_pkgs[@]+"${cov_pkgs[@]}"}; do
+                                if [[ "$existing_pkg" == "$cpkg" ]]; then
+                                    seen_pkg=1
+                                    break
+                                fi
+                            done
+                            (( seen_pkg )) || cov_pkgs+=("$cpkg")
+                        fi
+                        ;;
+                esac
+            done
+        fi
+        if (( !cov_fallback_ws && ${#cov_pkgs[@]} > 0 )); then
+            cov_scope_args=()
+            cov_report_args=()
+            cov_target_label=""
+            for cpkg in "${cov_pkgs[@]}"; do
+                cov_scope_args+=(-p "$cpkg")
+                cov_report_args+=(-p "$cpkg")
+                cov_target_label="${cov_target_label:+${cov_target_label},}${cpkg}"
+            done
+        fi
+    fi
+
     cov_json=$(mktemp "/tmp/syspilot-cov.XXXXXX")
     cov_log="${SYSPILOT_COV_LOG:-/tmp/syspilot-cov-report.log}"
     cov_out=""
     cov_rc=0
-    cov_out=$(cargo llvm-cov --workspace --locked --no-cfg-coverage --json --summary-only --output-path "$cov_json" 2>&1) || cov_rc=$?
+    cov_out=$(cargo llvm-cov "${cov_scope_args[@]}" --locked --no-cfg-coverage --json --summary-only --output-path "$cov_json" 2>&1) || cov_rc=$?
     if (( cov_rc != 0 )); then
         rm -f "$cov_json"
         echo "$cov_out" > "$err_log"
@@ -576,8 +639,8 @@ if (( run_cov )); then
             cov_hint=" (Hint: install llvm or set LLVM_COV/LLVM_PROFDATA)"
         fi
         if (( quiet )); then
-            echo "RUST_VERIFY: FAIL | TESTS: PASS | COV: FAIL | TARGET: syspilot-workspace"
-            echo "DIAG_1: STEP=cov;EXIT=${cov_rc};TARGET=syspilot-workspace"
+            echo "RUST_VERIFY: FAIL | TESTS: PASS | COV: FAIL | TARGET: ${cov_target_label}"
+            echo "DIAG_1: STEP=cov;EXIT=${cov_rc};TARGET=${cov_target_label}"
             first_line=$(echo "$cov_out" | { grep -m1 "error:" || true; } | tr '|' '_')
             if [[ -z "$first_line" ]]; then
                 first_line=$(echo "$cov_out" | head -n 1 | tr '|' '_')
@@ -591,12 +654,12 @@ if (( run_cov )); then
         exit 1
     fi
 
-    missing_out=$(cargo llvm-cov report --show-missing-lines 2>&1 || true)
+    missing_out=$(cargo llvm-cov report ${cov_report_args[@]+"${cov_report_args[@]}"} --show-missing-lines 2>&1 || true)
     mapfile -t cov_changed_rs < <(git diff --name-only HEAD -- '*.rs')
     mapfile -t cov_untracked_rs < <(git ls-files --others --exclude-standard -- 'crates/*.rs')
 
     cov_parse_rc=0
-    cov_summary=$(python3 - "$cov_json" "$target_dir" "$cov_log" "${cov_fail_under:-}" "${cov_changed_rs[@]}" "${cov_untracked_rs[@]}" <<'PY'
+    cov_summary=$(python3 - "$cov_json" "$target_dir" "$cov_log" "${cov_fail_under:-}" "$cov_target_label" "${cov_changed_rs[@]}" "${cov_untracked_rs[@]}" <<'PY'
 import json
 import os
 import sys
@@ -605,8 +668,9 @@ cov_json_path = sys.argv[1]
 target_dir = os.path.realpath(sys.argv[2])
 cov_log_path = sys.argv[3]
 fail_under_str = sys.argv[4].strip()
+cov_target_label = sys.argv[5].strip() or "syspilot-workspace"
 diff_files = []
-for p in sys.argv[5:]:
+for p in sys.argv[6:]:
     if p and p not in diff_files:
         diff_files.append(p)
 
@@ -644,7 +708,7 @@ for entry in files_entries:
         rel_fn = raw_fn
     matched = False
     for df in diff_files:
-        if rel_fn == df or raw_fn == df or raw_fn.endswith("/" + df):
+        if rel_fn == df or (not os.path.isabs(raw_fn) and raw_fn == df):
             matched = True
             break
     if matched:
@@ -671,8 +735,9 @@ if diff_rows:
     gate_metric = diff_r_pct
     gate_label = f"diff R:{diff_r_pct:.1f}%"
 
+cov_header = "WORKSPACE COVERAGE" if cov_target_label == "syspilot-workspace" else f"SCOPED COVERAGE ({cov_target_label})"
 with open(cov_log_path, "w", encoding="utf-8") as logf:
-    logf.write(f"=== WORKSPACE COVERAGE: L:{lines_pct:.1f}% R:{regions_pct:.1f}% F:{funcs_pct:.1f}% ===\n")
+    logf.write(f"=== {cov_header}: L:{lines_pct:.1f}% R:{regions_pct:.1f}% F:{funcs_pct:.1f}% ===\n")
     if diff_rows:
         logf.write("=== DIFF FILE COVERAGE ===\n")
         for r in diff_rows:
@@ -693,8 +758,8 @@ PY
     if (( cov_parse_rc != 0 )); then
         cp -f "$cov_log" "$err_log" 2>/dev/null || echo "$cov_summary" > "$err_log"
         if (( quiet )); then
-            echo "RUST_VERIFY: FAIL | TESTS: PASS | COV: FAIL (${cov_summary}) | TARGET: syspilot-workspace"
-            echo "DIAG_1: STEP=cov;EXIT=${cov_parse_rc};TARGET=syspilot-workspace"
+            echo "RUST_VERIFY: FAIL | TESTS: PASS | COV: FAIL (${cov_summary}) | TARGET: ${cov_target_label}"
+            echo "DIAG_1: STEP=cov;EXIT=${cov_parse_rc};TARGET=${cov_target_label}"
             echo "DIAG_2: SUMMARY=coverage threshold check failed (${cov_summary})"
             echo "FULL_LOG: $cov_log"
         else
@@ -877,31 +942,12 @@ if [[ "${1:-}" == "test" ]]; then
         fi
     elif (( !has_no_run && has_core && !after_dashdash_has_filter )); then
         stage0="${SYSPILOT_CORE_STAGE0_FILTER:-}"
-        core_slow_tests=(
-            tests::test_firmware_cache_probe_and_triage_bypass
-            tests::test_check_official_updates_at_timeout_and_healing
-            tests::test_detached_gui_reaper_isolation
-            tests::test_terminal_spawn_lifecycle_and_reaper_panic_isolation
-            tests::test_subprocess_timeout_enforcement_and_kill_on_drop
-            tests::test_copilot_timeout_enforcement
-            tests::test_terminal_callback_executed_on_exit
-        )
-        if [[ "$stage0" != "peripheral_power::tests::" ]]; then
-            core_slow_tests+=(peripheral_power::tests::test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev)
-        fi
-        sep=()
-        (( has_dashdash )) || sep=(--)
-        skip_args=()
-        for t in "${core_slow_tests[@]}"; do
-            skip_args+=(--skip "$t")
-        done
         if [[ -n "$stage0" ]]; then
+            sep=()
+            (( has_dashdash )) || sep=(--)
             "$real_cargo" "$@" ${sep[@]+"${sep[@]}"} "$stage0" || exit $?
-            "$real_cargo" "$@" ${sep[@]+"${sep[@]}"} --skip "$stage0" "${skip_args[@]}" || exit $?
-        else
-            "$real_cargo" "$@" ${sep[@]+"${sep[@]}"} "${skip_args[@]}" || exit $?
+            exec "$real_cargo" "$@" ${sep[@]+"${sep[@]}"} --skip "$stage0"
         fi
-        exec "$real_cargo" "$@" ${sep[@]+"${sep[@]}"} "${core_slow_tests[@]}"
     fi
 fi
 exec "$real_cargo" "$@"

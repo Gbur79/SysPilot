@@ -454,9 +454,10 @@ printf '#!/usr/bin/env bash\necho "LINT_UNIVERSALISM: PASS"\n' > "$cov_td/dev-to
 printf '#!/usr/bin/env bash\necho "FOOTPRINT: PASS"\n' > "$cov_td/dev-tools/bench-footprint.sh"
 cp "$project_root/dev-tools/verify-rust.sh" "$cov_td/dev-tools/verify-rust.sh"
 chmod +x "$cov_td/dev-tools/lint-universalism.sh" "$cov_td/dev-tools/bench-footprint.sh" "$cov_td/dev-tools/verify-rust.sh"
-cat > "$cov_td/bin/cargo" <<'EOF'
+cat > "$cov_td/bin/cargo" <<EOF
 #!/usr/bin/env bash
-if [[ "$1" == "test" ]]; then
+echo "CARGO:\$*" >> "$cov_td/cargo.log"
+if [[ "\$1" == "test" ]]; then
     echo "Running unittests (syspilot_core)"
     echo "test result: ok. 1 passed; 0 failed;"
     echo "Running unittests (syspilot_tray)"
@@ -464,25 +465,25 @@ if [[ "$1" == "test" ]]; then
     echo "Running unittests (syspilot_gui)"
     echo "test result: ok. 1 passed; 0 failed;"
     exit 0
-elif [[ "$1" == "llvm-cov" ]]; then
-    if [[ "${STUB_COV_MISSING:-0}" == "1" ]]; then
+elif [[ "\$1" == "llvm-cov" ]]; then
+    if [[ "\${STUB_COV_MISSING:-0}" == "1" ]]; then
         echo "error: no such command: \`llvm-cov\`" >&2
         exit 101
     fi
-    if [[ "$2" == "report" ]]; then
+    if [[ "\$2" == "report" ]]; then
         echo "Filename   Regions   Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover"
         exit 0
     fi
     out_path=""
-    while (( $# > 0 )); do
-        if [[ "$1" == "--output-path" ]]; then
-            out_path="$2"
+    while (( \$# > 0 )); do
+        if [[ "\$1" == "--output-path" ]]; then
+            out_path="\$2"
             shift 2
         else
             shift
         fi
     done
-    cat > "$out_path" <<'JSON'
+    cat > "\$out_path" <<'JSON'
 {
   "data": [
     {
@@ -501,6 +502,14 @@ elif [[ "$1" == "llvm-cov" ]]; then
             "lines": { "count": 10, "covered": 5, "percent": 50.0 },
             "functions": { "count": 1, "covered": 1, "percent": 100.0 },
             "regions": { "count": 8, "covered": 4, "percent": 50.0 }
+          }
+        },
+        {
+          "filename": "/tmp/stale-foreign-worktree/crates/syspilot-core/src/new_cov.rs",
+          "summary": {
+            "lines": { "count": 100, "covered": 0, "percent": 0.0 },
+            "functions": { "count": 1, "covered": 0, "percent": 0.0 },
+            "regions": { "count": 100, "covered": 0, "percent": 0.0 }
           }
         }
       ],
@@ -534,6 +543,30 @@ out_cov_clean=$(PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_td" SYSPILO
 printf 'pub fn uncovered() -> bool { false }\n' > "$cov_td/crates/syspilot-core/src/new_cov.rs"
 out_cov_diff=$(PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_td" SYSPILOT_COV_LOG="$cov_td/cov.log" "$cov_td/dev-tools/verify-rust.sh" --cov -q 2>&1) || { rm -rf "$cov_td"; fail "verify-rust.sh diff --cov failed: $out_cov_diff"; }
 [[ "$out_cov_diff" == *"DIFF_L:50.0% DIFF_R:50.0%"* ]] || { rm -rf "$cov_td"; fail "expected DIFF_L:50.0% DIFF_R:50.0% in --cov output, got: $out_cov_diff"; }
+
+# 15b. --cov-diff scopes to changed crates and falls back to --workspace for Cargo.toml/Cargo.lock or clean diff
+: > "$cov_td/cargo.log"
+out_cov_scoped=$(PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_td" SYSPILOT_COV_LOG="$cov_td/cov.log" "$cov_td/dev-tools/verify-rust.sh" --cov-diff -q 2>&1) || { rm -rf "$cov_td"; fail "verify-rust.sh --cov-diff failed: $out_cov_scoped"; }
+[[ "$out_cov_scoped" == *"DIFF_L:50.0% DIFF_R:50.0%"* ]] || { rm -rf "$cov_td"; fail "expected DIFF_L:50.0% DIFF_R:50.0% in --cov-diff output, got: $out_cov_scoped"; }
+grep -qE "^CARGO:llvm-cov -p syspilot-core --locked" "$cov_td/cargo.log" || { rm -rf "$cov_td"; fail "expected --cov-diff to scope cargo llvm-cov to -p syspilot-core"; }
+grep -qF "=== SCOPED COVERAGE (syspilot-core):" "$cov_td/cov.log" || { rm -rf "$cov_td"; fail "expected SCOPED COVERAGE header in cov.log"; }
+
+mkdir -p "$cov_td/crates/syspilot-tray/src"
+printf 'pub fn tray_cov() {}\n' > "$cov_td/crates/syspilot-tray/src/main.rs"
+: > "$cov_td/cargo.log"
+PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_td" SYSPILOT_COV_LOG="$cov_td/cov.log" "$cov_td/dev-tools/verify-rust.sh" --cov-diff -q >/dev/null 2>&1 || { rm -rf "$cov_td"; fail "verify-rust.sh multi-crate --cov-diff failed"; }
+grep -qE "^CARGO:llvm-cov -p syspilot-core -p syspilot-tray --locked" "$cov_td/cargo.log" || { rm -rf "$cov_td"; fail "expected multi-crate --cov-diff -p syspilot-core -p syspilot-tray"; }
+
+printf '[workspace]\n# touched\n' > "$cov_td/Cargo.toml"
+: > "$cov_td/cargo.log"
+PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_td" SYSPILOT_COV_LOG="$cov_td/cov.log" "$cov_td/dev-tools/verify-rust.sh" --cov-diff -q >/dev/null 2>&1 || { rm -rf "$cov_td"; fail "verify-rust.sh Cargo.toml fallback --cov-diff failed"; }
+grep -qE "^CARGO:llvm-cov --workspace --locked" "$cov_td/cargo.log" || { rm -rf "$cov_td"; fail "expected Cargo.toml change to fall back --cov-diff to --workspace"; }
+rm -f "$cov_td/crates/syspilot-tray/src/main.rs" "$cov_td/crates/syspilot-core/src/new_cov.rs"
+(cd "$cov_td" && git checkout -q -- Cargo.toml)
+: > "$cov_td/cargo.log"
+PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_td" SYSPILOT_COV_LOG="$cov_td/cov.log" "$cov_td/dev-tools/verify-rust.sh" --cov-diff -q >/dev/null 2>&1 || { rm -rf "$cov_td"; fail "verify-rust.sh clean fallback --cov-diff failed"; }
+grep -qE "^CARGO:llvm-cov --workspace --locked" "$cov_td/cargo.log" || { rm -rf "$cov_td"; fail "expected clean tree --cov-diff to fall back to --workspace"; }
+printf 'pub fn uncovered() -> bool { false }\n' > "$cov_td/crates/syspilot-core/src/new_cov.rs"
 
 if PATH="$cov_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$cov_td" SYSPILOT_COV_LOG="$cov_td/cov.log" "$cov_td/dev-tools/verify-rust.sh" --cov-fail-under 80 -q >"$cov_td/fail_thresh.out" 2>&1; then
     rm -rf "$cov_td"
@@ -861,9 +894,12 @@ fi
 exit 0
 EOF
 chmod +x "$td/mock-bin/cargo"
+SYSPILOT_MOCK_CARGO_LOG="$td/cargo.log" PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 "$td/repo/dev-tools/build-and-install.sh" >/dev/null || fail "build-and-install non-release-only cargo log failed"
+grep -qE -- "^fmt --check$" "$td/cargo.log" || fail "build-and-install must enforce cargo fmt --check"
+: > "$td/cargo.log"
 SYSPILOT_MOCK_CARGO_LOG="$td/cargo.log" PATH="$td/mock-bin:$PATH" HOME="$td/home" XDG_BIN_HOME="$td/home/.local/bin" XDG_STATE_HOME="$td/state" SYSPILOT_MOCK_SYSTEMCTL_LOG="$td/sc.log" SYSPILOT_MOCK_ACTIVE=0 SYSPILOT_MOCK_ENABLED=0 "$td/repo/dev-tools/build-and-install.sh" --release-only >/dev/null || fail "build-and-install --release-only failed"
-if grep -qE -- "^(clippy|test)\b" "$td/cargo.log"; then
-    fail "--release-only must skip clippy and test"
+if grep -qE -- "^(fmt|clippy|test)\b" "$td/cargo.log"; then
+    fail "--release-only must skip fmt, clippy, and test"
 fi
 [[ "$(cat "$td/state/syspilot/source_repo")" == "$td/repo" ]] || fail "source_repo mismatch"
 
@@ -1031,6 +1067,46 @@ prune_out=$(PATH="$p59_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$p59_td" "$p59_td/de
 [[ ! -d "$p59_td/crates/syspilot-core/target" ]] || { rm -rf "$p59_td"; fail "stray crates/syspilot-core/target was not pruned"; }
 [[ ! -d "$p59_td/target/debug" ]] || { rm -rf "$p59_td"; fail "stale target/debug was not pruned on rustc bump"; }
 [[ ! -d "$p59_td/target/llvm-cov-target" ]] || { rm -rf "$p59_td"; fail "stale target/llvm-cov-target was not pruned"; }
+
+# 22a2. Default SYSPILOT_TARGET_MAX_GIB=28 and --cov excludes llvm-cov-target from debug/ pruning
+grep -q 'SYSPILOT_TARGET_MAX_GIB:-28' "$p59_td/dev-tools/verify-rust.sh" || { rm -rf "$p59_td"; fail "verify-rust.sh default SYSPILOT_TARGET_MAX_GIB must be 28"; }
+mkdir -p "$p59_td/target/debug/incremental" "$p59_td/target/llvm-cov-target"
+printf 'keep' > "$p59_td/target/debug/incremental/keep.bin"
+cat > "$p59_td/bin/du" <<'EOF'
+#!/usr/bin/env bash
+target="${!#}"
+case "$target" in
+    */llvm-cov-target) printf '1500000\t%s\n' "$target" ;;
+    */target) printf '2000000\t%s\n' "$target" ;;
+    *) printf '0\t%s\n' "$target" ;;
+esac
+EOF
+chmod +x "$p59_td/bin/du"
+cat > "$p59_td/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "test" ]]; then
+    echo "Running unittests (syspilot_core)"
+    echo "test result: ok. 1 passed; 0 failed;"
+    echo "Running unittests (syspilot_tray)"
+    echo "test result: ok. 1 passed; 0 failed;"
+    echo "Running unittests (syspilot_gui)"
+    echo "test result: ok. 1 passed; 0 failed;"
+elif [[ "$1" == "llvm-cov" ]]; then
+    for ((i=1; i<=$#; i++)); do
+        if [[ "${!i}" == "--output-path" ]]; then
+            j=$((i + 1))
+            printf '{"data":[{"totals":{"lines":{"percent":90.0},"regions":{"percent":90.0},"functions":{"percent":90.0}},"files":[]}]}' > "${!j}"
+        fi
+    done
+fi
+exit 0
+EOF
+chmod +x "$p59_td/bin/cargo"
+cov_keep_out=$(SYSPILOT_COV_LOG="$p59_td/cov.log" SYSPILOT_TARGET_MAX_GIB=1 PATH="$p59_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$p59_td" "$p59_td/dev-tools/verify-rust.sh" --cov --skip-footprint -q 2>&1) || { rm -rf "$p59_td"; fail "verify-rust.sh --cov with SYSPILOT_TARGET_MAX_GIB=1 failed: $cov_keep_out"; }
+[[ -f "$p59_td/target/debug/incremental/keep.bin" ]] || { rm -rf "$p59_td"; fail "verify-rust.sh --cov must not prune debug/incremental due to llvm-cov-target size"; }
+nocov_prune_out=$(SYSPILOT_TARGET_MAX_GIB=1 PATH="$p59_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$p59_td" "$p59_td/dev-tools/verify-rust.sh" --skip-footprint -q 2>&1) || { rm -rf "$p59_td"; fail "verify-rust.sh without --cov with SYSPILOT_TARGET_MAX_GIB=1 failed: $nocov_prune_out"; }
+[[ ! -f "$p59_td/target/debug/incremental/keep.bin" ]] || { rm -rf "$p59_td"; fail "verify-rust.sh without --cov must prune debug/incremental when target exceeds SYSPILOT_TARGET_MAX_GIB"; }
+rm -rf "$p59_td/bin/du" "$p59_td/target/llvm-cov-target" "$p59_td/target/debug"
 
 # 22b. Two-stage fail-fast shim: unit failure skips dbus_test::; unit pass runs dbus_test::
 cat > "$p59_td/bin/cargo" <<EOF
@@ -1254,7 +1330,7 @@ if [[ "\$1" == "test" ]]; then
         if [[ "\${STUB_STAGE0_FAIL:-0}" == "1" ]]; then
             exit 101
         fi
-    elif [[ " \$* " == *" --skip tests::test_firmware_cache_probe_and_triage_bypass"* ]]; then
+    elif [[ " \$* " == *" --skip peripheral_power::tests::"* ]]; then
         if [[ "\${STUB_STAGE1_FAIL:-0}" == "1" ]]; then
             exit 101
         fi
@@ -1290,12 +1366,12 @@ if PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" "$t24_td/dev-tools/v
     rm -rf "$t24_td"
     fail "--mutants-only without --mutants* must fail closed"
 fi
-if PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" "$t24_td/dev-tools/verify-rust.sh" --mutants-only --mutants-diff --cov -q >/dev/null 2>&1; then
+if PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" "$t24_td/dev-tools/verify-rust.sh" --mutants-only --mutants-diff --cov-diff -q >/dev/null 2>&1; then
     rm -rf "$t24_td"
-    fail "--mutants-only combined with --cov must fail closed"
+    fail "--mutants-only combined with --cov-diff must fail closed"
 fi
 
-# 24b. --mutants-only + --mutants-diff + --mutants-filter skips prechecks and runs 3-stage core shim
+# 24b. --mutants-only + --mutants-diff + --mutants-filter skips prechecks and runs 2-stage core shim
 : > "$t24_td/calls.log"
 t24_pass=$(SYSPILOT_MUTANTS_TMPDIR="$t24_td/vt" PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" SYSPILOT_CARGO_MUTANTS_BIN="$t24_td/bin/cargo-mutants" "$t24_td/dev-tools/verify-rust.sh" --mutants-only --mutants-diff --mutants-filter 'core_stub' -q 2>&1) || { rm -rf "$t24_td"; fail "verify-rust.sh --mutants-only --mutants-diff --mutants-filter failed: $t24_pass"; }
 [[ "$t24_pass" == *"PRECHECKS: SKIPPED"* && "$t24_pass" == *"MUTANTS: PASS"* ]] || { rm -rf "$t24_td"; fail "unexpected --mutants-only output: $t24_pass"; }
@@ -1304,30 +1380,29 @@ if grep -qE "^CARGO:(fmt|clippy)" "$t24_td/calls.log"; then
     fail "--mutants-only must skip cargo fmt and clippy"
 fi
 grep -q -- "-- peripheral_power::tests::" "$t24_td/calls.log" || { rm -rf "$t24_td"; fail "syspilot-core Stage 0 peripheral_power::tests:: missing"; }
-grep -q -- "--skip peripheral_power::tests:: --skip tests::test_firmware_cache_probe_and_triage_bypass" "$t24_td/calls.log" || { rm -rf "$t24_td"; fail "syspilot-core Stage 1 skip missing"; }
-grep -q -- "-- tests::test_firmware_cache_probe_and_triage_bypass" "$t24_td/calls.log" || { rm -rf "$t24_td"; fail "syspilot-core Stage 2 slow tests missing"; }
+grep -q -- "--skip peripheral_power::tests::$" "$t24_td/calls.log" || { rm -rf "$t24_td"; fail "syspilot-core Stage 1 --skip peripheral_power::tests:: missing"; }
+if grep -q -- "test_firmware_cache_probe_and_triage_bypass" "$t24_td/calls.log"; then
+    rm -rf "$t24_td"
+    fail "legacy core_slow_tests split must not run"
+fi
 
-# 24c. Stage 0 failure short-circuits Stage 1 & Stage 2
+# 24c. Stage 0 failure short-circuits Stage 1
 : > "$t24_td/calls.log"
 if SYSPILOT_MUTANTS_TMPDIR="$t24_td/vt" PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" SYSPILOT_CARGO_MUTANTS_BIN="$t24_td/bin/cargo-mutants" STUB_STAGE0_FAIL=1 "$t24_td/dev-tools/verify-rust.sh" --mutants-only --mutants-diff --mutants-filter 'core_stub' -q >"$t24_td/s0.out" 2>&1; then
     rm -rf "$t24_td"
     fail "Stage 0 fail should propagate failure"
 fi
-if grep -q -- "--skip tests::test_firmware_cache_probe_and_triage_bypass" "$t24_td/calls.log"; then
+if grep -q -- "--skip peripheral_power::tests::" "$t24_td/calls.log"; then
     rm -rf "$t24_td"
     fail "Stage 1 must not run when Stage 0 fails"
 fi
 
-# 24d. 2-stage fallback (preset empty STAGE0) + Stage 1 fail short-circuits Stage 2
+# 24d. 1-stage fallback when SYSPILOT_CORE_STAGE0_FILTER="" (single cargo test call, no core_slow_tests split)
 : > "$t24_td/calls.log"
-if SYSPILOT_CORE_STAGE0_FILTER="" SYSPILOT_MUTANTS_TMPDIR="$t24_td/vt" PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" SYSPILOT_CARGO_MUTANTS_BIN="$t24_td/bin/cargo-mutants" STUB_STAGE1_FAIL=1 "$t24_td/dev-tools/verify-rust.sh" --mutants-only --mutants-diff --mutants-filter 'core_stub' -q >"$t24_td/s1.out" 2>&1; then
+t24_1stage=$(SYSPILOT_CORE_STAGE0_FILTER="" SYSPILOT_MUTANTS_TMPDIR="$t24_td/vt" PATH="$t24_td/bin:$PATH" SYSPILOT_PROJECT_ROOT="$t24_td" SYSPILOT_CARGO_MUTANTS_BIN="$t24_td/bin/cargo-mutants" "$t24_td/dev-tools/verify-rust.sh" --mutants-only --mutants-diff --mutants-filter 'core_stub' -q 2>&1) || { rm -rf "$t24_td"; fail "1-stage fallback failed: $t24_1stage"; }
+if grep -qE -- "--skip |test_firmware_cache_probe_and_triage_bypass" "$t24_td/calls.log"; then
     rm -rf "$t24_td"
-    fail "Stage 1 fail should propagate failure"
-fi
-grep -q -- "peripheral_power::tests::test_hidraw_discovery_filters_keyboard_interfaces_and_non_char_dev" "$t24_td/calls.log" || { rm -rf "$t24_td"; fail "2-stage mode should skip slow hidraw test in Stage 1"; }
-if grep -q -- "-- tests::test_firmware_cache_probe_and_triage_bypass" "$t24_td/calls.log"; then
-    rm -rf "$t24_td"
-    fail "Stage 2 must not run when Stage 1 fails"
+    fail "1-stage fallback must run single cargo test without --skip slow tests"
 fi
 
 # 24e. build-and-install.sh legacy 60-razer-hyperspeed-uaccess.rules migration notice

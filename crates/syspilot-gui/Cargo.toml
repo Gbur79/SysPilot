@@ -9,7 +9,7 @@ build = "build.rs"
 [dependencies]
 syspilot-core = { path = "../syspilot-core" }
 slint = { version = "1.19", features = ["renderer-femtovg", "renderer-software"] }
-tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.53.3", features = ["rt", "time"] }
 libc = "0.2"
 
 [build-dependencies]

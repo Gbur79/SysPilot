@@ -968,7 +968,7 @@ fn test_tray_mirrors_permutations_status_icon_tooltip_menu() {
         tray_unknown
             .tool_tip()
             .description
-            .contains("Mirrors: INFO (MIRROR TELEMETRY PENDING")
+            .contains("Mirrors:  INFO (MIRROR TELEMETRY PENDING")
     );
 
     // 3. mirrors: healthy PASS
@@ -998,7 +998,7 @@ fn test_tray_mirrors_permutations_status_icon_tooltip_menu() {
         tray_healthy
             .tool_tip()
             .description
-            .contains("Mirrors: PASS (ARCH MIRRORS HEALTHY (3D, 12 SRV))")
+            .contains("Mirrors:  PASS (ARCH MIRRORS HEALTHY (3D, 12 SRV))")
     );
 
     // 4. mirrors: primary DEAD
@@ -1029,7 +1029,7 @@ fn test_tray_mirrors_permutations_status_icon_tooltip_menu() {
         tt.title,
         "SysPilot — Primary Arch mirror DEAD (refresh mirrors)"
     );
-    assert!(tt.description.contains("Mirrors: WARN"));
+    assert!(tt.description.contains("Mirrors:  WARN"));
     assert!(tt.description.contains("PRIMARY MIRROR DEAD"));
 
     let menu = tray_dead.menu();
@@ -2330,8 +2330,9 @@ fn test_tray_peripheral_tooltip_menu_debounce_and_cadence() {
 
     let tip = tray_nominal.tool_tip();
     assert!(
-        tip.description
-            .contains("Peripherals: Keyboard 61%, Mouse: offline (last 100%)")
+        tip.description.contains(
+            "Peripherals:\n  \u{2022} Keyboard 61%\n  \u{2022} Mouse: offline (last 100%)"
+        )
     );
     assert_eq!(tray_nominal.status(), Status::Active);
 

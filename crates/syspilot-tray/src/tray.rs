@@ -3,6 +3,7 @@ use crate::state::SystemSnapshot;
 use crate::terminal::{spawn_detached_gui, spawn_terminal_command};
 use crate::updater::UpdateSummary;
 use ksni::{Category, MenuItem, Status, ToolTip, Tray};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -277,8 +278,10 @@ impl Tray for SysPilotTray {
             format!("SysPilot — Status: {}", self.snapshot.effective_status())
         };
 
-        let mut description = format!(
-            "Updates: {} ({} core)\nReboot: {}\nDisk (/): {}% used ({:.1}G free)",
+        let mut description = String::with_capacity(256);
+        let _ = write!(
+            description,
+            "Updates:  {} ({} core) \u{00b7} Reboot: {}\nDisk (/): {}% used ({:.1}G free)",
             total_updates,
             core_updates,
             if reboot_required {
@@ -291,13 +294,7 @@ impl Tray for SysPilotTray {
         );
         if self.snapshot.mirrors.is_some() {
             let m = syspilot_core::format_mirrorlist_state(self.snapshot.mirrors.as_ref());
-            description.push_str(&format!("\nMirrors: {} ({})", m.status, m.details));
-        }
-
-        if let Some(periph_line) =
-            syspilot_core::format_peripheral_tooltip_line(&self.snapshot.peripherals)
-        {
-            description.push_str(&format!("\n{periph_line}"));
+            let _ = write!(description, "\nMirrors:  {} ({})", m.status, m.details);
         }
 
         let (standalone_count, standalone_tools) = self.effective_standalone_updates();
@@ -312,24 +309,40 @@ impl Tray for SysPilotTray {
             } else {
                 standalone_tools.join(", ")
             };
-            description.push_str(&format!(
+            let _ = write!(
+                description,
                 "\nTools: {standalone_count} standalone {update_word} ({tools_list})"
-            ));
+            );
         }
 
         for anomaly in anomalies.iter().take(3) {
-            description.push_str(&format!("\n{}: {}", anomaly.label, anomaly.details));
+            let _ = write!(description, "\n{}: {}", anomaly.label, anomaly.details);
         }
         let remaining = anomalies.len().saturating_sub(3);
         if remaining > 0 {
-            description.push_str(&format!("\nAlerts: +{remaining} more (open Dashboard)"));
+            let _ = write!(description, "\nAlerts: +{remaining} more (open Dashboard)");
         }
+
+        if !self.snapshot.peripherals.is_empty() {
+            description.push_str("\n\nPeripherals:");
+            for p in &self.snapshot.peripherals {
+                let _ = write!(
+                    description,
+                    "\n  \u{2022} {}",
+                    syspilot_core::format_peripheral_entry(p)
+                );
+            }
+        }
+
         let (app_ver, app_latest) =
             resolve_tray_app_versions_with(&self.snapshot, env!("CARGO_PKG_VERSION"));
         if let Some(latest) = app_latest {
-            description.push_str(&format!("\nSysPilot: v{app_ver} (v{latest} available)"));
+            let _ = write!(
+                description,
+                "\n\nSysPilot: v{app_ver} (v{latest} available)"
+            );
         } else {
-            description.push_str(&format!("\nSysPilot: v{app_ver}"));
+            let _ = write!(description, "\n\nSysPilot: v{app_ver}");
         }
 
         ToolTip {

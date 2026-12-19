@@ -1,7 +1,6 @@
 use syspilot_gui::{AnomalyRow, AppWindow, apply_ui_action_error, report_ui_action_error};
 
 use slint::{ComponentHandle, Model};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 
@@ -1004,6 +1003,7 @@ fn dispatch_self_update_action<FT, FP>(
     }
 }
 
+#[cfg(test)]
 fn build_dashboard_view_model(snapshot: &syspilot_core::SystemSnapshot) -> DashboardViewModel {
     let reboot_safety = syspilot_core::check_reboot_safety();
     let sentinels = syspilot_core::collect_sentinels();
@@ -1018,6 +1018,113 @@ fn build_dashboard_view_model(snapshot: &syspilot_core::SystemSnapshot) -> Dashb
         env!("CARGO_PKG_VERSION"),
         cached_detect_install_origin(),
     )
+}
+
+struct PlaybookTelemetry {
+    markdown: String,
+    custom_playbook_desc: String,
+}
+
+struct DashboardBundle {
+    vm: Box<DashboardViewModel>,
+    telemetry: PlaybookTelemetry,
+}
+
+enum LoadedDashboardResult {
+    Ready(DashboardBundle),
+    Error(String, PlaybookTelemetry),
+}
+
+fn build_playbook_telemetry_from_inputs_at(
+    root: &std::path::Path,
+    snapshot: &syspilot_core::SystemSnapshot,
+    reboot_safety: &syspilot_core::RebootSafetyStatus,
+    gaming: &syspilot_core::GamingReadinessStatus,
+    gpu_name: &str,
+) -> PlaybookTelemetry {
+    let markdown = syspilot_core::build_ai_telemetry_markdown_from_inputs_at(
+        root,
+        snapshot,
+        gpu_name,
+        reboot_safety,
+        gaming,
+    );
+    let playbooks = syspilot_core::discover_user_playbooks();
+    PlaybookTelemetry {
+        markdown,
+        custom_playbook_desc: format_custom_playbook_desc(&playbooks),
+    }
+}
+
+fn build_playbook_telemetry_fallback_at(
+    root: &std::path::Path,
+    status_path: &std::path::Path,
+) -> PlaybookTelemetry {
+    let markdown = syspilot_core::build_ai_telemetry_markdown_at(root, status_path);
+    let playbooks = syspilot_core::discover_user_playbooks();
+    PlaybookTelemetry {
+        markdown,
+        custom_playbook_desc: format_custom_playbook_desc(&playbooks),
+    }
+}
+
+fn apply_playbook_telemetry(ui: &AppWindow, telemetry: &PlaybookTelemetry) {
+    ui.set_sre_telemetry_export(telemetry.markdown.as_str().into());
+    ui.set_custom_playbook_desc(telemetry.custom_playbook_desc.as_str().into());
+}
+
+fn build_dashboard_bundle_at(
+    root: &std::path::Path,
+    snapshot: &syspilot_core::SystemSnapshot,
+) -> DashboardBundle {
+    let reboot_safety = syspilot_core::check_reboot_safety();
+    let sentinels = syspilot_core::collect_sentinels();
+    let gaming = syspilot_core::check_gaming_readiness();
+    let gpu_name = cached_detect_gpu();
+    let vm = DashboardViewModel::from_snapshot_inputs_with_origin(
+        snapshot,
+        &reboot_safety,
+        &sentinels,
+        &gaming,
+        gpu_name,
+        env!("CARGO_PKG_VERSION"),
+        cached_detect_install_origin(),
+    );
+    let telemetry =
+        build_playbook_telemetry_from_inputs_at(root, snapshot, &reboot_safety, &gaming, gpu_name);
+    DashboardBundle {
+        vm: Box::new(vm),
+        telemetry,
+    }
+}
+
+fn load_dashboard_bundle_at(
+    root: &std::path::Path,
+    status_path: &std::path::Path,
+) -> LoadedDashboardResult {
+    match syspilot_core::read_system_snapshot(status_path) {
+        Ok(snapshot) => {
+            let snapshot = attach_gui_peripherals(snapshot);
+            LoadedDashboardResult::Ready(build_dashboard_bundle_at(root, &snapshot))
+        }
+        Err(err) => LoadedDashboardResult::Error(
+            err,
+            build_playbook_telemetry_fallback_at(root, status_path),
+        ),
+    }
+}
+
+fn apply_loaded_dashboard_result(ui: &AppWindow, result: &LoadedDashboardResult) {
+    match result {
+        LoadedDashboardResult::Ready(bundle) => {
+            apply_dashboard_view_model(ui, &bundle.vm);
+            apply_playbook_telemetry(ui, &bundle.telemetry);
+        }
+        LoadedDashboardResult::Error(err, telemetry) => {
+            update_ui_from_error(ui, err);
+            apply_playbook_telemetry(ui, telemetry);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1084,12 +1191,38 @@ fn should_reload_watcher_with_peripherals(
 }
 
 enum WatcherUpdate {
-    Apply(Box<DashboardViewModel>),
+    Apply(DashboardBundle),
     PreserveWithError(String),
-    ReplaceWithError(String),
+    ReplaceWithError(String, PlaybookTelemetry),
 }
 
-fn evaluate_watcher_reload(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WatcherStamps {
+    status: Option<FileStamp>,
+    summary: Option<FileStamp>,
+    periph: Option<FileStamp>,
+}
+
+impl WatcherStamps {
+    fn read(
+        status_path: &std::path::Path,
+        summary_path: &std::path::Path,
+        periph_path: &std::path::Path,
+    ) -> Self {
+        Self {
+            status: file_stamp(status_path),
+            summary: file_stamp(summary_path),
+            periph: file_stamp(periph_path),
+        }
+    }
+}
+
+fn should_advance_watcher_stamps(update: &WatcherUpdate) -> bool {
+    matches!(update, WatcherUpdate::Apply(_))
+}
+
+fn evaluate_watcher_reload_at(
+    root: &std::path::Path,
     status_path: &std::path::Path,
     has_loaded_snapshot: &mut bool,
 ) -> WatcherUpdate {
@@ -1097,13 +1230,16 @@ fn evaluate_watcher_reload(
         Ok(snapshot) => {
             *has_loaded_snapshot = true;
             let snapshot = attach_gui_peripherals(snapshot);
-            WatcherUpdate::Apply(Box::new(build_dashboard_view_model(&snapshot)))
+            WatcherUpdate::Apply(build_dashboard_bundle_at(root, &snapshot))
         }
         Err(err) => {
             if *has_loaded_snapshot {
                 WatcherUpdate::PreserveWithError(format!("Telemetry reload error: {err}"))
             } else {
-                WatcherUpdate::ReplaceWithError(err)
+                WatcherUpdate::ReplaceWithError(
+                    err,
+                    build_playbook_telemetry_fallback_at(root, status_path),
+                )
             }
         }
     }
@@ -1111,17 +1247,58 @@ fn evaluate_watcher_reload(
 
 fn apply_watcher_update(ui: &AppWindow, update: WatcherUpdate) {
     match update {
-        WatcherUpdate::Apply(vm) => {
-            apply_dashboard_view_model(ui, &vm);
-            update_playbook_telemetry(ui);
+        WatcherUpdate::Apply(bundle) => {
+            apply_dashboard_view_model(ui, &bundle.vm);
+            apply_playbook_telemetry(ui, &bundle.telemetry);
         }
         WatcherUpdate::PreserveWithError(msg) => {
             eprintln!("[syspilot-gui] {msg}");
             apply_ui_action_error(ui, &msg);
         }
-        WatcherUpdate::ReplaceWithError(err) => {
+        WatcherUpdate::ReplaceWithError(err, telemetry) => {
             update_ui_from_error(ui, &err);
-            update_playbook_telemetry(ui);
+            apply_playbook_telemetry(ui, &telemetry);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_watcher_loop<F>(
+    stop_rx: mpsc::Receiver<()>,
+    poll_interval: std::time::Duration,
+    root: &std::path::Path,
+    status_path: &std::path::Path,
+    summary_path: &std::path::Path,
+    periph_path: &std::path::Path,
+    mut has_loaded_snapshot: bool,
+    mut dispatch: F,
+) where
+    F: FnMut(WatcherUpdate) -> Result<(), String>,
+{
+    let mut last_stamps = WatcherStamps::read(status_path, summary_path, periph_path);
+    loop {
+        match stop_rx.recv_timeout(poll_interval) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        let current_stamps = WatcherStamps::read(status_path, summary_path, periph_path);
+        if should_reload_watcher_with_peripherals(
+            last_stamps.status,
+            current_stamps.status,
+            last_stamps.summary,
+            current_stamps.summary,
+            last_stamps.periph,
+            current_stamps.periph,
+        ) {
+            let update = evaluate_watcher_reload_at(root, status_path, &mut has_loaded_snapshot);
+            if should_advance_watcher_stamps(&update) {
+                last_stamps = current_stamps;
+            }
+            if let Err(err) = dispatch(update) {
+                eprintln!("[syspilot-gui] Watcher event-loop dispatch failed: {err}");
+                break;
+            }
         }
     }
 }
@@ -1150,12 +1327,6 @@ fn format_custom_playbook_desc(playbooks: &[syspilot_core::UserPlaybook]) -> Str
             format!("{}: {}", first.name, first.description)
         }
     }
-}
-
-fn update_playbook_telemetry(ui: &AppWindow) {
-    ui.set_sre_telemetry_export(syspilot_core::build_ai_telemetry_markdown().into());
-    let playbooks = syspilot_core::discover_user_playbooks();
-    ui.set_custom_playbook_desc(format_custom_playbook_desc(&playbooks).into());
 }
 
 const TAB0_DEFAULT_WIDTH: f32 = 920.0;
@@ -1221,9 +1392,6 @@ fn compute_tab_window_size(
 }
 
 fn apply_tab_selection_to_window(ui_inst: &AppWindow, tab_idx: i32) {
-    if tab_idx == 2 {
-        update_playbook_telemetry(ui_inst);
-    }
     let anomaly_count = ui_inst.get_anomalies().row_count();
     let has_error = ui_inst.get_has_error();
     let is_lcars = ui_inst.get_is_lcars_skin();
@@ -1388,6 +1556,18 @@ fn maybe_record_test_task(payload: &str, title: &str) -> bool {
     }
 }
 
+fn maybe_record_test_task_args(args: &[&str], title: &str) -> bool {
+    #[cfg(test)]
+    {
+        maybe_record_test_task(&args.join(" "), title)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (args, title);
+        false
+    }
+}
+
 const MALLOC_TRIM_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct HeapTrimThrottle {
@@ -1431,7 +1611,23 @@ fn trim_heap_if_due(throttle: &mut HeapTrimThrottle, now: std::time::Instant) ->
 enum WorkerCmd {
     PostTaskTriage(slint::Weak<AppWindow>),
     RefreshTelemetry(slint::Weak<AppWindow>, RefreshFlightGuard),
+    RefreshPlaybookTelemetry(slint::Weak<AppWindow>),
     Shutdown,
+}
+
+fn maybe_request_playbook_refresh(
+    tab_idx: i32,
+    worker_tx: &mpsc::Sender<WorkerCmd>,
+    ui_weak: &slint::Weak<AppWindow>,
+) -> bool {
+    if tab_idx != 2 {
+        return false;
+    }
+    if let Err(err) = worker_tx.send(WorkerCmd::RefreshPlaybookTelemetry(ui_weak.clone())) {
+        eprintln!("[syspilot-gui] Failed to enqueue playbook telemetry refresh: {err}");
+        return false;
+    }
+    true
 }
 
 struct GuiWorkerGuard {
@@ -1489,12 +1685,9 @@ where
         report_ui_action_error(ui_thread, "Post-task triage", &err);
         return false;
     }
-    let vm_res = syspilot_core::read_system_snapshot(status_path)
-        .map(attach_gui_peripherals)
-        .map(|snapshot| build_dashboard_view_model(&snapshot));
-    let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| match vm_res {
-        Ok(vm) => apply_dashboard_view_model(&ui_inst, &vm),
-        Err(err) => update_ui_from_error(&ui_inst, &err),
+    let loaded = load_dashboard_bundle_at(std::path::Path::new("/"), status_path);
+    let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| {
+        apply_loaded_dashboard_result(&ui_inst, &loaded);
     });
     true
 }
@@ -1511,35 +1704,25 @@ where
 {
     let triage_res = triage_fn().await;
     let succeeded = triage_res.is_ok();
-    let vm_res = match &triage_res {
-        Ok(_) => Some(
-            syspilot_core::read_system_snapshot(status_path)
-                .map(attach_gui_peripherals)
-                .map(|snapshot| build_dashboard_view_model(&snapshot)),
-        ),
-        Err(_) => None,
-    };
+    let loaded = triage_res
+        .as_ref()
+        .ok()
+        .map(|_| load_dashboard_bundle_at(std::path::Path::new("/"), status_path));
 
     // Small tactile pacing delay so the user feels the telemetry scan
     tokio::time::sleep(pace_delay).await;
 
     let copy_timer = ui_thread.clone();
     let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| {
-        match (triage_res, vm_res) {
+        match (triage_res, loaded) {
             (Err(err), _) => {
                 let msg = format!("Telemetry refresh failed: {err}");
                 eprintln!("[syspilot-gui] {msg}");
                 apply_ui_action_error(&ui_inst, &msg);
                 ui_inst.set_refresh_label("04  SCAN FAILED".into());
             }
-            (Ok(_), Some(Ok(vm))) => {
-                apply_dashboard_view_model(&ui_inst, &vm);
-                update_playbook_telemetry(&ui_inst);
-                ui_inst.set_refresh_label("04  SCAN COMPLETE".into());
-            }
-            (Ok(_), Some(Err(err))) => {
-                update_ui_from_error(&ui_inst, &err);
-                update_playbook_telemetry(&ui_inst);
+            (Ok(_), Some(loaded)) => {
+                apply_loaded_dashboard_result(&ui_inst, &loaded);
                 ui_inst.set_refresh_label("04  SCAN COMPLETE".into());
             }
             (Ok(_), None) => {}
@@ -1590,6 +1773,13 @@ fn execute_worker_cmd_with<F, Fut>(
                 pace_delay,
                 || run_triage_fn(opts),
             ));
+        }
+        WorkerCmd::RefreshPlaybookTelemetry(ui_thread) => {
+            let telemetry =
+                build_playbook_telemetry_fallback_at(std::path::Path::new("/"), status_path);
+            let _ = ui_thread.upgrade_in_event_loop(move |ui_inst| {
+                apply_playbook_telemetry(&ui_inst, &telemetry);
+            });
         }
         WorkerCmd::Shutdown => {}
     }
@@ -1653,7 +1843,7 @@ fn trigger_task_with_post_triage(
     if !can_spawn_ui_task() {
         return false;
     }
-    if maybe_record_test_task(&args.join(" "), title) {
+    if maybe_record_test_task_args(args, title) {
         return true;
     }
 
@@ -1710,7 +1900,7 @@ fn trigger_terminal_task(ui_weak: &slint::Weak<AppWindow>, args: &[&str], title:
     if !can_spawn_ui_task() {
         return false;
     }
-    if maybe_record_test_task(&args.join(" "), title) {
+    if maybe_record_test_task_args(args, title) {
         return true;
     }
     if let Err(err) = syspilot_core::spawn_syspilot_task(args, title) {
@@ -1857,12 +2047,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let mut worker = spawn_gui_worker(ui.as_weak());
+    let worker_tx = worker.sender();
+
     // Dynamic Window Auto-Expansion on Tab Navigation & Last Tab Persistence
     let ui_window = ui.as_weak();
+    let tab_refresh_tx = worker_tx.clone();
     ui.on_tab_changed(move |tab_idx| {
         syspilot_core::skin::save_last_tab_preference(tab_idx);
         if let Some(ui_inst) = ui_window.upgrade() {
             apply_tab_selection_to_window(&ui_inst, tab_idx);
+            let _ = maybe_request_playbook_refresh(tab_idx, &tab_refresh_tx, &ui_window);
         }
     });
 
@@ -1879,34 +2074,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
 
-    // Initial population from cached status.json
+    // Initial population from cached status.json (reuses probes for Tab 2 telemetry)
     let status_path = syspilot_core::get_status_path();
-    let initial_snapshot_loaded = match syspilot_core::read_system_snapshot(&status_path) {
-        Ok(snapshot) => {
-            let snapshot = attach_gui_peripherals(snapshot);
-            let vm = build_dashboard_view_model(&snapshot);
-            apply_dashboard_view_model(&ui, &vm);
-            true
-        }
-        Err(error) => {
-            update_ui_from_error(&ui, &error);
-            false
-        }
-    };
+    let initial_result = load_dashboard_bundle_at(std::path::Path::new("/"), &status_path);
+    let initial_snapshot_loaded = matches!(initial_result, LoadedDashboardResult::Ready(_));
+    apply_loaded_dashboard_result(&ui, &initial_result);
     apply_tab_selection_to_window(&ui, initial_tab);
 
-    // Populate Copilot Metadata & SRE Telemetry
+    // Populate Copilot Metadata
     let copilot_info = syspilot_core::get_copilot_info();
+    let copilot_status_line = copilot_info.status_line();
     if copilot_info.ready {
         ui.set_copilot_badge_label("COPILOT ONLINE".into());
     } else {
         ui.set_copilot_badge_label("COPILOT OFFLINE".into());
     }
-    ui.set_copilot_status_text(copilot_info.status_line().into());
-    update_playbook_telemetry(&ui);
-
-    let mut worker = spawn_gui_worker(ui.as_weak());
-    let worker_tx = worker.sender();
+    ui.set_copilot_status_text(copilot_status_line.as_str().into());
 
     // Connect Callbacks - Dashboard & General
     let ui_weak = ui.as_weak();
@@ -2161,15 +2344,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let ui_weak_copy = ui.as_weak();
+    let copilot_status_restore = copilot_status_line;
     ui.on_copy_telemetry_clicked(move || {
         if let Some(ui_inst) = ui_weak_copy.upgrade() {
             ui_inst
                 .set_copilot_status_text("✔ SRE Telemetry copied to clipboard (Markdown)".into());
             let ui_weak_restore = ui_weak_copy.clone();
+            let restore_text = copilot_status_restore.clone();
             slint::Timer::single_shot(std::time::Duration::from_millis(2500), move || {
                 if let Some(ui_inst) = ui_weak_restore.upgrade() {
-                    let copilot_info = syspilot_core::get_copilot_info();
-                    ui_inst.set_copilot_status_text(copilot_info.status_line().into());
+                    ui_inst.set_copilot_status_text(restore_text.as_str().into());
                 }
             });
         }
@@ -2259,52 +2443,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Live telemetry file watcher: poll status.json and summary.json (modified_time, len) every 1s
+    // Live telemetry file watcher: poll status.json, summary.json, and peripheral cache every 1s
     let ui_weak_watcher = ui.as_weak();
-    let gui_running = Arc::new(AtomicBool::new(true));
-    let gui_running_watcher = Arc::clone(&gui_running);
+    let (watcher_stop_tx, watcher_stop_rx) = mpsc::channel::<()>();
 
     let watcher_handle = std::thread::spawn(move || {
         let status_path = syspilot_core::get_status_path();
         let summary_path = syspilot_core::state_base().join("system-health/summary.json");
         let periph_path = syspilot_core::peripheral_battery_cache_path();
-        let mut last_status_stamp = file_stamp(&status_path);
-        let mut last_summary_stamp = file_stamp(&summary_path);
-        let mut last_periph_stamp = file_stamp(&periph_path);
-        let mut has_loaded_snapshot = initial_snapshot_loaded;
-        while gui_running_watcher.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            if !gui_running_watcher.load(Ordering::Relaxed) {
-                break;
-            }
-
-            let current_status_stamp = file_stamp(&status_path);
-            let current_summary_stamp = file_stamp(&summary_path);
-            let current_periph_stamp = file_stamp(&periph_path);
-            if should_reload_watcher_with_peripherals(
-                last_status_stamp,
-                current_status_stamp,
-                last_summary_stamp,
-                current_summary_stamp,
-                last_periph_stamp,
-                current_periph_stamp,
-            ) {
-                last_status_stamp = current_status_stamp;
-                last_summary_stamp = current_summary_stamp;
-                last_periph_stamp = current_periph_stamp;
-                let update = evaluate_watcher_reload(&status_path, &mut has_loaded_snapshot);
-                let dispatch_res = ui_weak_watcher.upgrade_in_event_loop(move |ui_inst| {
-                    apply_watcher_update(&ui_inst, update);
-                });
-                if dispatch_res.is_err() {
-                    break;
-                }
-            }
-        }
+        run_watcher_loop(
+            watcher_stop_rx,
+            std::time::Duration::from_secs(1),
+            std::path::Path::new("/"),
+            &status_path,
+            &summary_path,
+            &periph_path,
+            initial_snapshot_loaded,
+            |update| {
+                ui_weak_watcher
+                    .upgrade_in_event_loop(move |ui_inst| {
+                        apply_watcher_update(&ui_inst, update);
+                    })
+                    .map_err(|err| err.to_string())
+            },
+        );
     });
 
     let run_res = ui.run();
-    gui_running.store(false, Ordering::Relaxed);
+    let _ = watcher_stop_tx.send(());
     let _ = watcher_handle.join();
     worker.shutdown();
     run_res?;
@@ -3570,16 +3736,31 @@ mod tests {
         ui.set_upgrade_mirror_warning_visible(false);
         assert!(!ui.get_upgrade_mirror_warning_visible());
 
-        // SRE Telemetry export test
+        // Tab selection stays pure on the GUI thread (SRE telemetry is populated off-thread)
+        let expected_tab0_h = compute_tab0_window_height(
+            ui.get_anomalies().row_count(),
+            ui.get_has_error(),
+            ui.get_is_lcars_skin(),
+        ) as i32;
+        ui.set_tab0_target_height(0);
         apply_tab_selection_to_window(&ui, 0);
+        assert_eq!(ui.get_tab0_target_height(), expected_tab0_h);
         assert_eq!(ui.get_sre_telemetry_export().as_str(), "");
+        ui.set_tab0_target_height(0);
         apply_tab_selection_to_window(&ui, 2);
+        assert_eq!(ui.get_tab0_target_height(), expected_tab0_h);
+        assert_eq!(ui.get_sre_telemetry_export().as_str(), "");
+        let sample_telemetry = PlaybookTelemetry {
+            markdown: "### SysPilot AI Telemetry\n- **OS**: TestOS".into(),
+            custom_playbook_desc: "Run test playbook".into(),
+        };
+        apply_playbook_telemetry(&ui, &sample_telemetry);
         assert!(
             ui.get_sre_telemetry_export()
                 .as_str()
                 .contains("SysPilot AI Telemetry")
         );
-        assert!(!ui.get_custom_playbook_desc().as_str().is_empty());
+        assert_eq!(ui.get_custom_playbook_desc().as_str(), "Run test playbook");
 
         // POD 00 / Classic Exception Telemetry ModelRc binding & non-clobbering resize
         let snap_anom = syspilot_core::SystemSnapshot {
@@ -4692,35 +4873,59 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let status_path = dir.join("status.json");
 
-        // 1. Initial error before any valid snapshot -> ReplaceWithError
+        // 1. Initial error before any valid snapshot -> ReplaceWithError (still provides Tab 2 telemetry)
         std::fs::write(&status_path, "{truncated").unwrap();
         let mut has_loaded_snapshot = false;
-        let initial_err = evaluate_watcher_reload(&status_path, &mut has_loaded_snapshot);
+        let initial_err = evaluate_watcher_reload_at(&dir, &status_path, &mut has_loaded_snapshot);
         assert!(!has_loaded_snapshot);
+        assert!(!should_advance_watcher_stamps(&initial_err));
         apply_watcher_update(&ui, initial_err);
         assert!(ui.get_has_error());
         assert_eq!(ui.get_overall_status().as_str(), "DATA_UNAVAILABLE");
+        assert!(
+            ui.get_sre_telemetry_export()
+                .as_str()
+                .contains("SysPilot AI Telemetry")
+        );
+        assert!(!ui.get_custom_playbook_desc().as_str().is_empty());
 
-        // 2. Valid snapshot loads -> Apply and sets has_loaded_snapshot = true
+        // 2. Valid snapshot loads -> Apply, sets has_loaded_snapshot = true, advances stamps & updates Tab 2
+        let etc_dir = dir.join("etc");
+        std::fs::create_dir_all(&etc_dir).unwrap();
+        std::fs::write(etc_dir.join("test.pacnew"), "x").unwrap();
         let valid_json = r#"{
             "schema_version": "1.0",
             "status": "ALL_CLEAR",
+            "os": "EndeavourOS Test",
             "firewall": { "active": true }
         }"#;
         std::fs::write(&status_path, valid_json).unwrap();
-        let valid_update = evaluate_watcher_reload(&status_path, &mut has_loaded_snapshot);
+        let valid_update = evaluate_watcher_reload_at(&dir, &status_path, &mut has_loaded_snapshot);
         assert!(has_loaded_snapshot);
+        assert!(should_advance_watcher_stamps(&valid_update));
         apply_watcher_update(&ui, valid_update);
         assert!(!ui.get_has_error());
         assert_eq!(ui.get_overall_status().as_str(), "ALL_CLEAR");
         assert_eq!(ui.get_kernel_status().as_str(), "PASS");
         assert_eq!(ui.get_firewall_status().as_str(), "PASS");
         assert_eq!(ui.get_anomalies().row_count(), 0);
+        assert!(
+            ui.get_sre_telemetry_export()
+                .as_str()
+                .contains("- **Flight Status**: ALL_CLEAR")
+        );
+        assert!(
+            ui.get_sre_telemetry_export()
+                .as_str()
+                .contains("- **Pacnew Count**: 1")
+        );
 
         // 3. Transient read error after valid snapshot -> PreserveWithError keeps last-known-good metrics
         std::fs::write(&status_path, "{corrupt_mid_write").unwrap();
-        let transient_err = evaluate_watcher_reload(&status_path, &mut has_loaded_snapshot);
+        let transient_err =
+            evaluate_watcher_reload_at(&dir, &status_path, &mut has_loaded_snapshot);
         assert!(has_loaded_snapshot);
+        assert!(!should_advance_watcher_stamps(&transient_err));
         apply_watcher_update(&ui, transient_err);
         assert!(ui.get_has_error());
         assert!(
@@ -4733,6 +4938,245 @@ mod tests {
         assert_eq!(ui.get_firewall_status().as_str(), "PASS");
         assert_eq!(ui.get_anomalies().row_count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_loaded_dashboard_bundle_and_playbook_telemetry_helpers() {
+        init_headless_platform();
+        let ui = AppWindow::new().unwrap();
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "syspilot-gui-bundle-{}-{nanos}",
+            std::process::id()
+        ));
+        let etc_dir = dir.join("etc");
+        std::fs::create_dir_all(&etc_dir).unwrap();
+        std::fs::write(etc_dir.join("bundle.pacnew"), "k=v").unwrap();
+        let status_path = dir.join("status.json");
+
+        // Error variant populates error state AND Tab 2 telemetry
+        std::fs::write(&status_path, "{bad").unwrap();
+        let err_loaded = load_dashboard_bundle_at(&dir, &status_path);
+        assert!(matches!(err_loaded, LoadedDashboardResult::Error(_, _)));
+        apply_loaded_dashboard_result(&ui, &err_loaded);
+        assert!(ui.get_has_error());
+        assert_eq!(ui.get_overall_status().as_str(), "DATA_UNAVAILABLE");
+        assert!(
+            ui.get_sre_telemetry_export()
+                .as_str()
+                .contains("- **Pacnew Count**: 1")
+        );
+        assert!(!ui.get_custom_playbook_desc().as_str().is_empty());
+
+        // Ready variant reuses inputs and updates both dashboard AND Tab 2 telemetry
+        let valid_json = r#"{
+            "schema_version": "1.0",
+            "status": "ALL_CLEAR",
+            "firewall": { "active": true }
+        }"#;
+        std::fs::write(&status_path, valid_json).unwrap();
+        let ready_loaded = load_dashboard_bundle_at(&dir, &status_path);
+        assert!(matches!(ready_loaded, LoadedDashboardResult::Ready(_)));
+        apply_loaded_dashboard_result(&ui, &ready_loaded);
+        assert!(!ui.get_has_error());
+        assert_eq!(ui.get_overall_status().as_str(), "ALL_CLEAR");
+        assert!(
+            ui.get_sre_telemetry_export()
+                .as_str()
+                .contains("- **Flight Status**: ALL_CLEAR")
+        );
+        assert!(
+            ui.get_sre_telemetry_export()
+                .as_str()
+                .contains("- **Pacnew Count**: 1")
+        );
+
+        let snap = syspilot_core::SystemSnapshot {
+            status: "ALL_CLEAR".into(),
+            os: "DirectOS".into(),
+            kernel: "6.12.1".into(),
+            ..Default::default()
+        };
+        let pb_tel = build_playbook_telemetry_from_inputs_at(
+            &dir,
+            &snap,
+            &syspilot_core::RebootSafetyStatus::default(),
+            &syspilot_core::GamingReadinessStatus::default(),
+            "Test GPU GTX 970",
+        );
+        assert!(pb_tel.markdown.contains("DirectOS"));
+        assert!(pb_tel.markdown.contains("Test GPU GTX 970"));
+        assert!(pb_tel.markdown.contains("- **Pacnew Count**: 1"));
+        assert!(!pb_tel.custom_playbook_desc.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_run_watcher_loop_shutdown_retry_and_dispatch_error() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "syspilot-gui-watchloop-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status_path = dir.join("status.json");
+        let summary_path = dir.join("summary.json");
+        let periph_path = dir.join("periph.json");
+        std::fs::write(
+            &status_path,
+            r#"{"schema_version":"1.0","status":"ALL_CLEAR"}"#,
+        )
+        .unwrap();
+
+        // 1. Immediate stop via Ok(())
+        let (stop_tx, stop_rx) = mpsc::channel();
+        stop_tx.send(()).unwrap();
+        let start = std::time::Instant::now();
+        let mut calls = 0usize;
+        run_watcher_loop(
+            stop_rx,
+            std::time::Duration::from_secs(10),
+            &dir,
+            &status_path,
+            &summary_path,
+            &periph_path,
+            true,
+            |_| {
+                calls += 1;
+                Ok(())
+            },
+        );
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(calls, 0);
+
+        // 2. Immediate stop via Disconnected
+        let (stop_tx2, stop_rx2) = mpsc::channel();
+        drop(stop_tx2);
+        run_watcher_loop(
+            stop_rx2,
+            std::time::Duration::from_secs(10),
+            &dir,
+            &status_path,
+            &summary_path,
+            &periph_path,
+            true,
+            |_| {
+                calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(calls, 0);
+
+        // 3. Corrupt update does not advance stamps (retries on next tick); fixing succeeds & exits on dispatch Err
+        let (stop_tx3, stop_rx3) = mpsc::channel();
+        let stop_tx3_watchdog = stop_tx3.clone();
+        let status_for_t3 = status_path.clone();
+        let writer3 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            std::fs::write(&status_for_t3, "{corrupt_payload").unwrap();
+            // Fail-fast watchdog so mutants that advance stamps on Err cannot hang
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = stop_tx3_watchdog.send(());
+        });
+        let mut seen = Vec::new();
+        run_watcher_loop(
+            stop_rx3,
+            std::time::Duration::from_millis(5),
+            &dir,
+            &status_path,
+            &summary_path,
+            &periph_path,
+            true,
+            |update| match update {
+                WatcherUpdate::PreserveWithError(_) => {
+                    seen.push("preserve_err");
+                    if seen.len() == 2 {
+                        std::fs::write(
+                            &status_path,
+                            r#"{"schema_version":"1.0","status":"ALL_CLEAR","os":"Fixed"}"#,
+                        )
+                        .unwrap();
+                    }
+                    Ok(())
+                }
+                WatcherUpdate::Apply(_) => {
+                    seen.push("apply");
+                    Err("event loop closed".into())
+                }
+                WatcherUpdate::ReplaceWithError(_, _) => {
+                    seen.push("replace_err");
+                    Ok(())
+                }
+            },
+        );
+        let _ = writer3.join();
+        drop(stop_tx3);
+        assert_eq!(seen, vec!["preserve_err", "preserve_err", "apply"]);
+
+        // 4. Valid update advances stamps so a second tick does NOT re-dispatch
+        let (stop_tx4, stop_rx4) = mpsc::channel();
+        std::fs::write(
+            &status_path,
+            r#"{"schema_version":"1.0","status":"ALL_CLEAR","os":"Init"}"#,
+        )
+        .unwrap();
+        let stop_tx4_clone = stop_tx4.clone();
+        let mut apply_count = 0usize;
+        let status_for_thread = status_path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            std::fs::write(
+                &status_for_thread,
+                r#"{"schema_version":"1.0","status":"ALL_CLEAR","os":"UpdatedLen"}"#,
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let _ = stop_tx4_clone.send(());
+        });
+        run_watcher_loop(
+            stop_rx4,
+            std::time::Duration::from_millis(5),
+            &dir,
+            &status_path,
+            &summary_path,
+            &periph_path,
+            true,
+            |update| {
+                if matches!(update, WatcherUpdate::Apply(_)) {
+                    apply_count += 1;
+                }
+                Ok(())
+            },
+        );
+        let _ = writer.join();
+        drop(stop_tx4);
+        assert_eq!(apply_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_maybe_request_playbook_refresh() {
+        let (tx, rx) = mpsc::channel();
+        let weak = slint::Weak::default();
+        assert!(!maybe_request_playbook_refresh(0, &tx, &weak));
+        assert!(!maybe_request_playbook_refresh(1, &tx, &weak));
+        assert!(!maybe_request_playbook_refresh(3, &tx, &weak));
+        assert!(maybe_request_playbook_refresh(2, &tx, &weak));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCmd::RefreshPlaybookTelemetry(_))
+        ));
+        drop(rx);
+        assert!(!maybe_request_playbook_refresh(2, &tx, &weak));
     }
 
     #[test]
@@ -4783,6 +5227,7 @@ mod tests {
         run_worker_loop(rx, &mut throttle, |cmd| match cmd {
             WorkerCmd::PostTaskTriage(_) => executed.push("post_triage"),
             WorkerCmd::RefreshTelemetry(_, _guard) => executed.push("refresh"),
+            WorkerCmd::RefreshPlaybookTelemetry(_) => executed.push("playbook_refresh"),
             WorkerCmd::Shutdown => executed.push("shutdown"),
         });
 
@@ -4898,6 +5343,16 @@ mod tests {
             |opts| {
                 captured.push(("post_triage", opts.bypass_firmware_cache));
                 async { Err("expected err".to_string()) }
+            },
+        );
+        execute_worker_cmd_with(
+            &rt,
+            WorkerCmd::RefreshPlaybookTelemetry(slint::Weak::default()),
+            &status_path,
+            std::time::Duration::ZERO,
+            |opts| {
+                captured.push(("playbook_refresh", opts.bypass_firmware_cache));
+                async { Ok(()) }
             },
         );
         execute_worker_cmd_with(

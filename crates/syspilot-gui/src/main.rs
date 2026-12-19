@@ -1,6 +1,7 @@
 use syspilot_gui::{AnomalyRow, AppWindow, apply_ui_action_error, report_ui_action_error};
 
 use slint::{ComponentHandle, Model};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 
@@ -44,19 +45,19 @@ fn format_kernel_telemetry(
             .unwrap_or("MISSING GPU MODULE / DEPMOD");
         (
             "ALERT",
-            (239, 68, 68),
+            RowTone::Alert.rgb(),
             format!("REBOOT UNSAFE • {}", issue.to_uppercase()),
         )
     } else if snapshot_reboot || safety.reboot_pending {
         (
             "REBOOT",
-            (245, 158, 11),
+            RowTone::Warn.rgb(),
             "KERNEL REPLACED ON DISK — REBOOT SAFE (MODULES VERIFIED)".to_string(),
         )
     } else {
         (
             "PASS",
-            (34, 197, 94),
+            RowTone::Pass.rgb(),
             format!("RUNNING LINUX {} • MODULES OK", clean_kernel.to_uppercase()),
         )
     }
@@ -67,7 +68,7 @@ fn format_gpu_telemetry(
     gaming: &syspilot_core::GamingReadinessStatus,
 ) -> (&'static str, (u8, u8, u8), String) {
     if !gaming.applicable {
-        ("INFO", (56, 189, 248), base_gpu.to_uppercase())
+        ("INFO", RowTone::Info.rgb(), base_gpu.to_uppercase())
     } else if !gaming.ready {
         let suffix = if !gaming.vulkan_64_ready {
             "VULKAN 64-BIT MISSING"
@@ -76,13 +77,13 @@ fn format_gpu_telemetry(
         };
         (
             "WARN",
-            (245, 158, 11),
+            RowTone::Warn.rgb(),
             format!("{} • {}", base_gpu.to_uppercase(), suffix),
         )
     } else {
         (
             "PASS",
-            (34, 197, 94),
+            RowTone::Pass.rgb(),
             format!("{} • VULKAN 64/32 OK", base_gpu.to_uppercase()),
         )
     }
@@ -128,9 +129,13 @@ pub fn format_aur_updates(count: u32) -> (&'static str, (u8, u8, u8), String) {
         } else {
             format!("{count} AUR PACKAGES PENDING")
         };
-        ("UPDATE", (245, 158, 11), details)
+        ("UPDATE", RowTone::Update.rgb(), details)
     } else {
-        ("PASS", (34, 197, 94), "0 AUR PACKAGES PENDING".to_string())
+        (
+            "PASS",
+            RowTone::Pass.rgb(),
+            "0 AUR PACKAGES PENDING".to_string(),
+        )
     }
 }
 
@@ -171,9 +176,9 @@ impl RowTone {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowPresentation {
-    pub status: String,
+    pub status: Cow<'static, str>,
     pub rgb: (u8, u8, u8),
-    pub details: String,
+    pub details: Cow<'static, str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -695,72 +700,72 @@ impl DashboardViewModel {
             overall_status_rgb,
             hardware_info,
             kernel: RowPresentation {
-                status: k_status.to_string(),
+                status: Cow::Borrowed(k_status),
                 rgb: k_rgb,
-                details: k_details,
+                details: Cow::Owned(k_details),
             },
             root: RowPresentation {
-                status: root_status.to_string(),
+                status: Cow::Borrowed(root_status),
                 rgb: root_rgb,
-                details: root_details,
+                details: Cow::Owned(root_details),
             },
             firewall: RowPresentation {
-                status: fw_status.to_string(),
+                status: Cow::Borrowed(fw_status),
                 rgb: fw_rgb,
-                details: fw_details.to_string(),
+                details: Cow::Borrowed(fw_details),
             },
             failed_services: RowPresentation {
-                status: svc_status,
+                status: Cow::Owned(svc_status),
                 rgb: svc_rgb,
-                details: svc_details,
+                details: Cow::Owned(svc_details),
             },
             gpu: RowPresentation {
-                status: gpu_status.to_string(),
+                status: Cow::Borrowed(gpu_status),
                 rgb: gpu_rgb,
-                details: gpu_details,
+                details: Cow::Owned(gpu_details),
             },
             cve: RowPresentation {
-                status: cve_status.to_string(),
+                status: Cow::Borrowed(cve_status),
                 rgb: cve_rgb,
-                details: cve_details,
+                details: Cow::Owned(cve_details),
             },
             updates_core: RowPresentation {
-                status: core_status.to_string(),
+                status: Cow::Borrowed(core_status),
                 rgb: core_rgb,
-                details: core_details,
+                details: Cow::Owned(core_details),
             },
             updates_repo: RowPresentation {
-                status: repo_status,
+                status: Cow::Owned(repo_status),
                 rgb: repo_rgb,
-                details: repo_details,
+                details: Cow::Owned(repo_details),
             },
             updates_aur: RowPresentation {
-                status: aur_status.to_string(),
+                status: Cow::Borrowed(aur_status),
                 rgb: aur_rgb,
-                details: aur_details,
+                details: Cow::Owned(aur_details),
             },
             updates_standalone: RowPresentation {
-                status: standalone_status,
+                status: Cow::Owned(standalone_status),
                 rgb: standalone_rgb,
-                details: standalone_details,
+                details: Cow::Owned(standalone_details),
             },
             standalone_updates_count: snapshot.standalone_updates,
             mirrors: RowPresentation {
-                status: mirrors_status,
+                status: Cow::Owned(mirrors_status),
                 rgb: mirrors_rgb,
-                details: mirrors_details,
+                details: Cow::Owned(mirrors_details),
             },
             mirror_primary_dead,
             mirror_upgrade_warning,
             firmware: RowPresentation {
-                status: fwupd_status.to_string(),
+                status: Cow::Borrowed(fwupd_status),
                 rgb: fwupd_rgb,
-                details: fwupd_details,
+                details: Cow::Owned(fwupd_details),
             },
             orphans: RowPresentation {
-                status: orph_status.to_string(),
+                status: Cow::Borrowed(orph_status),
                 rgb: orph_rgb,
-                details: orph_details.to_string(),
+                details: Cow::Borrowed(orph_details),
             },
             anomalies,
             pod00_accent_rgb,
@@ -771,9 +776,9 @@ impl DashboardViewModel {
 
     pub fn from_error(err: &str, pkg_version: &str) -> Self {
         let offline_row = || RowPresentation {
-            status: "OFFLINE".to_string(),
+            status: Cow::Borrowed("OFFLINE"),
             rgb: RowTone::Offline.rgb(),
-            details: "TELEMETRY UNAVAILABLE".to_string(),
+            details: Cow::Borrowed("TELEMETRY UNAVAILABLE"),
         };
 
         Self {
@@ -817,6 +822,58 @@ impl DashboardViewModel {
     }
 }
 
+#[inline]
+const fn rgb_to_color(rgb: (u8, u8, u8)) -> slint::Color {
+    slint::Color::from_rgb_u8(rgb.0, rgb.1, rgb.2)
+}
+
+fn apply_row(
+    row: &RowPresentation,
+    set_status: impl FnOnce(slint::SharedString),
+    set_color: impl FnOnce(slint::Color),
+    set_details: impl FnOnce(slint::SharedString),
+) {
+    set_status(row.status.as_ref().into());
+    set_color(rgb_to_color(row.rgb));
+    set_details(row.details.as_ref().into());
+}
+
+fn anomaly_row_matches_presentation(row: &AnomalyRow, p: &AnomalyPresentation) -> bool {
+    row.label.as_str() == p.label
+        && row.value.as_str() == p.details
+        && row.status.as_str() == p.status
+        && row.accent_color == rgb_to_color(p.accent_rgb)
+        && row.status_color == rgb_to_color(p.status_rgb)
+}
+
+fn anomalies_model_matches(
+    existing: &slint::ModelRc<AnomalyRow>,
+    next: &[AnomalyPresentation],
+) -> bool {
+    existing.row_count() == next.len()
+        && existing
+            .iter()
+            .zip(next.iter())
+            .all(|(row, p)| anomaly_row_matches_presentation(&row, p))
+}
+
+fn apply_anomalies_if_changed(ui: &AppWindow, anomalies: &[AnomalyPresentation]) {
+    if anomalies_model_matches(&ui.get_anomalies(), anomalies) {
+        return;
+    }
+    let anomaly_rows: Vec<AnomalyRow> = anomalies
+        .iter()
+        .map(|a| AnomalyRow {
+            label: a.label.as_str().into(),
+            value: a.details.as_str().into(),
+            status: a.status.as_str().into(),
+            accent_color: rgb_to_color(a.accent_rgb),
+            status_color: rgb_to_color(a.status_rgb),
+        })
+        .collect();
+    ui.set_anomalies(slint::ModelRc::new(slint::VecModel::from(anomaly_rows)));
+}
+
 fn apply_dashboard_view_model(ui: &AppWindow, vm: &DashboardViewModel) {
     ui.set_has_error(vm.has_error);
     ui.set_error_message(vm.error_message.as_str().into());
@@ -825,137 +882,95 @@ fn apply_dashboard_view_model(ui: &AppWindow, vm: &DashboardViewModel) {
     ui.set_attention_message(vm.attention_message.as_str().into());
     ui.set_overall_status(vm.overall_status.as_str().into());
     ui.set_overall_status_label(vm.overall_status_label.as_str().into());
-    ui.set_overall_status_color(slint::Color::from_rgb_u8(
-        vm.overall_status_rgb.0,
-        vm.overall_status_rgb.1,
-        vm.overall_status_rgb.2,
-    ));
+    ui.set_overall_status_color(rgb_to_color(vm.overall_status_rgb));
     ui.set_hardware_info(vm.hardware_info.as_str().into());
 
-    ui.set_kernel_status(vm.kernel.status.as_str().into());
-    ui.set_kernel_color(slint::Color::from_rgb_u8(
-        vm.kernel.rgb.0,
-        vm.kernel.rgb.1,
-        vm.kernel.rgb.2,
-    ));
-    ui.set_kernel_details(vm.kernel.details.as_str().into());
-
-    ui.set_root_status(vm.root.status.as_str().into());
-    ui.set_root_color(slint::Color::from_rgb_u8(
-        vm.root.rgb.0,
-        vm.root.rgb.1,
-        vm.root.rgb.2,
-    ));
-    ui.set_root_details(vm.root.details.as_str().into());
-
-    ui.set_firewall_status(vm.firewall.status.as_str().into());
-    ui.set_firewall_color(slint::Color::from_rgb_u8(
-        vm.firewall.rgb.0,
-        vm.firewall.rgb.1,
-        vm.firewall.rgb.2,
-    ));
-    ui.set_firewall_details(vm.firewall.details.as_str().into());
-
-    ui.set_failed_services_status(vm.failed_services.status.as_str().into());
-    ui.set_failed_services_color(slint::Color::from_rgb_u8(
-        vm.failed_services.rgb.0,
-        vm.failed_services.rgb.1,
-        vm.failed_services.rgb.2,
-    ));
-    ui.set_failed_services_details(vm.failed_services.details.as_str().into());
-
-    ui.set_gpu_status(vm.gpu.status.as_str().into());
-    ui.set_gpu_color(slint::Color::from_rgb_u8(
-        vm.gpu.rgb.0,
-        vm.gpu.rgb.1,
-        vm.gpu.rgb.2,
-    ));
-    ui.set_gpu_details(vm.gpu.details.as_str().into());
-
-    ui.set_cve_status(vm.cve.status.as_str().into());
-    ui.set_cve_color(slint::Color::from_rgb_u8(
-        vm.cve.rgb.0,
-        vm.cve.rgb.1,
-        vm.cve.rgb.2,
-    ));
-    ui.set_cve_details(vm.cve.details.as_str().into());
-
-    ui.set_updates_core_text(vm.updates_core.status.as_str().into());
-    ui.set_updates_core_color(slint::Color::from_rgb_u8(
-        vm.updates_core.rgb.0,
-        vm.updates_core.rgb.1,
-        vm.updates_core.rgb.2,
-    ));
-    ui.set_updates_core_details(vm.updates_core.details.as_str().into());
-
-    ui.set_updates_repo_text(vm.updates_repo.status.as_str().into());
-    ui.set_updates_repo_color(slint::Color::from_rgb_u8(
-        vm.updates_repo.rgb.0,
-        vm.updates_repo.rgb.1,
-        vm.updates_repo.rgb.2,
-    ));
-    ui.set_updates_repo_details(vm.updates_repo.details.as_str().into());
-
-    ui.set_updates_aur_text(vm.updates_aur.status.as_str().into());
-    ui.set_updates_aur_color(slint::Color::from_rgb_u8(
-        vm.updates_aur.rgb.0,
-        vm.updates_aur.rgb.1,
-        vm.updates_aur.rgb.2,
-    ));
-    ui.set_updates_aur_details(vm.updates_aur.details.as_str().into());
-
-    ui.set_updates_standalone_status(vm.updates_standalone.status.as_str().into());
-    ui.set_updates_standalone_color(slint::Color::from_rgb_u8(
-        vm.updates_standalone.rgb.0,
-        vm.updates_standalone.rgb.1,
-        vm.updates_standalone.rgb.2,
-    ));
-    ui.set_updates_standalone_details(vm.updates_standalone.details.as_str().into());
+    apply_row(
+        &vm.kernel,
+        |s| ui.set_kernel_status(s),
+        |c| ui.set_kernel_color(c),
+        |d| ui.set_kernel_details(d),
+    );
+    apply_row(
+        &vm.root,
+        |s| ui.set_root_status(s),
+        |c| ui.set_root_color(c),
+        |d| ui.set_root_details(d),
+    );
+    apply_row(
+        &vm.firewall,
+        |s| ui.set_firewall_status(s),
+        |c| ui.set_firewall_color(c),
+        |d| ui.set_firewall_details(d),
+    );
+    apply_row(
+        &vm.failed_services,
+        |s| ui.set_failed_services_status(s),
+        |c| ui.set_failed_services_color(c),
+        |d| ui.set_failed_services_details(d),
+    );
+    apply_row(
+        &vm.gpu,
+        |s| ui.set_gpu_status(s),
+        |c| ui.set_gpu_color(c),
+        |d| ui.set_gpu_details(d),
+    );
+    apply_row(
+        &vm.cve,
+        |s| ui.set_cve_status(s),
+        |c| ui.set_cve_color(c),
+        |d| ui.set_cve_details(d),
+    );
+    apply_row(
+        &vm.updates_core,
+        |s| ui.set_updates_core_text(s),
+        |c| ui.set_updates_core_color(c),
+        |d| ui.set_updates_core_details(d),
+    );
+    apply_row(
+        &vm.updates_repo,
+        |s| ui.set_updates_repo_text(s),
+        |c| ui.set_updates_repo_color(c),
+        |d| ui.set_updates_repo_details(d),
+    );
+    apply_row(
+        &vm.updates_aur,
+        |s| ui.set_updates_aur_text(s),
+        |c| ui.set_updates_aur_color(c),
+        |d| ui.set_updates_aur_details(d),
+    );
+    apply_row(
+        &vm.updates_standalone,
+        |s| ui.set_updates_standalone_status(s),
+        |c| ui.set_updates_standalone_color(c),
+        |d| ui.set_updates_standalone_details(d),
+    );
     ui.set_standalone_updates_count(vm.standalone_updates_count as i32);
 
-    ui.set_mirrors_status(vm.mirrors.status.as_str().into());
-    ui.set_mirrors_color(slint::Color::from_rgb_u8(
-        vm.mirrors.rgb.0,
-        vm.mirrors.rgb.1,
-        vm.mirrors.rgb.2,
-    ));
-    ui.set_mirrors_details(vm.mirrors.details.as_str().into());
+    apply_row(
+        &vm.mirrors,
+        |s| ui.set_mirrors_status(s),
+        |c| ui.set_mirrors_color(c),
+        |d| ui.set_mirrors_details(d),
+    );
     ui.set_mirror_primary_dead(vm.mirror_primary_dead);
     ui.set_mirror_upgrade_warning(vm.mirror_upgrade_warning.as_str().into());
 
-    ui.set_firmware_status(vm.firmware.status.as_str().into());
-    ui.set_firmware_color(slint::Color::from_rgb_u8(
-        vm.firmware.rgb.0,
-        vm.firmware.rgb.1,
-        vm.firmware.rgb.2,
-    ));
-    ui.set_firmware_details(vm.firmware.details.as_str().into());
+    apply_row(
+        &vm.firmware,
+        |s| ui.set_firmware_status(s),
+        |c| ui.set_firmware_color(c),
+        |d| ui.set_firmware_details(d),
+    );
+    apply_row(
+        &vm.orphans,
+        |s| ui.set_orphans_status(s),
+        |c| ui.set_orphans_color(c),
+        |d| ui.set_orphans_details(d),
+    );
 
-    ui.set_orphans_status(vm.orphans.status.as_str().into());
-    ui.set_orphans_color(slint::Color::from_rgb_u8(
-        vm.orphans.rgb.0,
-        vm.orphans.rgb.1,
-        vm.orphans.rgb.2,
-    ));
-    ui.set_orphans_details(vm.orphans.details.as_str().into());
-
-    let anomaly_rows: Vec<AnomalyRow> = vm
-        .anomalies
-        .iter()
-        .map(|a| AnomalyRow {
-            label: a.label.as_str().into(),
-            value: a.details.as_str().into(),
-            status: a.status.as_str().into(),
-            accent_color: slint::Color::from_rgb_u8(a.accent_rgb.0, a.accent_rgb.1, a.accent_rgb.2),
-            status_color: slint::Color::from_rgb_u8(a.status_rgb.0, a.status_rgb.1, a.status_rgb.2),
-        })
-        .collect();
-    ui.set_anomalies(slint::ModelRc::new(slint::VecModel::from(anomaly_rows)));
-    ui.set_pod00_accent_color(slint::Color::from_rgb_u8(
-        vm.pod00_accent_rgb.0,
-        vm.pod00_accent_rgb.1,
-        vm.pod00_accent_rgb.2,
-    ));
+    apply_anomalies_if_changed(ui, &vm.anomalies);
+    ui.set_pod00_accent_color(rgb_to_color(vm.pod00_accent_rgb));
 
     let w_i32 = compute_tab0_window_width(vm.tab0_max_detail_chars) as i32;
     let h_i32 =
@@ -2035,31 +2050,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     ui.set_stardate_label(compute_stardate().into());
 
-    // Skin Toggle & Persistence
-    let ui_skin = ui.as_weak();
-    ui.on_toggle_skin(move || {
-        if let Some(ui_inst) = ui_skin.upgrade() {
-            let current = ui_inst.get_is_lcars_skin();
-            let next = !current;
-            ui_inst.set_is_lcars_skin(next);
-            syspilot_core::skin::save_skin_preference(next);
-            apply_tab_selection_to_window(&ui_inst, ui_inst.get_active_tab());
-        }
-    });
-
     let mut worker = spawn_gui_worker(ui.as_weak());
     let worker_tx = worker.sender();
-
-    // Dynamic Window Auto-Expansion on Tab Navigation & Last Tab Persistence
-    let ui_window = ui.as_weak();
-    let tab_refresh_tx = worker_tx.clone();
-    ui.on_tab_changed(move |tab_idx| {
-        syspilot_core::skin::save_last_tab_preference(tab_idx);
-        if let Some(ui_inst) = ui_window.upgrade() {
-            apply_tab_selection_to_window(&ui_inst, tab_idx);
-            let _ = maybe_request_playbook_refresh(tab_idx, &tab_refresh_tx, &ui_window);
-        }
-    });
 
     // Continuous dynamic Stardate timer (updates every 10s on GUI event loop)
     let ui_stardate = ui.as_weak();
@@ -2091,84 +2083,257 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     ui.set_copilot_status_text(copilot_status_line.as_str().into());
 
-    // Connect Callbacks - Dashboard & General
+    let hooks = UiCallbackHooks {
+        save_skin: Box::new(syspilot_core::skin::save_skin_preference),
+        save_last_tab: Box::new(syspilot_core::skin::save_last_tab_preference),
+        run_custom_playbook: Box::new(|ui_for_pb| {
+            let playbooks = syspilot_core::discover_user_playbooks();
+            if let Some(first) = playbooks.first() {
+                if let Err(err) =
+                    syspilot_core::spawn_terminal_command(&first.path, &[], &first.name)
+                {
+                    report_ui_action_error(ui_for_pb, &first.name, &err);
+                }
+            } else {
+                trigger_shell_task(
+                    ui_for_pb,
+                    "echo 'No executable *.sh playbooks in ~/.config/syspilot/playbooks/'",
+                    "SysPilot Custom Playbooks",
+                );
+            }
+        }),
+        run_gpu_triage: Box::new(|ui_for_pb| {
+            let Some(guard) = try_acquire_flag(&GPU_TRIAGE_IN_FLIGHT) else {
+                if let Some(ui_inst) = ui_for_pb.upgrade() {
+                    ui_inst.set_copilot_status_text(
+                        "⏳ GPU & Crash Triage bundle export already running...".into(),
+                    );
+                }
+                return;
+            };
+            if let Some(ui_inst) = ui_for_pb.upgrade() {
+                ui_inst.set_copilot_status_text(
+                    "⏳ Collecting sanitized GPU & Crash Triage bundle...".into(),
+                );
+            }
+            let ui_bg = ui_for_pb.clone();
+            std::thread::spawn(move || {
+                let _guard = guard;
+                let result = syspilot_core::export_gpu_crash_bundle();
+                let _ = ui_bg.upgrade_in_event_loop(move |ui_inst| match result {
+                    Ok(report) => {
+                        ui_inst.set_sre_telemetry_export(report.markdown.as_str().into());
+                        ui_inst.set_copilot_status_text(
+                            format!(
+                                "✔ Sanitized GPU & Crash bundle saved ({} fault(s)): {}",
+                                report.fault_count,
+                                report.bundle_path.display()
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(err) => {
+                        ui_inst.set_copilot_status_text(
+                            format!("⚠ GPU & Crash Triage export failed: {err}").into(),
+                        );
+                    }
+                });
+            });
+        }),
+    };
+    register_ui_callbacks(
+        &ui,
+        &worker_tx,
+        copilot_status_line,
+        cached_detect_install_origin(),
+        hooks,
+    );
+
+    if args.smoke {
+        ui.window().request_redraw();
+        slint::Timer::single_shot(std::time::Duration::from_millis(150), || {
+            let _ = slint::quit_event_loop();
+        });
+        ui.run()?;
+        worker.shutdown();
+        return Ok(());
+    }
+
+    // Live telemetry file watcher: poll status.json, summary.json, and peripheral cache every 1s
+    let ui_weak_watcher = ui.as_weak();
+    let (watcher_stop_tx, watcher_stop_rx) = mpsc::channel::<()>();
+
+    let watcher_handle = std::thread::spawn(move || {
+        let status_path = syspilot_core::get_status_path();
+        let summary_path = syspilot_core::state_base().join("system-health/summary.json");
+        let periph_path = syspilot_core::peripheral_battery_cache_path();
+        run_watcher_loop(
+            watcher_stop_rx,
+            std::time::Duration::from_secs(1),
+            std::path::Path::new("/"),
+            &status_path,
+            &summary_path,
+            &periph_path,
+            initial_snapshot_loaded,
+            |update| {
+                ui_weak_watcher
+                    .upgrade_in_event_loop(move |ui_inst| {
+                        apply_watcher_update(&ui_inst, update);
+                    })
+                    .map_err(|err| err.to_string())
+            },
+        );
+    });
+
+    let run_res = ui.run();
+    let _ = watcher_stop_tx.send(());
+    let _ = watcher_handle.join();
+    worker.shutdown();
+    run_res?;
+    Ok(())
+}
+
+type UiWeakAction = Box<dyn Fn(&slint::Weak<AppWindow>)>;
+
+struct UiCallbackHooks {
+    save_skin: Box<dyn Fn(bool)>,
+    save_last_tab: Box<dyn Fn(i32)>,
+    run_custom_playbook: UiWeakAction,
+    run_gpu_triage: UiWeakAction,
+}
+
+fn handle_refresh_click_with<E: std::fmt::Display>(
+    in_flight: &AtomicBool,
+    ui_weak: &slint::Weak<AppWindow>,
+    send_refresh: impl FnOnce(slint::Weak<AppWindow>) -> Result<(), E>,
+) {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    if let Some(ui_inst) = ui_weak.upgrade() {
+        ui_inst.set_is_refreshing(true);
+        ui_inst.set_refresh_label("04  SCANNING...".into());
+    }
+
+    if let Err(err) = send_refresh(ui_weak.clone()) {
+        report_ui_action_error(
+            ui_weak,
+            "Telemetry refresh worker",
+            &format!("worker channel closed: {err}"),
+        );
+        in_flight.store(false, Ordering::Release);
+        if let Some(ui_inst) = ui_weak.upgrade() {
+            ui_inst.set_is_refreshing(false);
+            ui_inst.set_refresh_label("04  REFRESH DATA".into());
+        }
+    }
+}
+
+fn handle_upgrade_action(
+    ui_weak: &slint::Weak<AppWindow>,
+    worker_tx: &mpsc::Sender<WorkerCmd>,
+    mirror_primary_dead: bool,
+    standalone_count: i32,
+) {
+    let Some(ui_inst) = ui_weak.upgrade() else {
+        return;
+    };
+    let count = standalone_count.max(0) as u32;
+    match resolve_upgrade_click_action(mirror_primary_dead, count) {
+        UpgradeClickAction::ShowMirrorWarning => {
+            ui_inst.set_upgrade_mirror_warning_visible(true);
+        }
+        UpgradeClickAction::ShowStandalonePrompt => {
+            ui_inst.set_upgrade_standalone_prompt_visible(true);
+        }
+        UpgradeClickAction::LaunchDirectSystemUpgrade => {
+            trigger_task_with_post_triage(
+                ui_weak.clone(),
+                worker_tx,
+                &["--upgrade"],
+                "SysPilot Guarded Upgrade",
+            );
+        }
+    }
+}
+
+fn dispatch_playbook_command(
+    ui_weak: &slint::Weak<AppWindow>,
+    worker_tx: &mpsc::Sender<WorkerCmd>,
+    args: &[&str],
+    title: &str,
+    post_triage: bool,
+) {
+    if post_triage {
+        trigger_task_with_post_triage(ui_weak.clone(), worker_tx, args, title);
+    } else {
+        trigger_terminal_task(ui_weak, args, title);
+    }
+}
+
+fn register_navigation_callbacks(
+    ui: &AppWindow,
+    worker_tx: &mpsc::Sender<WorkerCmd>,
+    save_skin: Box<dyn Fn(bool)>,
+    save_last_tab: Box<dyn Fn(i32)>,
+) {
+    let ui_skin = ui.as_weak();
+    ui.on_toggle_skin(move || {
+        if let Some(ui_inst) = ui_skin.upgrade() {
+            let next = !ui_inst.get_is_lcars_skin();
+            ui_inst.set_is_lcars_skin(next);
+            save_skin(next);
+            apply_tab_selection_to_window(&ui_inst, ui_inst.get_active_tab());
+        }
+    });
+
+    let ui_window = ui.as_weak();
+    let tab_refresh_tx = worker_tx.clone();
+    ui.on_tab_changed(move |tab_idx| {
+        save_last_tab(tab_idx);
+        if let Some(ui_inst) = ui_window.upgrade() {
+            apply_tab_selection_to_window(&ui_inst, tab_idx);
+            let _ = maybe_request_playbook_refresh(tab_idx, &tab_refresh_tx, &ui_window);
+        }
+    });
+}
+
+fn register_dashboard_callbacks(ui: &AppWindow, worker_tx: &mpsc::Sender<WorkerCmd>) {
     let ui_weak = ui.as_weak();
     let refresh_tx = worker_tx.clone();
     ui.on_refresh_clicked(move || {
-        if REFRESH_IN_FLIGHT
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-
-        if let Some(ui_inst) = ui_weak.upgrade() {
-            ui_inst.set_is_refreshing(true);
-            ui_inst.set_refresh_label("04  SCANNING...".into());
-        }
-
-        if let Err(err) = refresh_tx.send(WorkerCmd::RefreshTelemetry(
-            ui_weak.clone(),
-            RefreshFlightGuard,
-        )) {
-            report_ui_action_error(
-                &ui_weak,
-                "Telemetry refresh worker",
-                &format!("worker channel closed: {err}"),
-            );
-            if let Some(ui_inst) = ui_weak.upgrade() {
-                ui_inst.set_is_refreshing(false);
-                ui_inst.set_refresh_label("04  REFRESH DATA".into());
-            }
-        }
+        handle_refresh_click_with(&REFRESH_IN_FLIGHT, &ui_weak, |weak| {
+            refresh_tx.send(WorkerCmd::RefreshTelemetry(weak, RefreshFlightGuard))
+        });
     });
 
     let ui_weak_upgrade = ui.as_weak();
     let worker_tx_upgrade = worker_tx.clone();
     ui.on_upgrade_clicked(move || {
-        let Some(ui_inst) = ui_weak_upgrade.upgrade() else {
-            return;
-        };
-        let is_primary_dead = ui_inst.get_mirror_primary_dead();
-        let standalone_count = ui_inst.get_standalone_updates_count().max(0) as u32;
-        match resolve_upgrade_click_action(is_primary_dead, standalone_count) {
-            UpgradeClickAction::ShowMirrorWarning => {
-                ui_inst.set_upgrade_mirror_warning_visible(true);
-            }
-            UpgradeClickAction::ShowStandalonePrompt => {
-                ui_inst.set_upgrade_standalone_prompt_visible(true);
-            }
-            UpgradeClickAction::LaunchDirectSystemUpgrade => {
-                trigger_task_with_post_triage(
-                    ui_weak_upgrade.clone(),
-                    &worker_tx_upgrade,
-                    &["--upgrade"],
-                    "SysPilot Guarded Upgrade",
-                );
-            }
+        if let Some(ui_inst) = ui_weak_upgrade.upgrade() {
+            handle_upgrade_action(
+                &ui_weak_upgrade,
+                &worker_tx_upgrade,
+                ui_inst.get_mirror_primary_dead(),
+                ui_inst.get_standalone_updates_count(),
+            );
         }
     });
 
     let ui_weak_confirm_upgrade = ui.as_weak();
     let worker_tx_confirm_upgrade = worker_tx.clone();
     ui.on_confirm_upgrade_anyway_clicked(move || {
-        let Some(ui_inst) = ui_weak_confirm_upgrade.upgrade() else {
-            return;
-        };
-        let standalone_count = ui_inst.get_standalone_updates_count().max(0) as u32;
-        match resolve_upgrade_click_action(false, standalone_count) {
-            UpgradeClickAction::ShowStandalonePrompt => {
-                ui_inst.set_upgrade_standalone_prompt_visible(true);
-            }
-            UpgradeClickAction::LaunchDirectSystemUpgrade
-            | UpgradeClickAction::ShowMirrorWarning => {
-                trigger_task_with_post_triage(
-                    ui_weak_confirm_upgrade.clone(),
-                    &worker_tx_confirm_upgrade,
-                    &["--upgrade"],
-                    "SysPilot Guarded Upgrade",
-                );
-            }
+        if let Some(ui_inst) = ui_weak_confirm_upgrade.upgrade() {
+            handle_upgrade_action(
+                &ui_weak_confirm_upgrade,
+                &worker_tx_confirm_upgrade,
+                false,
+                ui_inst.get_standalone_updates_count(),
+            );
         }
     });
 
@@ -2240,8 +2405,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "SysPilot Orphan Package Triage",
         );
     });
+}
 
-    // Connect Callbacks - Maintenance Suite
+fn register_maintenance_callbacks(
+    ui: &AppWindow,
+    worker_tx: &mpsc::Sender<WorkerCmd>,
+    update_origin: syspilot_core::InstallOrigin,
+) {
     let ui_weak_orphans = ui.as_weak();
     let worker_tx_orphans = worker_tx.clone();
     ui.on_run_orphans_clicked(move || {
@@ -2315,7 +2485,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ui_weak_update = ui.as_weak();
     let worker_tx_update = worker_tx.clone();
-    let update_origin = cached_detect_install_origin();
     ui.on_run_self_update_clicked(move || {
         dispatch_self_update_action(
             update_origin,
@@ -2332,8 +2501,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         );
     });
+}
 
-    // Connect Callbacks - AI Copilot & SRE Tactical Playbooks
+fn register_copilot_callbacks(
+    ui: &AppWindow,
+    worker_tx: &mpsc::Sender<WorkerCmd>,
+    copilot_status_line: String,
+    run_custom_playbook: UiWeakAction,
+    run_gpu_triage: UiWeakAction,
+) {
     let ui_weak_copilot_term = ui.as_weak();
     ui.on_copilot_terminal_clicked(move || {
         trigger_terminal_task(
@@ -2367,114 +2543,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         handle_playbook_click(
             playbook_id.as_str(),
             |args, title, post_triage| {
-                if post_triage {
-                    trigger_task_with_post_triage(ui_for_pb.clone(), &tx_for_pb, args, title);
-                } else {
-                    trigger_terminal_task(&ui_for_pb, args, title);
-                }
+                dispatch_playbook_command(&ui_for_pb, &tx_for_pb, args, title, post_triage);
             },
             |cmd, title| {
                 trigger_shell_task(&ui_for_pb, cmd, title);
             },
-            || {
-                let playbooks = syspilot_core::discover_user_playbooks();
-                if let Some(first) = playbooks.first() {
-                    if let Err(err) =
-                        syspilot_core::spawn_terminal_command(&first.path, &[], &first.name)
-                    {
-                        report_ui_action_error(&ui_for_pb, &first.name, &err);
-                    }
-                } else {
-                    trigger_shell_task(
-                        &ui_for_pb,
-                        "echo 'No executable *.sh playbooks in ~/.config/syspilot/playbooks/'",
-                        "SysPilot Custom Playbooks",
-                    );
-                }
-            },
-            || {
-                let Some(guard) = try_acquire_flag(&GPU_TRIAGE_IN_FLIGHT) else {
-                    if let Some(ui_inst) = ui_for_pb.upgrade() {
-                        ui_inst.set_copilot_status_text(
-                            "⏳ GPU & Crash Triage bundle export already running...".into(),
-                        );
-                    }
-                    return;
-                };
-                if let Some(ui_inst) = ui_for_pb.upgrade() {
-                    ui_inst.set_copilot_status_text(
-                        "⏳ Collecting sanitized GPU & Crash Triage bundle...".into(),
-                    );
-                }
-                let ui_bg = ui_for_pb.clone();
-                std::thread::spawn(move || {
-                    let _guard = guard;
-                    let result = syspilot_core::export_gpu_crash_bundle();
-                    let _ = ui_bg.upgrade_in_event_loop(move |ui_inst| match result {
-                        Ok(report) => {
-                            ui_inst.set_sre_telemetry_export(report.markdown.as_str().into());
-                            ui_inst.set_copilot_status_text(
-                                format!(
-                                    "✔ Sanitized GPU & Crash bundle saved ({} fault(s)): {}",
-                                    report.fault_count,
-                                    report.bundle_path.display()
-                                )
-                                .into(),
-                            );
-                        }
-                        Err(err) => {
-                            ui_inst.set_copilot_status_text(
-                                format!("⚠ GPU & Crash Triage export failed: {err}").into(),
-                            );
-                        }
-                    });
-                });
-            },
+            || run_custom_playbook(&ui_for_pb),
+            || run_gpu_triage(&ui_for_pb),
         );
     });
+}
 
-    if args.smoke {
-        ui.window().request_redraw();
-        slint::Timer::single_shot(std::time::Duration::from_millis(150), || {
-            let _ = slint::quit_event_loop();
-        });
-        ui.run()?;
-        worker.shutdown();
-        return Ok(());
-    }
-
-    // Live telemetry file watcher: poll status.json, summary.json, and peripheral cache every 1s
-    let ui_weak_watcher = ui.as_weak();
-    let (watcher_stop_tx, watcher_stop_rx) = mpsc::channel::<()>();
-
-    let watcher_handle = std::thread::spawn(move || {
-        let status_path = syspilot_core::get_status_path();
-        let summary_path = syspilot_core::state_base().join("system-health/summary.json");
-        let periph_path = syspilot_core::peripheral_battery_cache_path();
-        run_watcher_loop(
-            watcher_stop_rx,
-            std::time::Duration::from_secs(1),
-            std::path::Path::new("/"),
-            &status_path,
-            &summary_path,
-            &periph_path,
-            initial_snapshot_loaded,
-            |update| {
-                ui_weak_watcher
-                    .upgrade_in_event_loop(move |ui_inst| {
-                        apply_watcher_update(&ui_inst, update);
-                    })
-                    .map_err(|err| err.to_string())
-            },
-        );
-    });
-
-    let run_res = ui.run();
-    let _ = watcher_stop_tx.send(());
-    let _ = watcher_handle.join();
-    worker.shutdown();
-    run_res?;
-    Ok(())
+fn register_ui_callbacks(
+    ui: &AppWindow,
+    worker_tx: &mpsc::Sender<WorkerCmd>,
+    copilot_status_line: String,
+    update_origin: syspilot_core::InstallOrigin,
+    hooks: UiCallbackHooks,
+) {
+    register_navigation_callbacks(ui, worker_tx, hooks.save_skin, hooks.save_last_tab);
+    register_dashboard_callbacks(ui, worker_tx);
+    register_maintenance_callbacks(ui, worker_tx, update_origin);
+    register_copilot_callbacks(
+        ui,
+        worker_tx,
+        copilot_status_line,
+        hooks.run_custom_playbook,
+        hooks.run_gpu_triage,
+    );
 }
 
 #[cfg(test)]
@@ -5482,5 +5578,364 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_root);
         assert_eq!(attached.peripherals.len(), 1);
         assert_eq!(attached.peripherals[0].name, "Razer Mouse");
+    }
+
+    #[test]
+    fn test_row_presentation_cow_and_rgb_to_color() {
+        let snap = syspilot_core::SystemSnapshot {
+            os: "EndeavourOS".to_string(),
+            kernel: "6.12.8-arch1-1".to_string(),
+            status: "ALL_CLEAR".to_string(),
+            firewall_active: true,
+            cache_stale: false,
+            ..Default::default()
+        };
+        let vm = DashboardViewModel::from_snapshot_inputs(
+            &snap,
+            &syspilot_core::RebootSafetyStatus::default(),
+            &syspilot_core::SentinelStatus::default(),
+            &syspilot_core::GamingReadinessStatus::default(),
+            "NVIDIA GeForce GTX 970",
+            env!("CARGO_PKG_VERSION"),
+        );
+        assert!(matches!(vm.kernel.status, Cow::Borrowed("PASS")));
+        assert!(matches!(vm.kernel.details, Cow::Owned(_)));
+        assert!(matches!(vm.firewall.status, Cow::Borrowed("PASS")));
+        assert!(matches!(vm.firewall.details, Cow::Borrowed(_)));
+        assert!(matches!(vm.orphans.status, Cow::Borrowed("PASS")));
+        assert!(matches!(vm.orphans.details, Cow::Borrowed(_)));
+        assert!(matches!(vm.updates_core.status, Cow::Borrowed("PASS")));
+        assert!(matches!(vm.updates_aur.status, Cow::Borrowed("PASS")));
+
+        let err_vm = DashboardViewModel::from_error("boom", env!("CARGO_PKG_VERSION"));
+        assert!(matches!(err_vm.kernel.status, Cow::Borrowed("OFFLINE")));
+        assert!(matches!(
+            err_vm.kernel.details,
+            Cow::Borrowed("TELEMETRY UNAVAILABLE")
+        ));
+
+        let color = rgb_to_color(RowTone::Alert.rgb());
+        assert_eq!(
+            color,
+            slint::Color::from_rgb_u8(239, 68, 68),
+            "rgb_to_color must preserve channel order"
+        );
+    }
+
+    #[test]
+    fn test_apply_row_and_anomalies_skip_unchanged() {
+        init_headless_platform();
+        let ui = AppWindow::new().unwrap();
+
+        let sample_row = RowPresentation {
+            status: Cow::Borrowed("WARN"),
+            rgb: RowTone::Warn.rgb(),
+            details: Cow::Owned("DETAIL CHECK".to_string()),
+        };
+        let mut got_status = slint::SharedString::default();
+        let mut got_color = slint::Color::default();
+        let mut got_details = slint::SharedString::default();
+        apply_row(
+            &sample_row,
+            |s| got_status = s,
+            |c| got_color = c,
+            |d| got_details = d,
+        );
+        assert_eq!(got_status.as_str(), "WARN");
+        assert_eq!(got_color, rgb_to_color(RowTone::Warn.rgb()));
+        assert_eq!(got_details.as_str(), "DETAIL CHECK");
+
+        let p0 = AnomalyPresentation {
+            label: "LOW BATTERY".to_string(),
+            details: "Mouse at 8%".to_string(),
+            status: "WARN".to_string(),
+            accent_rgb: (255, 153, 0),
+            status_rgb: RowTone::Warn.rgb(),
+        };
+        let p1 = AnomalyPresentation {
+            label: "PACNEW DRIFT".to_string(),
+            details: "1 pending .pacnew file".to_string(),
+            status: "UPDATE".to_string(),
+            accent_rgb: (255, 153, 0),
+            status_rgb: RowTone::Update.rgb(),
+        };
+        let empty_model = slint::ModelRc::new(slint::VecModel::<AnomalyRow>::from(Vec::new()));
+        assert!(anomalies_model_matches(&empty_model, &[]));
+        assert!(!anomalies_model_matches(
+            &empty_model,
+            std::slice::from_ref(&p0)
+        ));
+
+        let two_rows = slint::ModelRc::new(slint::VecModel::from(vec![
+            AnomalyRow {
+                label: p0.label.as_str().into(),
+                value: p0.details.as_str().into(),
+                status: p0.status.as_str().into(),
+                accent_color: rgb_to_color(p0.accent_rgb),
+                status_color: rgb_to_color(p0.status_rgb),
+            },
+            AnomalyRow {
+                label: p1.label.as_str().into(),
+                value: p1.details.as_str().into(),
+                status: p1.status.as_str().into(),
+                accent_color: rgb_to_color(p1.accent_rgb),
+                status_color: rgb_to_color(p1.status_rgb),
+            },
+        ]));
+        assert!(anomalies_model_matches(
+            &two_rows,
+            &[p0.clone(), p1.clone()]
+        ));
+        assert!(!anomalies_model_matches(
+            &two_rows,
+            std::slice::from_ref(&p0)
+        ));
+
+        let mut diff_label = p1.clone();
+        diff_label.label = "OTHER".to_string();
+        assert!(!anomalies_model_matches(
+            &two_rows,
+            &[p0.clone(), diff_label]
+        ));
+
+        let mut diff_details = p1.clone();
+        diff_details.details = "2 pending .pacnew files".to_string();
+        assert!(!anomalies_model_matches(
+            &two_rows,
+            &[p0.clone(), diff_details]
+        ));
+
+        let mut diff_status = p1.clone();
+        diff_status.status = "ALERT".to_string();
+        assert!(!anomalies_model_matches(
+            &two_rows,
+            &[p0.clone(), diff_status]
+        ));
+
+        let mut diff_accent = p1.clone();
+        diff_accent.accent_rgb = RowTone::Alert.rgb();
+        assert!(!anomalies_model_matches(
+            &two_rows,
+            &[p0.clone(), diff_accent]
+        ));
+
+        let mut diff_status_rgb = p1.clone();
+        diff_status_rgb.status_rgb = RowTone::Pass.rgb();
+        assert!(!anomalies_model_matches(
+            &two_rows,
+            &[p0.clone(), diff_status_rgb]
+        ));
+
+        let snap_anom = syspilot_core::SystemSnapshot {
+            status: "ACTION_REQUIRED".to_string(),
+            cache_stale: false,
+            actionable_remediations: vec![syspilot_core::ActionableRemediation {
+                check: Some("previous_boot".into()),
+                severity: Some("ERROR".into()),
+                code: Some("SYS_KERNEL_PANIC".into()),
+                summary: Some("Kernel panic in previous boot".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let vm_anom = DashboardViewModel::from_snapshot_inputs(
+            &snap_anom,
+            &syspilot_core::RebootSafetyStatus::default(),
+            &syspilot_core::SentinelStatus::default(),
+            &syspilot_core::GamingReadinessStatus::default(),
+            "NVIDIA GeForce GTX 970",
+            env!("CARGO_PKG_VERSION"),
+        );
+        assert!(!vm_anom.anomalies.is_empty());
+
+        apply_dashboard_view_model(&ui, &vm_anom);
+        let rc_first: std::rc::Rc<dyn slint::Model<Data = AnomalyRow>> =
+            ui.get_anomalies().try_into().expect("anomalies model set");
+
+        apply_dashboard_view_model(&ui, &vm_anom);
+        let rc_second: std::rc::Rc<dyn slint::Model<Data = AnomalyRow>> =
+            ui.get_anomalies().try_into().expect("anomalies model kept");
+        assert!(
+            std::rc::Rc::ptr_eq(&rc_first, &rc_second),
+            "unchanged anomalies must skip ui.set_anomalies"
+        );
+
+        let snap_clean = syspilot_core::SystemSnapshot {
+            status: "ALL_CLEAR".to_string(),
+            cache_stale: false,
+            ..Default::default()
+        };
+        let vm_clean = DashboardViewModel::from_snapshot_inputs(
+            &snap_clean,
+            &syspilot_core::RebootSafetyStatus::default(),
+            &syspilot_core::SentinelStatus::default(),
+            &syspilot_core::GamingReadinessStatus::default(),
+            "NVIDIA GeForce GTX 970",
+            env!("CARGO_PKG_VERSION"),
+        );
+        apply_dashboard_view_model(&ui, &vm_clean);
+        assert_eq!(ui.get_anomalies().row_count(), 0);
+    }
+
+    #[test]
+    fn test_handle_refresh_click_with_local_flag() {
+        init_headless_platform();
+        let ui = AppWindow::new().unwrap();
+        let ui_weak = ui.as_weak();
+        let in_flight = AtomicBool::new(false);
+        let mut sends = 0usize;
+
+        handle_refresh_click_with(&in_flight, &ui_weak, |weak| {
+            assert!(weak.upgrade().is_some());
+            sends += 1;
+            Ok::<(), &'static str>(())
+        });
+        assert!(in_flight.load(Ordering::Acquire));
+        assert!(ui.get_is_refreshing());
+        assert_eq!(ui.get_refresh_label().as_str(), "04  SCANNING...");
+        assert_eq!(sends, 1);
+
+        // Second click while in flight must be ignored
+        handle_refresh_click_with(&in_flight, &ui_weak, |_| {
+            sends += 1;
+            Ok::<(), &'static str>(())
+        });
+        assert_eq!(sends, 1);
+
+        // Closed channel error path must release in_flight, clear is_refreshing, and reset label
+        in_flight.store(false, Ordering::Release);
+        handle_refresh_click_with(&in_flight, &ui_weak, |_| Err("channel closed"));
+        assert!(!ui.get_is_refreshing());
+        assert_eq!(ui.get_refresh_label().as_str(), "04  REFRESH DATA");
+        assert!(
+            !in_flight.load(Ordering::Acquire),
+            "closed-channel error must release the local in_flight flag without touching REFRESH_IN_FLIGHT"
+        );
+    }
+
+    #[test]
+    fn test_register_ui_callbacks_wiring() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        init_headless_platform();
+        let ui = AppWindow::new().unwrap();
+        ui.set_is_lcars_skin(true);
+        ui.set_active_tab(0);
+
+        let saved_skin = Rc::new(Cell::new(None::<bool>));
+        let saved_tab = Rc::new(Cell::new(None::<i32>));
+        let custom_calls = Rc::new(Cell::new(0u32));
+        let gpu_calls = Rc::new(Cell::new(0u32));
+
+        let saved_skin_cb = Rc::clone(&saved_skin);
+        let saved_tab_cb = Rc::clone(&saved_tab);
+        let custom_calls_cb = Rc::clone(&custom_calls);
+        let gpu_calls_cb = Rc::clone(&gpu_calls);
+
+        let (tx, rx) = mpsc::channel();
+        register_ui_callbacks(
+            &ui,
+            &tx,
+            "Copilot Ready".to_string(),
+            syspilot_core::InstallOrigin::GitClone,
+            UiCallbackHooks {
+                save_skin: Box::new(move |val| saved_skin_cb.set(Some(val))),
+                save_last_tab: Box::new(move |tab| saved_tab_cb.set(Some(tab))),
+                run_custom_playbook: Box::new(move |_| {
+                    custom_calls_cb.set(custom_calls_cb.get() + 1);
+                }),
+                run_gpu_triage: Box::new(move |_| {
+                    gpu_calls_cb.set(gpu_calls_cb.get() + 1);
+                }),
+            },
+        );
+
+        TEST_CAN_SPAWN_OVERRIDE.with(|c| c.set(Some(true)));
+        TEST_SHELL_TASK_RECORDER.with(|r| *r.borrow_mut() = Some(Vec::new()));
+
+        let drain_recorded = || -> Vec<(String, String)> {
+            TEST_SHELL_TASK_RECORDER.with(|r| {
+                let mut guard = r.borrow_mut();
+                let list = guard.as_mut().unwrap();
+                std::mem::take(list)
+            })
+        };
+
+        // Navigation callbacks
+        ui.invoke_toggle_skin();
+        assert!(!ui.get_is_lcars_skin());
+        assert_eq!(saved_skin.get(), Some(false));
+        ui.invoke_tab_changed(2);
+        assert_eq!(saved_tab.get(), Some(2));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCmd::RefreshPlaybookTelemetry(_))
+        ));
+
+        // Upgrade callbacks (3 branches + confirm_upgrade_anyway 2 branches)
+        ui.set_mirror_primary_dead(true);
+        ui.set_standalone_updates_count(0);
+        ui.invoke_upgrade_clicked();
+        assert!(ui.get_upgrade_mirror_warning_visible());
+
+        ui.set_mirror_primary_dead(false);
+        ui.set_standalone_updates_count(2);
+        ui.invoke_upgrade_clicked();
+        assert!(ui.get_upgrade_standalone_prompt_visible());
+
+        ui.set_standalone_updates_count(0);
+        ui.invoke_upgrade_clicked();
+        assert_eq!(
+            drain_recorded(),
+            vec![(
+                "--upgrade".to_string(),
+                "SysPilot Guarded Upgrade".to_string()
+            )]
+        );
+
+        ui.set_upgrade_standalone_prompt_visible(false);
+        ui.set_standalone_updates_count(1);
+        ui.invoke_confirm_upgrade_anyway_clicked();
+        assert!(ui.get_upgrade_standalone_prompt_visible());
+
+        ui.set_standalone_updates_count(0);
+        ui.invoke_confirm_upgrade_anyway_clicked();
+        assert_eq!(
+            drain_recorded(),
+            vec![(
+                "--upgrade".to_string(),
+                "SysPilot Guarded Upgrade".to_string()
+            )]
+        );
+
+        // Maintenance & Copilot callbacks
+        ui.invoke_run_orphans_clicked();
+        ui.invoke_run_self_update_clicked();
+        ui.invoke_copilot_terminal_clicked();
+        ui.invoke_copilot_playbook_clicked("faf".into());
+        ui.invoke_copilot_playbook_clicked("proton".into());
+        ui.invoke_copilot_playbook_clicked("pacnew".into());
+        ui.invoke_copilot_playbook_clicked("custom".into());
+        ui.invoke_copilot_playbook_clicked("gpu_triage".into());
+
+        let tasks = drain_recorded();
+        assert!(tasks.iter().any(|(a, _)| a == "--orphans"));
+        assert!(tasks.iter().any(|(a, _)| a == "--self-update"));
+        assert!(tasks.iter().any(|(a, _)| a == "--copilot-shell"));
+        assert!(tasks.iter().any(|(a, _)| a == "--faf-repair"));
+        assert!(tasks.iter().any(|(a, _)| a == "--gaming"));
+        assert!(tasks.iter().any(|(_, t)| t == "SysPilot .pacnew Reviewer"));
+        assert_eq!(custom_calls.get(), 1);
+        assert_eq!(gpu_calls.get(), 1);
+
+        ui.invoke_copy_telemetry_clicked();
+        assert_eq!(
+            ui.get_copilot_status_text().as_str(),
+            "✔ SRE Telemetry copied to clipboard (Markdown)"
+        );
+
+        TEST_SHELL_TASK_RECORDER.with(|r| *r.borrow_mut() = None);
+        TEST_CAN_SPAWN_OVERRIDE.with(|c| c.set(None));
     }
 }

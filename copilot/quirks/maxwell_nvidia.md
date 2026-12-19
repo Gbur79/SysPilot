@@ -19,12 +19,24 @@
 * The open-source `nouveau` driver **lacks dynamic reclocking support** for Maxwell GM204 without signed firmware. As a result, GPUs running on `nouveau` remain locked at low base boot clocks (~135 MHz), providing roughly ~10% nominal 3D performance and failing modern Steam/Proton workloads.
 * In Dracut or Mkinitcpio configs, nouveau should be explicitly blacklisted or omitted when proprietary drivers are deployed.
 
-### C. Display Server Compatibility: X11 vs Wayland:
-* **Recommendation:** **X11 (Xorg)** remains the baseline stable, predictable display server for Maxwell on legacy proprietary drivers.
-* **Wayland on Maxwell (580xx):** Despite recent explicit sync additions, older Maxwell cards running proprietary drivers on Wayland can exhibit intermittent frame drops, DPMS display wakeup failures upon resume from suspend, and fullscreen game pacing jitter.
+### C. Display Server Compatibility: Wayland-Only Plasma & Legacy X11:
+* **KDE Plasma 6.8+ is Wayland-only:** `/usr/share/xsessions/` no longer ships by default; only `/usr/share/wayland-sessions/` exists.
+* **Xorg 26 ABI `28.0` Pitfall (CRITICAL):** `xorg-server >= 26` bumps Video Driver ABI to `28.0`, which the legacy `nvidia-580xx-utils` branch (final Maxwell branch; `590+` dropped Maxwell/Pascal/Volta) rejects, unloading `nvidia_drv.so` with `module requirement mismatch` / `no screens found`. If SDDM remains at its default `DisplayServer=x11`, boot stalls silently at `Reached target Graphical Interface`.
+* **Required SDDM Configuration:** Configure SDDM to run natively on Wayland via `/etc/sddm.conf.d/10-wayland.conf`:
+  ```ini
+  [General]
+  DisplayServer=wayland
+  GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=layer-shell
 
-### D. "Fliplock Jitter" in Xorg Logs:
-* In `/var/log/Xorg.0.log`, harmless messages such as `Failed to request fliplock` may appear. These represent display-pipe synchronization negotiation under KWin and can be safely ignored unless accompanied by hard GPU lockup errors (`NVRM: Xid`).
+  [Wayland]
+  CompositorCommand=kwin_wayland --drm --no-lockscreen --no-global-shortcuts --locale1
+  ```
+  On multi-monitor or DisplayPort MST setups, also sync the greeter display layout (`/var/lib/sddm/.config/kwinoutputconfig.json`).
+* **XWayland vs Xorg:** `xorg-xwayland` runs inside Wayland via EGL/GBM/Vulkan (does **not** load `nvidia_drv.so`) and works cleanly with `nvidia-580xx`. Avoid `Option "IgnoreABI" "true"` as the primary fix on Wayland-only desktops.
+* **Historical Wayland Caveats on Maxwell:** Older Maxwell cards on proprietary drivers can occasionally exhibit DPMS wakeup quirks or pacing jitter in specific fullscreen workloads; verify `nvidia-drm.modeset=1` and explicit sync support.
+
+### D. "Fliplock Jitter" in Xorg Logs (Legacy X11 Sessions Only):
+* On legacy X11/Xorg sessions, harmless messages such as `Failed to request fliplock` may appear in `/var/log/Xorg.0.log`. These represent display-pipe synchronization negotiation under KWin and can be safely ignored unless accompanied by hard GPU lockup errors (`NVRM: Xid`).
 
 ### E. Automated Hardware Detection Helpers & Nouveau Injection:
 * Some automated distribution helper tools may map legacy Maxwell GPUs to Nouveau or attempt to inject open drivers into dracut/initramfs configs.

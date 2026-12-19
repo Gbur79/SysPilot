@@ -84,3 +84,19 @@ If the system boots to a TTY or display server crashes on startup:
    ```bash
    lspci -k | grep -EA3 'VGA|3D'
    ```
+4. **Check for Wayland-only SDDM + Legacy NVIDIA / Xorg ABI mismatch** (especially if boot hangs silently at `Reached target Graphical Interface` after an `xorg-server >= 26` upgrade):
+   ```bash
+   grep -Ei 'module requirement mismatch|no screens found' /var/log/Xorg.0.log 2>/dev/null
+   ls -la /usr/share/wayland-sessions /usr/share/xsessions 2>&1
+   grep -rn 'DisplayServer' /usr/lib/sddm/sddm.conf.d/ /etc/sddm.conf /etc/sddm.conf.d/ 2>/dev/null
+   ```
+   - On Wayland-only desktops (e.g., KDE Plasma 6.8+ with no `/usr/share/xsessions/*.desktop`), configure SDDM to use Wayland in `/etc/sddm.conf.d/10-wayland.conf` (and verify `/etc/sddm.conf` does not set `DisplayServer=x11`, since `/etc/sddm.conf` takes precedence over `/etc/sddm.conf.d/*.conf` per `sddm.conf(5)`):
+     ```ini
+     [General]
+     DisplayServer=wayland
+     GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=layer-shell
+
+     [Wayland]
+     CompositorCommand=kwin_wayland --drm --no-lockscreen --no-global-shortcuts --locale1
+     ```
+   - Legacy `nvidia-*xx-utils` rejects Xorg 26 Video Driver ABI `28.0`, whereas `xorg-xwayland` does not load `nvidia_drv.so` and works cleanly inside Wayland. Avoid `Option "IgnoreABI" "true"` as the primary fix on Wayland-only desktops.

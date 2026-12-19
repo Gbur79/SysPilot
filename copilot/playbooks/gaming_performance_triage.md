@@ -132,7 +132,9 @@ Oficjalny Proton ze względu na prawa licencyjne i patenty multimedialne (kodeki
 
 ---
 
-## 7. Faza 6: Szarpanie Obrazu przy Stałych 60 FPS (Beat-Frequency Jitter & Fliplock Contention w KDE Plasma X11)
+## 7. Faza 6: Szarpanie Obrazu przy Stałych 60 FPS (Legacy X11 Only: Beat-Frequency Jitter & Fliplock Contention)
+
+> **Uwaga (KDE Plasma 6.8+ Wayland-only):** Poniższa sekcja dotyczy wyłącznie starszych sesji X11/Xorg. Nowoczesne sesje KDE Plasma 6.8+ działają natywnie na Waylandzie (`kwin_wayland` + `xorg-xwayland` przez EGL/GBM/Vulkan), nie ładują `nvidia_drv.so` i nie używają `ForceCompositionPipeline=On` z `/etc/X11/xorg.conf`. Dla legacy NVIDIA + Xorg 26 (ABI `28.0`) upewnij się, że SDDM ma ustawione `DisplayServer=wayland` w `/etc/sddm.conf.d/10-wayland.conf`.
 
 ### Symptom:
 Licznik FPS w grze (np. RVGL, SuperTuxKart, emulatory, gry natywne OpenGL/SDL2) pokazuje stabilne, zablokowane 59–60 FPS, ale w trakcie ruchu kamery/pojazdu obraz wyraźnie szarpie, mikro-przycina i traci płynność.

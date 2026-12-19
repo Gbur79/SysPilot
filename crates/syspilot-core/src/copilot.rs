@@ -793,7 +793,7 @@ fn is_gpu_kernel_pkg(name: &str) -> bool {
     })
 }
 
-fn parse_alpm_desc_name_version(content: &str) -> Option<(String, String)> {
+pub(crate) fn parse_alpm_desc_name_version(content: &str) -> Option<(String, String)> {
     let mut name: Option<String> = None;
     let mut version: Option<String> = None;
     let mut lines = content.lines();

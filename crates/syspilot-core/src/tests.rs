@@ -8701,3 +8701,517 @@ fn test_peripheral_low_battery_anomalies_and_attention() {
     assert_eq!(snap.effective_status(), "FLIGHT_READY");
     assert!(build_dashboard_anomalies(&snap).is_empty());
 }
+
+#[test]
+fn test_is_core_package_display_stack_and_near_misses() {
+    use crate::updater::is_core_package;
+
+    for pkg in [
+        "xorg-server",
+        "xorg-server-common",
+        "xorg-xwayland",
+        "xf86-input-libinput",
+        "sddm",
+        "gdm",
+        "lightdm",
+        "greetd",
+        "kwin",
+        "wayland",
+        "Xorg-Server",
+        "SDDM",
+        "linux-zen",
+        "systemd",
+        "nvidia-470xx-dkms",
+        "grub",
+        "mkinitcpio",
+        "dracut",
+        "booster",
+        "glibc",
+        "cryptsetup",
+        "mesa",
+        "pipewire",
+        "wireplumber",
+    ] {
+        assert!(is_core_package(pkg), "expected core package: {pkg}");
+    }
+
+    for pkg in [
+        "xorg-fonts-misc",
+        "wayland-protocols",
+        "sddm-kcm",
+        "kwin-effects-better-blur",
+        "gdm-settings",
+        "htop",
+        "firefox",
+        "",
+    ] {
+        assert!(!is_core_package(pkg), "expected non-core package: {pkg}");
+    }
+}
+
+fn write_alpm_pkg(rig: &crate::mock_rig::MockRig, dir: &str, name: &str, version: &str) {
+    rig.write(
+        &format!("/var/lib/pacman/local/{dir}/desc"),
+        format!("%NAME%\n{name}\n\n%VERSION%\n{version}\n"),
+    );
+}
+
+fn base_sddm_wayland_rig(is_nvidia: bool) -> crate::mock_rig::MockRig {
+    let rig = if is_nvidia {
+        crate::mock_rig::MockRig::endeavouros_nvidia_dkms()
+    } else {
+        crate::mock_rig::MockRig::arch_amd_radeon()
+    };
+    rig.symlink(
+        "/usr/lib/systemd/system/sddm.service",
+        "/etc/systemd/system/display-manager.service",
+    );
+    rig.write(
+        "/usr/share/wayland-sessions/plasma.desktop",
+        "[Desktop Entry]\nName=Plasma\n",
+    );
+    rig
+}
+
+#[test]
+fn test_sddm_wayland_safety_archetypes_and_precedence() {
+    use crate::reboot_safety::check_reboot_safety_at;
+
+    crate::exec::reset_spawn_count();
+
+    // 1. Wayland-only + default.conf DisplayServer=x11, no legacy nvidia / xorg>=26 / log -> issue only
+    {
+        let rig = base_sddm_wayland_rig(false);
+        rig.write(
+            "/usr/lib/sddm/sddm.conf.d/default.conf",
+            "[General]\nDisplayServer=x11\n",
+        );
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.black_screen_risk);
+        assert_eq!(safety.issues.len(), 1);
+        assert!(safety.issues[0].contains("DisplayServer=x11"));
+        assert!(safety.issues[0].contains("10-wayland.conf"));
+    }
+
+    // 2. Wayland-only + unset DisplayServer + legacy nvidia-470xx-utils + xorg-server 26 -> black_screen_risk
+    {
+        let rig = base_sddm_wayland_rig(true);
+        write_alpm_pkg(
+            &rig,
+            "nvidia-470xx-utils-470.256.02-1",
+            "nvidia-470xx-utils",
+            "470.256.02-1",
+        );
+        write_alpm_pkg(&rig, "xorg-server-26.1.0-4", "xorg-server", "26.1.0-4");
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(safety.black_screen_risk);
+        assert_eq!(safety.issues.len(), 1);
+        assert!(safety.issues[0].contains("DisplayServer=unset"));
+        assert!(safety.issues[0].contains("xorg-server 26"));
+        assert!(!safety.issues[0].contains("Xorg.0.log"));
+    }
+
+    // 3. Wayland-only + 10-wayland.conf overrides default.conf x11 -> safe even with legacy nvidia + stale Xorg.0.log
+    {
+        let rig = base_sddm_wayland_rig(true);
+        rig.write(
+            "/usr/lib/sddm/sddm.conf.d/default.conf",
+            "[General]\nDisplayServer=x11\n",
+        );
+        rig.write(
+            "/etc/sddm.conf.d/10-wayland.conf",
+            "[General]\nDisplayServer=wayland\n",
+        );
+        write_alpm_pkg(
+            &rig,
+            "nvidia-470xx-utils-470.256.02-1",
+            "nvidia-470xx-utils",
+            "470.256.02-1",
+        );
+        write_alpm_pkg(&rig, "xorg-server-26.1.0-4", "xorg-server", "26.1.0-4");
+        rig.write(
+            "/var/log/Xorg.0.log",
+            "module requirement mismatch, 0\nno screens found\n",
+        );
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.black_screen_risk);
+        assert!(safety.issues.is_empty());
+    }
+
+    // 4. DisplayServer=x11-user + both xorg_abi_risk and Xorg.0.log mismatch
+    {
+        let rig = base_sddm_wayland_rig(true);
+        rig.write(
+            "/etc/sddm.conf.d/10-x11-user.conf",
+            "[General]\nDisplayServer=x11-user\n",
+        );
+        write_alpm_pkg(
+            &rig,
+            "nvidia-390xx-utils-390.157-1",
+            "nvidia-390xx-utils",
+            "390.157-1",
+        );
+        write_alpm_pkg(&rig, "xorg-server-26.0.0-1", "xorg-server", "26.0.0-1");
+        rig.write(
+            "/var/log/Xorg.0.log",
+            "[   10.000] (EE) Module Requirement Mismatch\n[   10.001] (EE) No Screens Found(EE)\n",
+        );
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(safety.black_screen_risk);
+        assert_eq!(safety.issues.len(), 1);
+        assert!(safety.issues[0].contains("DisplayServer=x11-user"));
+        assert!(safety.issues[0].contains("xorg-server 26"));
+        assert!(safety.issues[0].contains("Xorg.0.log"));
+    }
+
+    // 5. xsessions/*.desktop present -> no issue and no black_screen_risk
+    {
+        let rig = base_sddm_wayland_rig(true);
+        rig.write(
+            "/usr/share/xsessions/plasma-x11.desktop",
+            "[Desktop Entry]\nName=Plasma X11\n",
+        );
+        rig.write(
+            "/usr/lib/sddm/sddm.conf.d/default.conf",
+            "[General]\nDisplayServer=x11\n",
+        );
+        write_alpm_pkg(
+            &rig,
+            "nvidia-470xx-utils-470.256.02-1",
+            "nvidia-470xx-utils",
+            "470.256.02-1",
+        );
+        write_alpm_pkg(&rig, "xorg-server-26.1.0-4", "xorg-server", "26.1.0-4");
+        rig.write(
+            "/var/log/Xorg.0.log",
+            "module requirement mismatch\nno screens found\n",
+        );
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.black_screen_risk);
+        assert!(safety.issues.is_empty());
+    }
+
+    // 6. Near-miss non-.desktop files in xsessions and wayland-sessions
+    {
+        let rig = base_sddm_wayland_rig(false);
+        rig.write("/usr/share/xsessions/README.txt", "not a session\n");
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.black_screen_risk);
+        assert_eq!(safety.issues.len(), 1);
+    }
+    {
+        let rig = crate::mock_rig::MockRig::arch_amd_radeon();
+        rig.symlink(
+            "/usr/lib/systemd/system/sddm.service",
+            "/etc/systemd/system/display-manager.service",
+        );
+        rig.write("/usr/share/wayland-sessions/README.txt", "not a session\n");
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.black_screen_risk);
+        assert!(safety.issues.is_empty());
+    }
+
+    // 7. sddm absent / display-manager points to gdm.service
+    {
+        let rig = crate::mock_rig::MockRig::arch_amd_radeon();
+        rig.symlink(
+            "/usr/lib/systemd/system/gdm.service",
+            "/etc/systemd/system/display-manager.service",
+        );
+        rig.write(
+            "/usr/share/wayland-sessions/gnome.desktop",
+            "[Desktop Entry]\nName=GNOME\n",
+        );
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.black_screen_risk);
+        assert!(safety.issues.is_empty());
+    }
+
+    // 8. Precedence: /usr/lib -> /etc/sddm.conf.d/*.conf -> /etc/sddm.conf + section/format guards
+    {
+        // /usr/lib sorted: 00-a wayland < 99-z x11 -> x11
+        let rig = base_sddm_wayland_rig(false);
+        rig.write(
+            "/usr/lib/sddm/sddm.conf.d/00-a.conf",
+            "[General]\nDisplayServer=wayland\n",
+        );
+        rig.write(
+            "/usr/lib/sddm/sddm.conf.d/99-z.conf",
+            "[General]\nDisplayServer=x11\n",
+        );
+        assert_eq!(check_reboot_safety_at(rig.root()).issues.len(), 1);
+
+        // /etc/sddm.conf.d overrides /usr/lib/sddm/sddm.conf.d
+        rig.write(
+            "/etc/sddm.conf.d/10-wayland.conf",
+            "[General]\nDisplayServer=wayland\n",
+        );
+        assert!(check_reboot_safety_at(rig.root()).issues.is_empty());
+
+        // Non-.conf backup file ignored
+        rig.write(
+            "/etc/sddm.conf.d/99-backup.conf.orig",
+            "[General]\nDisplayServer=x11\n",
+        );
+        assert!(check_reboot_safety_at(rig.root()).issues.is_empty());
+
+        // Wrong section and malformed headers ignored
+        rig.write(
+            "/etc/sddm.conf.d/20-theme.conf",
+            "[Theme]\nDisplayServer=x11\n",
+        );
+        rig.write(
+            "/etc/sddm.conf.d/21-malformed.conf",
+            "[General\nDisplayServer=x11\nGeneral]\nDisplayServer=x11\n",
+        );
+        assert!(check_reboot_safety_at(rig.root()).issues.is_empty());
+
+        // Malformed header inside [General] must NOT terminate the [General] section
+        rig.write(
+            "/etc/sddm.conf.d/21b-malformed-in-general.conf",
+            "[General]\n[Theme\nDisplayServer=x11\n",
+        );
+        assert_eq!(check_reboot_safety_at(rig.root()).issues.len(), 1);
+        rig.write(
+            "/etc/sddm.conf.d/21b-malformed-in-general.conf",
+            "[General]\nDisplayServer=wayland\n",
+        );
+        assert!(check_reboot_safety_at(rig.root()).issues.is_empty());
+
+        // Oversized .conf (> 65_536 B) rejected
+        rig.write(
+            "/etc/sddm.conf.d/22-huge.conf",
+            format!("[General]\nDisplayServer=x11\n# {}\n", "a".repeat(65_536)),
+        );
+        assert!(check_reboot_safety_at(rig.root()).issues.is_empty());
+
+        // Multi-assignment in same file: last wins
+        rig.write(
+            "/etc/sddm.conf.d/25-multi.conf",
+            "[General]\nDisplayServer=x11\nDisplayServer=wayland\n",
+        );
+        assert!(check_reboot_safety_at(rig.root()).issues.is_empty());
+
+        // Explicit empty DisplayServer= resets to unset
+        rig.write(
+            "/etc/sddm.conf.d/30-clear.conf",
+            "[General]\nDisplayServer=\n",
+        );
+        let cleared = check_reboot_safety_at(rig.root());
+        assert_eq!(cleared.issues.len(), 1);
+        assert!(cleared.issues[0].contains("DisplayServer=unset"));
+
+        // Higher lexicographic .conf overrides lower
+        rig.write(
+            "/etc/sddm.conf.d/40-wayland.conf",
+            "[General]\nDisplayServer=wayland\n",
+        );
+        assert!(check_reboot_safety_at(rig.root()).issues.is_empty());
+        rig.write(
+            "/etc/sddm.conf.d/90-x11.conf",
+            "[General]\nDisplayServer=x11\n",
+        );
+        assert_eq!(check_reboot_safety_at(rig.root()).issues.len(), 1);
+
+        // /etc/sddm.conf without DisplayServer does not clobber /etc/sddm.conf.d
+        rig.write("/etc/sddm.conf", "[Theme]\nCurrent=breeze\n");
+        assert_eq!(check_reboot_safety_at(rig.root()).issues.len(), 1);
+
+        // /etc/sddm.conf has highest precedence per sddm.conf(5) (overrides /etc/sddm.conf.d)
+        rig.write("/etc/sddm.conf", "[General]\nDisplayServer=wayland\n");
+        assert!(check_reboot_safety_at(rig.root()).issues.is_empty());
+
+        rig.write(
+            "/etc/sddm.conf.d/95-wayland.conf",
+            "[General]\nDisplayServer=wayland\n",
+        );
+        rig.write("/etc/sddm.conf", "[General]\nDisplayServer=x11\n");
+        assert_eq!(check_reboot_safety_at(rig.root()).issues.len(), 1);
+    }
+
+    assert_eq!(crate::exec::spawn_count(), 0);
+}
+
+#[test]
+fn test_sddm_xorg_version_boundary_near_misses_and_log_matching() {
+    use crate::reboot_safety::check_reboot_safety_at;
+
+    // 1. xorg-server 25.9.9-1 (< 26) with legacy nvidia -> issue only, NOT black_screen_risk
+    {
+        let rig = base_sddm_wayland_rig(true);
+        write_alpm_pkg(
+            &rig,
+            "nvidia-470xx-utils-470.256.02-1",
+            "nvidia-470xx-utils",
+            "470.256.02-1",
+        );
+        write_alpm_pkg(&rig, "xorg-server-25.9.9-1", "xorg-server", "25.9.9-1");
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.black_screen_risk);
+        assert_eq!(safety.issues.len(), 1);
+    }
+
+    // 2. xorg-server with epoch 1:26.0.0-1 and multiple entries (25 + 26) -> max wins -> black_screen_risk
+    {
+        let rig = base_sddm_wayland_rig(true);
+        write_alpm_pkg(
+            &rig,
+            "nvidia-470xx-utils-470.256.02-1",
+            "nvidia-470xx-utils",
+            "470.256.02-1",
+        );
+        write_alpm_pkg(&rig, "xorg-server-25.0-1", "xorg-server", "25.0-1");
+        write_alpm_pkg(&rig, "xorg-server-26.0-1", "xorg-server", "1:26.0.0-1");
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(safety.black_screen_risk);
+    }
+
+    // 3. Near-miss package names (non-legacy nvidia, xorg-server-common, oversized desc, invalid ver)
+    {
+        let rig = base_sddm_wayland_rig(false);
+        write_alpm_pkg(&rig, "nvidia-utils-590.10-1", "nvidia-utils", "590.10-1");
+        write_alpm_pkg(&rig, "nvidia-xx-utils-1.0-1", "nvidia-xx-utils", "1.0-1");
+        write_alpm_pkg(
+            &rig,
+            "nvidia-abcxx-utils-1.0-1",
+            "nvidia-abcxx-utils",
+            "1.0-1",
+        );
+        write_alpm_pkg(
+            &rig,
+            "nvidia-470xx-utils-debug-1.0-1",
+            "nvidia-470xx-utils-debug",
+            "1.0-1",
+        );
+        write_alpm_pkg(
+            &rig,
+            "lib32-nvidia-470xx-utils-470.256.02-1",
+            "lib32-nvidia-470xx-utils",
+            "470.256.02-1",
+        );
+        write_alpm_pkg(
+            &rig,
+            "xorg-server-common-26.1.0-4",
+            "xorg-server-common",
+            "26.1.0-4",
+        );
+        write_alpm_pkg(&rig, "xorg-server-26.1.0-4", "xorg-server", "26.1.0-4");
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.black_screen_risk);
+        assert_eq!(safety.issues.len(), 1);
+    }
+
+    // 4. Legacy nvidia + xorg-server with invalid version / missing %VERSION% / oversized desc -> NOT black_screen_risk
+    {
+        let rig = base_sddm_wayland_rig(true);
+        write_alpm_pkg(
+            &rig,
+            "nvidia-470xx-utils-470.256.02-1",
+            "nvidia-470xx-utils",
+            "470.256.02-1",
+        );
+        write_alpm_pkg(&rig, "xorg-server-invalid-1", "xorg-server", "abc.def-1");
+        rig.write(
+            "/var/lib/pacman/local/xorg-server-noversion-1/desc",
+            "%NAME%\nxorg-server\n",
+        );
+        rig.write(
+            "/var/lib/pacman/local/xorg-server-26.1.0-4/desc",
+            format!(
+                "%NAME%\nxorg-server\n\n%VERSION%\n26.1.0-4\n{}",
+                " ".repeat(65_536)
+            ),
+        );
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.black_screen_risk);
+        assert_eq!(safety.issues.len(), 1);
+    }
+
+    // 4b. Missing /var/lib/pacman/local directory -> issue only, NOT black_screen_risk
+    {
+        let rig = base_sddm_wayland_rig(false);
+        std::fs::remove_dir_all(rig.sub("/var/lib/pacman/local")).unwrap();
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.black_screen_risk);
+        assert_eq!(safety.issues.len(), 1);
+    }
+
+    // 5. Xorg.0.log matching: single marker / clean / symlink vs both markers
+    {
+        let rig = base_sddm_wayland_rig(false);
+        rig.write("/var/log/Xorg.0.log", "module requirement mismatch, 0\n");
+        assert!(!check_reboot_safety_at(rig.root()).black_screen_risk);
+
+        rig.write("/var/log/Xorg.0.log", "no screens found\n");
+        assert!(!check_reboot_safety_at(rig.root()).black_screen_risk);
+
+        rig.write("/var/log/Xorg.0.log", "clean Xorg startup\n");
+        assert!(!check_reboot_safety_at(rig.root()).black_screen_risk);
+
+        // Both markers -> black_screen_risk (log_mismatch alone, without legacy nvidia)
+        rig.write(
+            "/var/log/Xorg.0.log",
+            "module requirement mismatch\nno screens found\n",
+        );
+        let matched = check_reboot_safety_at(rig.root());
+        assert!(matched.black_screen_risk);
+        assert!(matched.issues[0].contains("Xorg.0.log"));
+        assert!(!matched.issues[0].contains("legacy nvidia"));
+
+        // Symlinked Xorg.0.log rejected by open_regular_nofollow
+        rig.write(
+            "/tmp_target_xorg.log",
+            "module requirement mismatch\nno screens found\n",
+        );
+        std::fs::remove_file(rig.sub("/var/log/Xorg.0.log")).unwrap();
+        rig.symlink("/tmp_target_xorg.log", "/var/log/Xorg.0.log");
+        assert!(!check_reboot_safety_at(rig.root()).black_screen_risk);
+    }
+}
+
+#[test]
+fn test_reboot_safety_black_screen_risk_single_triggers() {
+    use crate::mock_rig::MockRig;
+    use crate::reboot_safety::check_reboot_safety_at;
+
+    // 1. modules_dep_missing alone
+    {
+        let rig = MockRig::empty();
+        rig.write("/proc/sys/kernel/osrelease", "7.2.14-custom\n");
+        rig.write("/usr/lib/modules/7.2.14-custom/vmlinuz", b"mock");
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(safety.modules_dep_missing);
+        assert!(safety.missing_gpu_modules.is_empty());
+        assert!(!safety.initramfs_empty);
+        assert!(safety.black_screen_risk);
+    }
+
+    // 2. missing_gpu_modules alone
+    {
+        let rig = MockRig::empty();
+        rig.write("/proc/sys/kernel/osrelease", "7.2.14-custom\n");
+        rig.write("/sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n");
+        std::fs::create_dir_all(rig.sub("/sys/bus/pci/drivers/nvidia")).unwrap();
+        rig.symlink(
+            "/sys/bus/pci/drivers/nvidia",
+            "/sys/bus/pci/devices/0000:01:00.0/driver",
+        );
+        rig.write("/usr/lib/modules/7.2.14-custom/modules.dep", "");
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.modules_dep_missing);
+        assert!(!safety.missing_gpu_modules.is_empty());
+        assert!(!safety.initramfs_empty);
+        assert!(safety.black_screen_risk);
+    }
+
+    // 3. initramfs_empty alone
+    {
+        let rig = MockRig::endeavouros_nvidia_dkms();
+        rig.write("/boot/initramfs-empty.img", b"");
+        let safety = check_reboot_safety_at(rig.root());
+        assert!(!safety.modules_dep_missing);
+        assert!(safety.missing_gpu_modules.is_empty());
+        assert!(safety.initramfs_empty);
+        assert!(safety.black_screen_risk);
+    }
+}

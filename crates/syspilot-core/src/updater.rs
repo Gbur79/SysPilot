@@ -84,6 +84,16 @@ pub fn is_core_package(name: &str) -> bool {
                 | "mesa"
                 | "pipewire"
                 | "wireplumber"
+                | "xorg-server"
+                | "xorg-server-common"
+                | "xorg-xwayland"
+                | "xf86-input-libinput"
+                | "sddm"
+                | "gdm"
+                | "lightdm"
+                | "greetd"
+                | "kwin"
+                | "wayland"
         )
 }
 

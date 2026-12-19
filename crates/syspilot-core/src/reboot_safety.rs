@@ -2,7 +2,12 @@ use crate::sys_root::sub_path;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+const MAX_SDDM_CONF_BYTES: usize = 65_536;
+const MAX_ALPM_DESC_BYTES: usize = 65_536;
+const MAX_XORG_LOG_BYTES: u64 = 1_048_576;
+const XORG_ABI_BREAK_MAJOR: u32 = 26;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PcieLinkStatus {
@@ -164,8 +169,15 @@ pub fn check_reboot_safety_at(root: &Path) -> RebootSafetyStatus {
         }
     }
 
-    let black_screen_risk =
-        modules_dep_missing || !missing_gpu_modules.is_empty() || initramfs_empty;
+    let sddm_safety = check_sddm_wayland_safety_at(root);
+    if let Some(issue) = sddm_safety.issue {
+        issues.push(issue);
+    }
+
+    let black_screen_risk = modules_dep_missing
+        || !missing_gpu_modules.is_empty()
+        || initramfs_empty
+        || sddm_safety.black_screen_risk;
     let pcie_links = audit_gpu_pcie_links_at(root);
     let pcie_degraded = pcie_links.iter().any(|l| l.degraded);
     let bios_info = read_dmi_bios_info_at(root);
@@ -435,4 +447,213 @@ fn has_valid_module_file(dir: &Path, driver: &str, depth: usize, max_depth: usiz
         }
     }
     false
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SddmWaylandSafety {
+    issue: Option<String>,
+    black_screen_risk: bool,
+}
+
+fn is_sddm_display_manager_at(root: &Path) -> bool {
+    fs::read_link(sub_path(
+        root,
+        "/etc/systemd/system/display-manager.service",
+    ))
+    .ok()
+    .and_then(|target| target.file_name().map(|n| n == "sddm.service"))
+    .unwrap_or(false)
+}
+
+fn dir_has_desktop_entry(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.ends_with(".desktop"))
+    })
+}
+
+fn parse_sddm_display_server(content: &str) -> Option<Option<String>> {
+    let mut in_general = false;
+    let mut found: Option<Option<String>> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_general = trimmed.eq_ignore_ascii_case("[General]");
+            continue;
+        }
+        if !in_general {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("DisplayServer") {
+                let cleaned = val.trim();
+                found = Some((!cleaned.is_empty()).then(|| cleaned.to_ascii_lowercase()));
+            }
+        }
+    }
+    found
+}
+
+fn sorted_conf_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".conf")))
+        .map(|e| e.path())
+        .collect();
+    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    paths
+}
+
+fn apply_sddm_conf_file(path: &Path, effective: &mut Option<String>) {
+    if let Ok((bytes, _)) = crate::release::read_bounded_regular_file(path, MAX_SDDM_CONF_BYTES) {
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(val) = parse_sddm_display_server(&text) {
+            *effective = val;
+        }
+    }
+}
+
+fn effective_sddm_display_server_at(root: &Path) -> Option<String> {
+    let mut effective: Option<String> = None;
+    for path in sorted_conf_files(&sub_path(root, "/usr/lib/sddm/sddm.conf.d")) {
+        apply_sddm_conf_file(&path, &mut effective);
+    }
+    for path in sorted_conf_files(&sub_path(root, "/etc/sddm.conf.d")) {
+        apply_sddm_conf_file(&path, &mut effective);
+    }
+    apply_sddm_conf_file(&sub_path(root, "/etc/sddm.conf"), &mut effective);
+    effective
+}
+
+fn is_legacy_nvidia_utils_pkg(name: &str) -> bool {
+    name.strip_prefix("nvidia-")
+        .and_then(|rest| rest.strip_suffix("xx-utils"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn parse_pkg_major_version(ver: &str) -> Option<u32> {
+    let without_epoch = ver
+        .split_once(':')
+        .map(|(_, rest)| rest)
+        .unwrap_or(ver)
+        .trim();
+    without_epoch.split(['.', '-']).next()?.parse::<u32>().ok()
+}
+
+fn scan_xorg_legacy_nvidia_at(root: &Path) -> (bool, Option<u32>) {
+    let db_dir = sub_path(root, "/var/lib/pacman/local");
+    let Ok(entries) = fs::read_dir(db_dir) else {
+        return (false, None);
+    };
+    let mut has_legacy_nvidia_utils = false;
+    let mut xorg_server_major: Option<u32> = None;
+
+    for entry in entries.flatten() {
+        let dir_name = entry.file_name();
+        let Some(dir_str) = dir_name.to_str() else {
+            continue;
+        };
+        let is_candidate = dir_str.starts_with("xorg-server-") || dir_str.starts_with("nvidia-");
+        if !is_candidate {
+            continue;
+        }
+        let desc_path = entry.path().join("desc");
+        let Ok((bytes, _)) =
+            crate::release::read_bounded_regular_file(&desc_path, MAX_ALPM_DESC_BYTES)
+        else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let Some((name, ver)) = crate::copilot::parse_alpm_desc_name_version(&text) else {
+            continue;
+        };
+        if name == "xorg-server" {
+            xorg_server_major = xorg_server_major.max(parse_pkg_major_version(&ver));
+        } else if is_legacy_nvidia_utils_pkg(&name) {
+            has_legacy_nvidia_utils = true;
+        }
+    }
+
+    (has_legacy_nvidia_utils, xorg_server_major)
+}
+
+fn xorg_log_has_abi_mismatch(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    lower.contains("module requirement mismatch") && lower.contains("no screens found")
+}
+
+fn read_xorg_log_abi_mismatch_at(root: &Path) -> bool {
+    let log_path = sub_path(root, "/var/log/Xorg.0.log");
+    let Some(file) = crate::release::open_regular_nofollow(&log_path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_XORG_LOG_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return false;
+    }
+    xorg_log_has_abi_mismatch(&String::from_utf8_lossy(&bytes))
+}
+
+fn check_sddm_wayland_safety_at(root: &Path) -> SddmWaylandSafety {
+    if !is_sddm_display_manager_at(root) {
+        return SddmWaylandSafety::default();
+    }
+    if !dir_has_desktop_entry(&sub_path(root, "/usr/share/wayland-sessions")) {
+        return SddmWaylandSafety::default();
+    }
+    if dir_has_desktop_entry(&sub_path(root, "/usr/share/xsessions")) {
+        return SddmWaylandSafety::default();
+    }
+    let effective = effective_sddm_display_server_at(root);
+    let is_x11_or_unset = effective
+        .as_deref()
+        .is_none_or(|v| v == "x11" || v == "x11-user");
+    if !is_x11_or_unset {
+        return SddmWaylandSafety::default();
+    }
+
+    let (has_legacy_nvidia, xorg_major) = scan_xorg_legacy_nvidia_at(root);
+    let xorg_abi_risk =
+        has_legacy_nvidia && xorg_major.is_some_and(|major| major >= XORG_ABI_BREAK_MAJOR);
+    let log_mismatch = read_xorg_log_abi_mismatch_at(root);
+    let black_screen_risk = xorg_abi_risk || log_mismatch;
+    let display_label = effective.as_deref().unwrap_or("unset");
+
+    let issue = if black_screen_risk {
+        let mut reasons = Vec::new();
+        if xorg_abi_risk {
+            reasons.push(format!(
+                "legacy nvidia-*xx-utils with xorg-server {}",
+                xorg_major.unwrap_or(XORG_ABI_BREAK_MAJOR)
+            ));
+        }
+        if log_mismatch {
+            reasons.push("Xorg.0.log shows module requirement mismatch + no screens found".into());
+        }
+        format!(
+            "SDDM DisplayServer={display_label} on Wayland-only desktop ({}); set DisplayServer=wayland in /etc/sddm.conf.d/10-wayland.conf",
+            reasons.join("; ")
+        )
+    } else {
+        format!(
+            "SDDM DisplayServer={display_label} on Wayland-only session (no /usr/share/xsessions/*.desktop); consider DisplayServer=wayland in /etc/sddm.conf.d/10-wayland.conf"
+        )
+    };
+
+    SddmWaylandSafety {
+        issue: Some(issue),
+        black_screen_risk,
+    }
 }

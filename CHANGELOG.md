@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.23] - 2026-12-19
+
+### Added
+- **Xorg 26 ABI / SDDM Wayland-Only Pre-Reboot Safety Probe (`syspilot-core`, `copilot/`):** Added `check_reboot_safety_at()` checks and Copilot playbook/quirk guidance detecting SDDM `DisplayServer=x11` (or default/unset) on Wayland-only systems facing legacy NVIDIA Xorg Video Driver ABI mismatches, using full `sddm.conf(5)` precedence (`/usr/lib/sddm/sddm.conf.d/*.conf` -> `/etc/sddm.conf.d/*.conf` -> `/etc/sddm.conf`).
+
+### Changed & Performance
+- **GUI Telemetry Offload & Modularization (`syspilot-gui`):** Offloaded Tab 2 telemetry onto background workers with channel-based updates, extracted callback wiring, `apply_row`, `Cow` labels, and `RowTone::rgb`, and trimmed `tokio` features to `rt` and `time`.
+- **ALPM DB Prefilter & Reusable AI Telemetry Builder (`syspilot-core`):** Prefiltered local ALPM database scans and consolidated reusable AI telemetry snapshot generation.
+- **Tray Tooltip Formatting (`syspilot-tray`):** Formatted tooltip output using `write!` with a bulleted peripherals list.
+
+### Tooling & CI
+- **Faster & Safer Rust Verification (`dev-tools/`):** Sped up `syspilot-core` unit tests, added `--cov-diff`, `--mutants-only`, `cargo test` timeouts, `-p`/`--pkg` scoping, workspace-stamped target cleanup, cross-root `SYSPILOT_PROJECT_ROOT` fail-closed guards, isolated `CARGO_TARGET_DIR` in `test-cli.sh`, `shellcheck -S warning` alignment, and the `udev` `60->65` migration notice in `build-and-install.sh`.
+
 ## [2.1.22] - 2026-12-17
 
 ### Added & Fixed / Wired Razer USB Mode, `razermouse` Sysfs & Mixed-Mode Deduplication (`BP-NEON-20261217-SYSPILOT-WIRED-RAZER-IMPL`)

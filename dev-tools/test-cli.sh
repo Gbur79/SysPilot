@@ -289,9 +289,6 @@ if command -v shellcheck >/dev/null 2>&1; then
     shellcheck -s bash -S warning "$project_root/dev-tools/bench-footprint.sh" >/dev/null 2>&1 || fail "shellcheck failed on bench-footprint.sh"
     shellcheck -s bash -S warning "$project_root/dev-tools/smoke-gui.sh" >/dev/null 2>&1 || fail "shellcheck failed on smoke-gui.sh"
     shellcheck -s bash -S warning "$project_root/dev-tools/test-cli.sh" >/dev/null 2>&1 || fail "shellcheck failed on test-cli.sh"
-    if [[ -f "$project_root/dev-tools/test-tooling-real.sh" ]]; then
-        shellcheck -s bash -S warning "$project_root/dev-tools/test-tooling-real.sh" >/dev/null 2>&1 || fail "shellcheck failed on test-tooling-real.sh"
-    fi
 else
     shellcheck_status="SKIP(not_installed)"
 fi

@@ -5,7 +5,8 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-project_root="${SYSPILOT_PROJECT_ROOT:-$(cd -- "$script_dir/.." && pwd -P)}"
+script_repo_root=$(cd -- "$script_dir/.." && pwd -P)
+project_root="${SYSPILOT_PROJECT_ROOT:-$script_repo_root}"
 
 if [[ -f "$project_root/Cargo.toml" ]]; then
     target_dir="$project_root"
@@ -141,6 +142,11 @@ if [[ "$mutants_only" != "0" && "$mutants_only" != "1" ]]; then
     echo "Error: SYSPILOT_MUTANTS_ONLY must be 0 or 1 (got: $mutants_only)" >&2
     exit 2
 fi
+allow_cross_root="${SYSPILOT_ALLOW_CROSS_ROOT:-0}"
+if [[ "$allow_cross_root" != "0" && "$allow_cross_root" != "1" ]]; then
+    echo "Error: SYSPILOT_ALLOW_CROSS_ROOT must be 0 or 1 (got: $allow_cross_root)" >&2
+    exit 2
+fi
 if (( mutants_only )); then
     if [[ -z "$mutants_target" && -z "$mutants_filter" ]] && (( !mutants_diff && !mutants_list )); then
         echo "Error: --mutants-only requires --mutants, --mutants-filter, or --mutants-diff" >&2
@@ -161,6 +167,20 @@ if [[ ! -d "$target_dir" || (! -f "$target_dir/Cargo.toml" && ! -d "$target_dir/
         echo "Error: Target directory '$target_dir' not found or invalid." >&2
     fi
     exit 1
+fi
+
+canon_script_root=$(readlink -f -- "$script_repo_root" 2>/dev/null || printf '%s' "$script_repo_root")
+canon_project_root=$(readlink -f -- "$project_root" 2>/dev/null || printf '%s' "$project_root")
+if [[ -n "${SYSPILOT_PROJECT_ROOT:-}" && "$canon_project_root" != "$canon_script_root" ]] && (( !mutants_list )) && [[ "$allow_cross_root" != "1" ]]; then
+    if (( quiet )); then
+        echo "RUST_VERIFY: FAIL | TESTS: 0/0 | CLIPPY: SKIP | FMT: SKIP | TARGET: syspilot-workspace"
+        echo "DIAG_1: STEP=cross_root;EXIT=2;TARGET=$canon_project_root"
+        echo "DIAG_2: SUMMARY=SYSPILOT_PROJECT_ROOT differs from script root ($canon_script_root); unset it or pass SYSPILOT_ALLOW_CROSS_ROOT=1"
+    else
+        echo "Error: SYSPILOT_PROJECT_ROOT ($canon_project_root) differs from script root ($canon_script_root)." >&2
+        echo "Run $canon_project_root/dev-tools/verify-rust.sh, unset SYSPILOT_PROJECT_ROOT, or pass SYSPILOT_ALLOW_CROSS_ROOT=1." >&2
+    fi
+    exit 2
 fi
 
 cd -- "$target_dir"

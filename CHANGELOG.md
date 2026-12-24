@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.24] - 2026-12-24
+
+### Fixed
+- **Dual-Skin Alert Explanation Parity (`syspilot-gui`, `syspilot-core`):** Added the `has_attention` / `RED ALERT` banner to the default LCARS skin by reusing `AlertBannerPattern` across both LCARS and Classic skins, exposing `accent_color` (`Theme.status-red` for `RED ALERT`, amber for `ATTENTION`) and vertically centering its `22px` badge pill while maintaining `0px` footprint and `0` layout spacing when nominal.
+- **Exception Telemetry (`POD 00`) Failed-Service Visibility (`syspilot-core`):** Surfaced `"Failed systemd system services:"` (`FAILED SERVICES` / `ALERT`) and `"Failed user units:"` (`FAILED USER UNITS` / `WARN`) from `status_reasons` inside `build_dashboard_anomalies()`, ensuring failed systemd units remain visible even when `sys-health` `summary.json` reports `ALL_CLEAR` (`errors: 0`).
+- **Regression Tests (`syspilot-core`, `syspilot-gui`):** Added `0 / 1 / N` unit tests for failed-service `status_reasons` parsing and dual-skin headless pixel tests verifying red pill rendering on `RED ALERT` and `0` alert pixels on `ALL_CLEAR`.
+
 ## [2.1.23] - 2026-12-19
 
 ### Added

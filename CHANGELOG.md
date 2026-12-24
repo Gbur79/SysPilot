@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.25] - 2026-12-24
+
+### Fixed
+- **Canonical LCARS Alert Banner (`syspilot-gui`):** Replaced the legacy `1px` wireframe box inside `AlertBannerPattern` in LCARS mode with canonical `LcarsTelemetryRow` (`height: 24px`, `#00000000` background, `border-width: 0px`, uppercase Antonio text via `.to-uppercase()`, aligned with `POD 00..03` `200px`/`4px`/`80px` columns). Classic skin retains its isolated `36px` banner.
+- **Tab 0 Auto-Resize for Attention Banners (`syspilot-gui`):** Included `has_attention` (`+32px` LCARS / `+44px` Classic) in `compute_tab0_window_height()` and `compute_tab_window_size()`, plus `attention.message` length in `tab0_max_detail_chars` (auto-width up to `1040px`), preventing vertical clipping of `POD 03` (`ORPHAN PACKAGES`, `STANDALONE TOOLS`).
+- **Regression Guards (`syspilot-gui`):** Added a static LCARS canon check (`LcarsTelemetryRow` reuse and `border-width: 0px` in LCARS) and headless pixel assertions verifying no `1px` amber border on the mid track and an unclipped bottom `POD 03` row at `652px`.
+
 ## [2.1.24] - 2026-12-24
 
 ### Fixed

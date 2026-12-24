@@ -9215,3 +9215,66 @@ fn test_reboot_safety_black_screen_risk_single_triggers() {
         assert!(safety.black_screen_risk);
     }
 }
+
+#[test]
+fn test_build_dashboard_anomalies_failed_services_reasons() {
+    use crate::models::SystemSnapshot;
+    use crate::view::{RowSeverity, build_dashboard_anomalies};
+
+    // 0: empty, routine, and blank-after-colon reasons must produce 0 anomalies
+    let none_snap = SystemSnapshot {
+        status: "PRE_FLIGHT_ATTENTION".into(),
+        status_reasons: vec![
+            "2 package update(s) available".into(),
+            "Running kernel updated - system reboot pending".into(),
+            "Failed systemd system services:   ".into(),
+            "Failed user units: \t ".into(),
+        ],
+        cache_stale: false,
+        ..Default::default()
+    };
+    assert!(build_dashboard_anomalies(&none_snap).is_empty());
+
+    // 1: exact systemd-userdbd incident (ACTION_REQUIRED + clean sys_health errors=0)
+    let one_snap = SystemSnapshot {
+        status: "ACTION_REQUIRED".into(),
+        status_reasons: vec![
+            "Failed systemd system services: systemd-userdbd.service, systemd-userdbd.socket"
+                .into(),
+        ],
+        errors: 0,
+        cache_stale: false,
+        ..Default::default()
+    };
+    let one_rows = build_dashboard_anomalies(&one_snap);
+    assert_eq!(one_rows.len(), 1);
+    assert_eq!(one_rows[0].label, "FAILED SERVICES");
+    assert_eq!(one_rows[0].status, "ALERT");
+    assert_eq!(one_rows[0].severity, RowSeverity::Alert);
+    assert_eq!(
+        one_rows[0].details,
+        "SYSTEMD-USERDBD.SERVICE, SYSTEMD-USERDBD.SOCKET"
+    );
+
+    // N: both system and user failed unit reasons (with surrounding whitespace)
+    let multi_snap = SystemSnapshot {
+        status: "ACTION_REQUIRED".into(),
+        status_reasons: vec![
+            "  Failed systemd system services: foo.service, bar.socket  ".into(),
+            "Failed user units: pipewire.service".into(),
+            "Root disk critically full (95%)".into(),
+        ],
+        cache_stale: false,
+        ..Default::default()
+    };
+    let multi_rows = build_dashboard_anomalies(&multi_snap);
+    assert_eq!(multi_rows.len(), 2);
+    assert_eq!(multi_rows[0].label, "FAILED SERVICES");
+    assert_eq!(multi_rows[0].status, "ALERT");
+    assert_eq!(multi_rows[0].severity, RowSeverity::Alert);
+    assert_eq!(multi_rows[0].details, "FOO.SERVICE, BAR.SOCKET");
+    assert_eq!(multi_rows[1].label, "FAILED USER UNITS");
+    assert_eq!(multi_rows[1].status, "WARN");
+    assert_eq!(multi_rows[1].severity, RowSeverity::Warn);
+    assert_eq!(multi_rows[1].details, "PIPEWIRE.SERVICE");
+}

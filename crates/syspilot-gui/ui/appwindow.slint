@@ -13,6 +13,7 @@ import { Card } from "components/card.slint";
 import { GridRow } from "components/grid_row.slint";
 import { StatusBadge } from "components/status_badge.slint";
 import { TabButton } from "components/tab_button.slint";
+import { AlertBannerPattern } from "patterns/alert_banner_pattern.slint";
 import { ScrollView } from "std-widgets.slint";
 
 export struct AnomalyRow {
@@ -595,6 +596,15 @@ export component AppWindow inherits Window {
                             overflow: elide;
                         }
                     }
+                }
+
+                // Attention / Red Alert Banner (LCARS parity with Classic)
+                if (!root.has_error && root.has_attention) : AlertBannerPattern {
+                    is_lcars_skin: true;
+                    active: true;
+                    badge_text: root.attention_badge;
+                    message: root.attention_message;
+                    accent_color: root.attention_badge == "RED ALERT" ? Theme.status-red : Theme.okuda-amber;
                 }
 
                 // TAB 0: DASHBOARD VIEW
@@ -1230,30 +1240,12 @@ export component AppWindow inherits Window {
             }
 
             // Attention Banner
-            if (!root.has_error && root.has_attention) : Rectangle {
-                vertical-stretch: 0;
-                background: Theme.status-amber.transparentize(88%);
-                border-color: Theme.status-amber;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
-                height: 32px;
-
-                HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    alignment: start;
-                    spacing: 8px;
-
-                    Text {
-                        height: 100%;
-                        text: root.attention_badge + ": " + root.attention_message;
-                        color: Theme.status-amber;
-                        font-size: 11px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
+            if (!root.has_error && root.has_attention) : AlertBannerPattern {
+                is_lcars_skin: false;
+                active: true;
+                badge_text: root.attention_badge;
+                message: root.attention_message;
+                accent_color: root.attention_badge == "RED ALERT" ? Theme.status-red : Theme.status-amber;
             }
 
             // TAB 0: DASHBOARD VIEW

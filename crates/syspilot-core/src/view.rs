@@ -156,6 +156,38 @@ pub fn build_dashboard_anomalies(snapshot: &SystemSnapshot) -> Vec<DashboardAnom
         });
     }
 
+    for reason in &snapshot.status_reasons {
+        let trimmed = reason.trim();
+        let (label, prefix, status, severity) =
+            if trimmed.starts_with("Failed systemd system services:") {
+                (
+                    "FAILED SERVICES",
+                    "Failed systemd system services:",
+                    "ALERT",
+                    RowSeverity::Alert,
+                )
+            } else if trimmed.starts_with("Failed user units:") {
+                (
+                    "FAILED USER UNITS",
+                    "Failed user units:",
+                    "WARN",
+                    RowSeverity::Warn,
+                )
+            } else {
+                continue;
+            };
+        let units = trimmed.strip_prefix(prefix).unwrap_or("").trim();
+        if units.is_empty() {
+            continue;
+        }
+        rows.push(DashboardAnomaly {
+            label: label.to_string(),
+            details: truncate_chars(&units.to_ascii_uppercase(), 96),
+            status: status.to_string(),
+            severity,
+        });
+    }
+
     rows
 }
 

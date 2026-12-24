@@ -6,7 +6,7 @@ export component AlertBannerPattern inherits Rectangle {
     in property <string> badge_text: "ATTENTION";
     in property <string> message: "";
 
-    property <color> accent_color: root.is_lcars_skin ? Theme.okuda-amber : Theme.status-amber;
+    in property <color> accent_color: root.is_lcars_skin ? Theme.okuda-amber : Theme.status-amber;
 
     vertical-stretch: 0;
     height: root.active ? 36px : 0px;
@@ -23,27 +23,31 @@ export component AlertBannerPattern inherits Rectangle {
         alignment: start;
 
         // Badge pill
-        Rectangle {
-            background: root.accent_color;
-            border-radius: root.is_lcars_skin ? 4px : Theme.radius-sm;
+        VerticalLayout {
+            alignment: center;
             horizontal-stretch: 0;
-            vertical-stretch: 0;
-            height: 22px;
+            Rectangle {
+                background: root.accent_color;
+                border-radius: root.is_lcars_skin ? 4px : Theme.radius-sm;
+                horizontal-stretch: 0;
+                vertical-stretch: 0;
+                height: 22px;
 
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                alignment: center;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    alignment: center;
 
-                Text {
-                    height: 100%;
-                    text: root.badge_text;
-                    color: Theme.pure-black;
-                    font-size: 11px;
-                    font-weight: 800;
-                    font-family: root.is_lcars_skin ? "Antonio" : "Inter";
-                    letter-spacing: root.is_lcars_skin ? 0.5px : 0px;
-                    vertical-alignment: center;
+                    Text {
+                        height: 100%;
+                        text: root.badge_text;
+                        color: Theme.pure-black;
+                        font-size: 11px;
+                        font-weight: 800;
+                        font-family: root.is_lcars_skin ? "Antonio" : "Inter";
+                        letter-spacing: root.is_lcars_skin ? 0.5px : 0px;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }

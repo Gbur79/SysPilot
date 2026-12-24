@@ -5938,4 +5938,147 @@ mod tests {
         TEST_SHELL_TASK_RECORDER.with(|r| *r.borrow_mut() = None);
         TEST_CAN_SPAWN_OVERRIDE.with(|c| c.set(None));
     }
+
+    #[test]
+    fn test_headless_dual_skin_attention_banner_and_pod00_failed_services() {
+        init_headless_platform();
+        let ui = AppWindow::new().unwrap();
+        let headless_window = HEADLESS_WINDOW
+            .with(|cell| cell.borrow().clone())
+            .expect("headless window initialized");
+        headless_window.set_size(slint::PhysicalSize::new(920, 620));
+        ui.set_active_tab(0);
+        ui.show().unwrap();
+
+        let render_buf = |win: &slint::platform::software_renderer::MinimalSoftwareWindow| {
+            let sz = win.size();
+            let w = sz.width.max(1);
+            let h = sz.height.max(1);
+            let mut buf = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(w, h);
+            win.request_redraw();
+            assert!(win.draw_if_needed(|renderer| {
+                let stride = buf.width() as usize;
+                renderer.render(buf.make_mut_slice(), stride);
+            }));
+            buf
+        };
+        let count_red_badge_pixels = |buf: &slint::SharedPixelBuffer<slint::Rgb8Pixel>,
+                                      xs: std::ops::Range<u32>,
+                                      ys: std::ops::Range<u32>|
+         -> usize {
+            let w = buf.width();
+            let h = buf.height();
+            let stride = w as usize;
+            let data = buf.as_slice();
+            let mut count = 0usize;
+            for y in ys.start..ys.end.min(h) {
+                for x in xs.start..xs.end.min(w) {
+                    let p = data[y as usize * stride + x as usize];
+                    // Theme.status-red (#ef4444) pill pixels
+                    if p.r >= 220 && p.g <= 90 && p.b <= 90 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+
+        // 0: ALL_CLEAR -> 0 banner pixels and 0 POD 00 rows on both skins
+        let nominal_snap = syspilot_core::SystemSnapshot {
+            os: "EndeavourOS".to_string(),
+            kernel: "6.12.8-arch1-1".to_string(),
+            status: "ALL_CLEAR".to_string(),
+            firewall_active: true,
+            cache_stale: false,
+            updates_check_state: syspilot_core::UpdateCheckState::Ok,
+            ..Default::default()
+        };
+        let vm_nom = build_dashboard_view_model(&nominal_snap);
+        assert!(!vm_nom.has_attention);
+        assert!(vm_nom.anomalies.is_empty());
+        for is_lcars in [true, false] {
+            ui.set_is_lcars_skin(is_lcars);
+            apply_dashboard_view_model(&ui, &vm_nom);
+            assert!(!ui.get_has_attention());
+            assert_eq!(ui.get_anomalies().row_count(), 0);
+            let buf = render_buf(&headless_window);
+            let ys = if is_lcars { 64..104 } else { 100..220 };
+            let xs = if is_lcars { 176..900 } else { 16..900 };
+            assert_eq!(
+                count_red_badge_pixels(&buf, xs, ys),
+                0,
+                "unexpected red alert banner pixels when ALL_CLEAR (is_lcars={is_lcars})"
+            );
+        }
+
+        // 1: Exact systemd-userdbd incident (ACTION_REQUIRED + summary.json errors=0)
+        let incident_snap = syspilot_core::SystemSnapshot {
+            os: "EndeavourOS".to_string(),
+            kernel: "6.12.8-arch1-1".to_string(),
+            status: "ACTION_REQUIRED".to_string(),
+            status_reasons: vec![
+                "Failed systemd system services: systemd-userdbd.service, systemd-userdbd.socket"
+                    .to_string(),
+            ],
+            errors: 0,
+            firewall_active: true,
+            cache_stale: false,
+            updates_check_state: syspilot_core::UpdateCheckState::Ok,
+            ..Default::default()
+        };
+        let vm_inc = build_dashboard_view_model(&incident_snap);
+        assert!(vm_inc.has_attention);
+        assert_eq!(vm_inc.attention_badge, "RED ALERT");
+        assert!(vm_inc.attention_message.contains("systemd-userdbd"));
+        assert_eq!(vm_inc.anomalies.len(), 1);
+        assert_eq!(vm_inc.anomalies[0].label, "FAILED SERVICES");
+        assert_eq!(vm_inc.anomalies[0].status, "ALERT");
+        assert_eq!(vm_inc.pod00_accent_rgb, RowTone::Alert.rgb());
+
+        for is_lcars in [true, false] {
+            ui.set_is_lcars_skin(is_lcars);
+            apply_dashboard_view_model(&ui, &vm_inc);
+            assert!(ui.get_has_attention());
+            assert_eq!(ui.get_attention_badge().as_str(), "RED ALERT");
+            assert_eq!(ui.get_anomalies().row_count(), 1);
+            assert_eq!(
+                ui.get_anomalies().row_data(0).unwrap().label.as_str(),
+                "FAILED SERVICES"
+            );
+            let buf = render_buf(&headless_window);
+            let ys = if is_lcars { 64..104 } else { 100..220 };
+            let xs = if is_lcars { 176..900 } else { 16..900 };
+            let red_px = count_red_badge_pixels(&buf, xs, ys);
+            assert!(
+                red_px >= 200,
+                "expected RED ALERT banner pill pixels >= 200 (is_lcars={is_lcars}), got {red_px}"
+            );
+        }
+
+        // N: multiple failed-unit reasons -> 2 rows in POD 00 on both skins
+        let multi_snap = syspilot_core::SystemSnapshot {
+            status: "ACTION_REQUIRED".to_string(),
+            status_reasons: vec![
+                "Failed systemd system services: systemd-userdbd.service".to_string(),
+                "Failed user units: pipewire.service".to_string(),
+            ],
+            cache_stale: false,
+            ..Default::default()
+        };
+        let vm_multi = build_dashboard_view_model(&multi_snap);
+        assert_eq!(vm_multi.anomalies.len(), 2);
+        for is_lcars in [true, false] {
+            ui.set_is_lcars_skin(is_lcars);
+            apply_dashboard_view_model(&ui, &vm_multi);
+            assert_eq!(ui.get_anomalies().row_count(), 2);
+            assert_eq!(
+                ui.get_anomalies().row_data(0).unwrap().label.as_str(),
+                "FAILED SERVICES"
+            );
+            assert_eq!(
+                ui.get_anomalies().row_data(1).unwrap().label.as_str(),
+                "FAILED USER UNITS"
+            );
+        }
+    }
 }

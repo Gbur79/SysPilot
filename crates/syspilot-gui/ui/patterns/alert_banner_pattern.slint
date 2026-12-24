@@ -1,22 +1,36 @@
 import { Theme } from "../theme.slint";
+import { LcarsTelemetryRow } from "../components/lcars_telemetry_row.slint";
 
 export component AlertBannerPattern inherits Rectangle {
     in property <bool> is_lcars_skin: true;
     in property <bool> active: false;
     in property <string> badge_text: "ATTENTION";
     in property <string> message: "";
-
     in property <color> accent_color: root.is_lcars_skin ? Theme.okuda-amber : Theme.status-amber;
 
-    vertical-stretch: 0;
-    height: root.active ? 36px : 0px;
-    visible: root.active;
-    background: root.accent_color.transparentize(85%);
-    border-radius: root.is_lcars_skin ? 0px : Theme.radius-sm;
-    border-width: 1px;
-    border-color: root.accent_color.transparentize(40%);
+    private property <bool> is_red: root.badge_text == "RED ALERT" || root.accent_color == Theme.status-red;
 
-    HorizontalLayout {
+    vertical-stretch: 0;
+    height: root.active ? (root.is_lcars_skin ? 24px : 36px) : 0px;
+    visible: root.active;
+    background: root.is_lcars_skin ? #00000000 : root.accent_color.transparentize(85%);
+    border-radius: root.is_lcars_skin ? 0px : Theme.radius-sm;
+    border-width: root.is_lcars_skin ? 0px : 1px;
+    border-color: root.is_lcars_skin ? #00000000 : root.accent_color.transparentize(40%);
+
+    // Canonical LCARS ARCH-90-ARCH telemetry strip (aligned with POD 00..03, zero 1px border box)
+    if (root.is_lcars_skin) : LcarsTelemetryRow {
+        width: 100%;
+        height: 24px;
+        label: root.badge_text.to-uppercase();
+        value: root.message.to-uppercase();
+        status: root.is_red ? "ALERT" : "WARN";
+        accent-color: root.accent_color;
+        status-color: root.accent_color;
+    }
+
+    // Classic skin banner
+    if (!root.is_lcars_skin) : HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
         spacing: 10px;
@@ -28,7 +42,7 @@ export component AlertBannerPattern inherits Rectangle {
             horizontal-stretch: 0;
             Rectangle {
                 background: root.accent_color;
-                border-radius: root.is_lcars_skin ? 4px : Theme.radius-sm;
+                border-radius: Theme.radius-sm;
                 horizontal-stretch: 0;
                 vertical-stretch: 0;
                 height: 22px;
@@ -44,8 +58,7 @@ export component AlertBannerPattern inherits Rectangle {
                         color: Theme.pure-black;
                         font-size: 11px;
                         font-weight: 800;
-                        font-family: root.is_lcars_skin ? "Antonio" : "Inter";
-                        letter-spacing: root.is_lcars_skin ? 0.5px : 0px;
+                        font-family: "Inter";
                         vertical-alignment: center;
                     }
                 }

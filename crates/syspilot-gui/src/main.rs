@@ -685,6 +685,11 @@ impl DashboardViewModel {
         ]
         .into_iter()
         .chain(anomalies.iter().map(|a| a.details.chars().count()))
+        .chain(
+            attention
+                .visible
+                .then_some(attention.message.chars().count()),
+        )
         .max()
         .unwrap_or(0);
         let self_update = format_self_update_with_origin(snapshot, pkg_version, origin);
@@ -973,8 +978,12 @@ fn apply_dashboard_view_model(ui: &AppWindow, vm: &DashboardViewModel) {
     ui.set_pod00_accent_color(rgb_to_color(vm.pod00_accent_rgb));
 
     let w_i32 = compute_tab0_window_width(vm.tab0_max_detail_chars) as i32;
-    let h_i32 =
-        compute_tab0_window_height(vm.anomalies.len(), vm.has_error, ui.get_is_lcars_skin()) as i32;
+    let h_i32 = compute_tab0_window_height(
+        vm.anomalies.len(),
+        vm.has_error,
+        vm.has_attention,
+        ui.get_is_lcars_skin(),
+    ) as i32;
     let prev_target = (ui.get_tab0_target_width(), ui.get_tab0_target_height());
     ui.set_tab0_target_width(w_i32);
     ui.set_tab0_target_height(h_i32);
@@ -1359,8 +1368,19 @@ fn compute_tab0_window_width(max_detail_chars: usize) -> f32 {
     ((raw / 10.0).round() * 10.0).min(TAB0_MAX_WIDTH)
 }
 
-fn compute_tab0_window_height(anomaly_count: usize, has_error: bool, is_lcars_skin: bool) -> f32 {
-    let err_px = if has_error { 42.0 } else { 0.0 };
+fn compute_tab0_window_height(
+    anomaly_count: usize,
+    has_error: bool,
+    has_attention: bool,
+    is_lcars_skin: bool,
+) -> f32 {
+    let banner_px = if has_error {
+        42.0
+    } else if has_attention {
+        if is_lcars_skin { 32.0 } else { 44.0 }
+    } else {
+        0.0
+    };
     let (base, anomaly_px) = if is_lcars_skin {
         let pod00 = if anomaly_count > 0 {
             36.0 + (anomaly_count as f32) * 30.0
@@ -1376,7 +1396,7 @@ fn compute_tab0_window_height(anomaly_count: usize, has_error: bool, is_lcars_sk
         };
         (TAB0_CLASSIC_BASE_HEIGHT, card0)
     };
-    (base + err_px + anomaly_px).min(TAB0_MAX_HEIGHT)
+    (base + banner_px + anomaly_px).min(TAB0_MAX_HEIGHT)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1386,6 +1406,7 @@ fn compute_tab_window_size(
     tab0_width: f32,
     anomaly_count: usize,
     has_error: bool,
+    has_attention: bool,
     is_lcars_skin: bool,
     is_maximized: bool,
     is_fullscreen: bool,
@@ -1401,7 +1422,7 @@ fn compute_tab_window_size(
         2 => (TAB2_WINDOW_WIDTH, 780.0),
         _ => (
             tab0_width,
-            compute_tab0_window_height(anomaly_count, has_error, is_lcars_skin),
+            compute_tab0_window_height(anomaly_count, has_error, has_attention, is_lcars_skin),
         ),
     })
 }
@@ -1409,8 +1430,9 @@ fn compute_tab_window_size(
 fn apply_tab_selection_to_window(ui_inst: &AppWindow, tab_idx: i32) {
     let anomaly_count = ui_inst.get_anomalies().row_count();
     let has_error = ui_inst.get_has_error();
+    let has_attention = ui_inst.get_has_attention();
     let is_lcars = ui_inst.get_is_lcars_skin();
-    let tab0_h = compute_tab0_window_height(anomaly_count, has_error, is_lcars);
+    let tab0_h = compute_tab0_window_height(anomaly_count, has_error, has_attention, is_lcars);
     ui_inst.set_tab0_target_height(tab0_h as i32);
     if let Some((target_width, target_height)) = compute_tab_window_size(
         tab_idx,
@@ -1418,6 +1440,7 @@ fn apply_tab_selection_to_window(ui_inst: &AppWindow, tab_idx: i32) {
         ui_inst.get_tab0_target_width() as f32,
         anomaly_count,
         has_error,
+        has_attention,
         is_lcars,
         ui_inst.window().is_maximized(),
         ui_inst.window().is_fullscreen(),
@@ -2658,33 +2681,40 @@ mod tests {
         assert_eq!(compute_tab0_window_width(72), 1010.0);
         assert_eq!(compute_tab0_window_width(140), 1040.0);
 
-        assert_eq!(compute_tab0_window_height(0, false, true), 620.0);
-        assert_eq!(compute_tab0_window_height(1, false, true), 686.0);
-        assert_eq!(compute_tab0_window_height(2, true, true), 758.0);
-        assert_eq!(compute_tab0_window_height(12, false, true), 900.0);
+        assert_eq!(compute_tab0_window_height(0, false, false, true), 620.0);
+        assert_eq!(compute_tab0_window_height(0, false, true, true), 652.0);
+        assert_eq!(compute_tab0_window_height(1, false, false, true), 686.0);
+        assert_eq!(compute_tab0_window_height(1, false, true, true), 718.0);
+        assert_eq!(compute_tab0_window_height(2, true, true, true), 758.0);
+        assert_eq!(compute_tab0_window_height(12, false, false, true), 900.0);
 
-        assert_eq!(compute_tab0_window_height(0, false, false), 760.0);
-        assert_eq!(compute_tab0_window_height(1, true, false), 886.0);
-        assert_eq!(compute_tab0_window_height(6, false, false), 900.0);
+        assert_eq!(compute_tab0_window_height(0, false, false, false), 760.0);
+        assert_eq!(compute_tab0_window_height(0, false, true, false), 804.0);
+        assert_eq!(compute_tab0_window_height(1, true, true, false), 886.0);
+        assert_eq!(compute_tab0_window_height(6, false, false, false), 900.0);
 
         assert_eq!(
-            compute_tab_window_size(0, 10, 920.0, 1, false, true, false, false),
+            compute_tab_window_size(0, 10, 920.0, 1, false, false, true, false, false),
             Some((920.0, 686.0))
         );
         assert_eq!(
-            compute_tab_window_size(1, 10, 900.0, 1, false, true, false, false),
+            compute_tab_window_size(0, 10, 920.0, 0, false, true, true, false, false),
+            Some((920.0, 652.0))
+        );
+        assert_eq!(
+            compute_tab_window_size(1, 10, 900.0, 1, false, false, true, false, false),
             Some((920.0, 740.0))
         );
         assert_eq!(
-            compute_tab_window_size(2, 10, 900.0, 1, false, true, false, false),
+            compute_tab_window_size(2, 10, 900.0, 1, false, false, true, false, false),
             Some((980.0, 780.0))
         );
         assert_eq!(
-            compute_tab_window_size(0, 10, 900.0, 0, false, true, true, false),
+            compute_tab_window_size(0, 10, 900.0, 0, false, false, true, true, false),
             None
         );
         assert_eq!(
-            compute_tab_window_size(0, 10, 900.0, 0, false, true, false, true),
+            compute_tab_window_size(0, 10, 900.0, 0, false, false, true, false, true),
             None
         );
     }
@@ -3836,6 +3866,7 @@ mod tests {
         let expected_tab0_h = compute_tab0_window_height(
             ui.get_anomalies().row_count(),
             ui.get_has_error(),
+            ui.get_has_attention(),
             ui.get_is_lcars_skin(),
         ) as i32;
         ui.set_tab0_target_height(0);
@@ -3917,7 +3948,7 @@ mod tests {
             ui.get_anomalies().row_data(1).unwrap().label.as_str(),
             "PACNEW DRIFT"
         );
-        assert_eq!(ui.get_tab0_target_height(), 716);
+        assert_eq!(ui.get_tab0_target_height(), 748);
 
         // Manual resize must NOT be clobbered on refresh with unchanged anomaly bounds
         ui.window().set_size(slint::LogicalSize::new(940.0, 740.0));
@@ -4597,6 +4628,19 @@ mod tests {
                 "lcars_telemetry_row.slint:{line}: expected height: 100%"
             );
         }
+
+        // LCARS canon guard: AlertBannerPattern must reuse LcarsTelemetryRow with 0px border in LCARS mode
+        let banner_src =
+            std::fs::read_to_string(ui_dir.join("patterns/alert_banner_pattern.slint"))
+                .expect("read alert_banner_pattern.slint");
+        assert!(
+            banner_src.contains("if (root.is_lcars_skin) : LcarsTelemetryRow"),
+            "AlertBannerPattern LCARS branch must reuse canonical LcarsTelemetryRow"
+        );
+        assert!(
+            banner_src.contains("border-width: root.is_lcars_skin ? 0px : 1px;"),
+            "AlertBannerPattern must not draw a 1px wireframe border in LCARS mode"
+        );
     }
 
     fn collect_glyph_column_tops(
@@ -6001,6 +6045,10 @@ mod tests {
             apply_dashboard_view_model(&ui, &vm_nom);
             assert!(!ui.get_has_attention());
             assert_eq!(ui.get_anomalies().row_count(), 0);
+            assert_eq!(
+                ui.get_tab0_target_height(),
+                if is_lcars { 620 } else { 760 }
+            );
             let buf = render_buf(&headless_window);
             let ys = if is_lcars { 64..104 } else { 100..220 };
             let xs = if is_lcars { 176..900 } else { 16..900 };
@@ -6010,6 +6058,74 @@ mod tests {
                 "unexpected red alert banner pixels when ALL_CLEAR (is_lcars={is_lcars})"
             );
         }
+
+        // 0b: ATTENTION (1 AUR update, 0 anomalies) -> LCARS auto-resizes height to 652px with canonical
+        // LcarsTelemetryRow strip (no 1px border box) and zero clipping of POD 03's bottom row
+        let attn_only_snap = syspilot_core::SystemSnapshot {
+            os: "EndeavourOS".to_string(),
+            kernel: "6.12.8-arch1-1".to_string(),
+            status: "PRE_FLIGHT_ATTENTION".to_string(),
+            status_reasons: vec!["1 package update(s) available".to_string()],
+            aur_updates: 1,
+            updates_total: 1,
+            firewall_active: true,
+            cache_stale: false,
+            updates_check_state: syspilot_core::UpdateCheckState::Ok,
+            ..Default::default()
+        };
+        let vm_attn = build_dashboard_view_model(&attn_only_snap);
+        assert!(vm_attn.has_attention);
+        assert!(vm_attn.anomalies.is_empty());
+        ui.set_is_lcars_skin(true);
+        apply_dashboard_view_model(&ui, &vm_attn);
+        assert_eq!(ui.get_tab0_target_height(), 652);
+        headless_window.set_size(slint::PhysicalSize::new(
+            ui.get_tab0_target_width() as u32,
+            ui.get_tab0_target_height() as u32,
+        ));
+        let attn_buf = render_buf(&headless_window);
+        // Amber left cap (200px x 24px at x=176..376, y=66..90) must be populated
+        let stride = attn_buf.width() as usize;
+        let data = attn_buf.as_slice();
+        let mut amber_cap_px = 0usize;
+        for y in 66..90usize {
+            for x in 176..376usize {
+                let p = data[y * stride + x];
+                if p.r >= 220 && p.g >= 130 && p.b <= 40 {
+                    amber_cap_px += 1;
+                }
+            }
+        }
+        assert!(
+            amber_cap_px >= 1000,
+            "expected canonical LCARS amber left cap pixels >= 1000, got {amber_cap_px}"
+        );
+        // Top edge of mid track (x=400..800, y=66) must NOT have a solid 1px amber border
+        let mut mid_border_px = 0usize;
+        for x in 400..800usize {
+            let p = data[66 * stride + x];
+            if p.r >= 100 && p.g >= 55 && p.b <= 30 {
+                mid_border_px += 1;
+            }
+        }
+        assert!(
+            mid_border_px < 100,
+            "unexpected 1px amber wireframe border across LCARS banner mid track: {mid_border_px}px"
+        );
+        // Bottom row of POD 03 (STANDALONE TOOLS left cyan cap around y=560..584) must be rendered (unclipped)
+        let mut pod03_last_cap_px = 0usize;
+        for y in 558..586usize {
+            for x in 176..376usize {
+                let p = data[y * stride + x];
+                if p.b >= 180 && p.g >= 140 && p.r <= 90 {
+                    pod03_last_cap_px += 1;
+                }
+            }
+        }
+        assert!(
+            pod03_last_cap_px >= 1000,
+            "POD 03 bottom row (STANDALONE TOOLS) appears clipped at height 652px: {pod03_last_cap_px}px"
+        );
 
         // 1: Exact systemd-userdbd incident (ACTION_REQUIRED + summary.json errors=0)
         let incident_snap = syspilot_core::SystemSnapshot {
@@ -6034,6 +6150,10 @@ mod tests {
         assert_eq!(vm_inc.anomalies[0].label, "FAILED SERVICES");
         assert_eq!(vm_inc.anomalies[0].status, "ALERT");
         assert_eq!(vm_inc.pod00_accent_rgb, RowTone::Alert.rgb());
+        assert!(
+            vm_inc.tab0_max_detail_chars >= vm_inc.attention_message.chars().count(),
+            "tab0_max_detail_chars must include visible attention_message for auto-width"
+        );
 
         for is_lcars in [true, false] {
             ui.set_is_lcars_skin(is_lcars);
@@ -6042,11 +6162,15 @@ mod tests {
             assert_eq!(ui.get_attention_badge().as_str(), "RED ALERT");
             assert_eq!(ui.get_anomalies().row_count(), 1);
             assert_eq!(
+                ui.get_tab0_target_height(),
+                if is_lcars { 718 } else { 888 }
+            );
+            assert_eq!(
                 ui.get_anomalies().row_data(0).unwrap().label.as_str(),
                 "FAILED SERVICES"
             );
             let buf = render_buf(&headless_window);
-            let ys = if is_lcars { 64..104 } else { 100..220 };
+            let ys = if is_lcars { 64..92 } else { 100..220 };
             let xs = if is_lcars { 176..900 } else { 16..900 };
             let red_px = count_red_badge_pixels(&buf, xs, ys);
             assert!(
@@ -6071,6 +6195,10 @@ mod tests {
             ui.set_is_lcars_skin(is_lcars);
             apply_dashboard_view_model(&ui, &vm_multi);
             assert_eq!(ui.get_anomalies().row_count(), 2);
+            assert_eq!(
+                ui.get_tab0_target_height(),
+                if is_lcars { 748 } else { 900 }
+            );
             assert_eq!(
                 ui.get_anomalies().row_data(0).unwrap().label.as_str(),
                 "FAILED SERVICES"

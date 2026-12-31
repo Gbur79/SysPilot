@@ -65,6 +65,13 @@ fn format_remediation_label(check: &str, code: &str) -> String {
 pub fn build_dashboard_anomalies(snapshot: &SystemSnapshot) -> Vec<DashboardAnomaly> {
     let mut rows = Vec::new();
     let mut has_pacnew_remediation = false;
+    let valid_pacnew: Vec<&str> = snapshot
+        .pacnew_files
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
 
     for rem in &snapshot.actionable_remediations {
         let summary = rem.summary.as_deref().map(str::trim).unwrap_or("");
@@ -73,7 +80,9 @@ pub fn build_dashboard_anomalies(snapshot: &SystemSnapshot) -> Vec<DashboardAnom
         if summary.is_empty() && code.is_empty() {
             continue;
         }
-        if check.eq_ignore_ascii_case("pacnew") || code.to_ascii_uppercase().contains("PACNEW") {
+        let is_pacnew_rem =
+            check.eq_ignore_ascii_case("pacnew") || code.to_ascii_uppercase().contains("PACNEW");
+        if is_pacnew_rem {
             has_pacnew_remediation = true;
         }
         let label = format_remediation_label(check, code);
@@ -89,16 +98,31 @@ pub fn build_dashboard_anomalies(snapshot: &SystemSnapshot) -> Vec<DashboardAnom
             "INFO" => ("INFO", RowSeverity::Info),
             _ => ("WARN", RowSeverity::Warn),
         };
-        let details = if summary.is_empty() {
+        let summary_text = if is_pacnew_rem
+            && !valid_pacnew.is_empty()
+            && !summary.to_ascii_lowercase().contains(".pacnew")
+        {
+            let first = valid_pacnew[0].to_ascii_uppercase();
+            let extra = valid_pacnew.len() - 1;
+            let hint = if extra > 0 {
+                format!("{first} (+{extra})")
+            } else {
+                first
+            };
+            if summary.is_empty() {
+                hint
+            } else {
+                format!("{} ({hint})", summary.to_ascii_uppercase())
+            }
+        } else {
+            summary.to_ascii_uppercase()
+        };
+        let details = if summary_text.is_empty() {
             code.to_ascii_uppercase()
         } else if code.is_empty() {
-            summary.to_ascii_uppercase()
+            summary_text
         } else {
-            format!(
-                "{} • {}",
-                summary.to_ascii_uppercase(),
-                code.to_ascii_uppercase()
-            )
+            format!("{summary_text} • {}", code.to_ascii_uppercase())
         };
         rows.push(DashboardAnomaly {
             label,
@@ -108,29 +132,20 @@ pub fn build_dashboard_anomalies(snapshot: &SystemSnapshot) -> Vec<DashboardAnom
         });
     }
 
-    if !has_pacnew_remediation {
-        let valid_pacnew: Vec<&str> = snapshot
-            .pacnew_files
-            .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !valid_pacnew.is_empty() {
-            let count = valid_pacnew.len();
-            let first = valid_pacnew[0].to_ascii_uppercase();
-            let details = if count == 1 {
-                format!("1 UNMERGED .PACNEW ({first}) — RUN PACDIFF")
-            } else {
-                format!("{count} UNMERGED .PACNEW FILES (FIRST: {first}) — RUN PACDIFF")
-            };
-            rows.push(DashboardAnomaly {
-                label: "PACNEW DRIFT".to_string(),
-                details: truncate_chars(&details, 96),
-                status: "WARN".to_string(),
-                severity: RowSeverity::Warn,
-            });
-        }
+    if !has_pacnew_remediation && !valid_pacnew.is_empty() {
+        let count = valid_pacnew.len();
+        let first = valid_pacnew[0].to_ascii_uppercase();
+        let details = if count == 1 {
+            format!("1 UNMERGED .PACNEW ({first}) — RUN PACDIFF")
+        } else {
+            format!("{count} UNMERGED .PACNEW FILES (FIRST: {first}) — RUN PACDIFF")
+        };
+        rows.push(DashboardAnomaly {
+            label: "PACNEW DRIFT".to_string(),
+            details: truncate_chars(&details, 96),
+            status: "WARN".to_string(),
+            severity: RowSeverity::Warn,
+        });
     }
 
     for p in snapshot
@@ -561,5 +576,154 @@ pub fn compute_attention_view(
         visible: true,
         badge_text,
         message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ActionableRemediation;
+
+    fn generic_pacnew_rem() -> ActionableRemediation {
+        ActionableRemediation {
+            check: Some("config".into()),
+            severity: Some("WARN".into()),
+            code: Some("CONF_PACNEW_UNMERGED".into()),
+            summary: Some("Unmerged config updates".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pacnew_enrichment_matrix_0_1_n_for_generic_remediation() {
+        // 0 valid pacnew files (empty and whitespace-only)
+        let snap_zero = SystemSnapshot {
+            actionable_remediations: vec![generic_pacnew_rem()],
+            pacnew_files: vec!["   ".into()],
+            ..Default::default()
+        };
+        let rows_zero = build_dashboard_anomalies(&snap_zero);
+        assert_eq!(rows_zero.len(), 1);
+        assert_eq!(
+            rows_zero[0].details,
+            "UNMERGED CONFIG UPDATES • CONF_PACNEW_UNMERGED"
+        );
+
+        // 1 valid pacnew file (no (+N) suffix)
+        let snap_one = SystemSnapshot {
+            actionable_remediations: vec![generic_pacnew_rem()],
+            pacnew_files: vec!["  ".into(), "/etc/fstab.pacnew".into()],
+            ..Default::default()
+        };
+        let rows_one = build_dashboard_anomalies(&snap_one);
+        assert_eq!(rows_one.len(), 1);
+        assert_eq!(
+            rows_one[0].details,
+            "UNMERGED CONFIG UPDATES (/ETC/FSTAB.PACNEW) • CONF_PACNEW_UNMERGED"
+        );
+
+        // N = 3 valid pacnew files -> (+2)
+        let snap_many = SystemSnapshot {
+            actionable_remediations: vec![generic_pacnew_rem()],
+            pacnew_files: vec![
+                "/etc/fstab.pacnew".into(),
+                "/etc/pacman.conf.pacnew".into(),
+                "/etc/mkinitcpio.conf.pacnew".into(),
+            ],
+            ..Default::default()
+        };
+        let rows_many = build_dashboard_anomalies(&snap_many);
+        assert_eq!(rows_many.len(), 1);
+        assert_eq!(
+            rows_many[0].details,
+            "UNMERGED CONFIG UPDATES (/ETC/FSTAB.PACNEW (+2)) • CONF_PACNEW_UNMERGED"
+        );
+
+        // Empty summary with code containing PACNEW
+        let snap_empty_summary = SystemSnapshot {
+            actionable_remediations: vec![ActionableRemediation {
+                check: Some("config".into()),
+                severity: Some("WARN".into()),
+                code: Some("CONF_PACNEW_UNMERGED".into()),
+                summary: Some("  ".into()),
+                ..Default::default()
+            }],
+            pacnew_files: vec!["/etc/fstab.pacnew".into()],
+            ..Default::default()
+        };
+        let rows_empty_summary = build_dashboard_anomalies(&snap_empty_summary);
+        assert_eq!(rows_empty_summary.len(), 1);
+        assert_eq!(
+            rows_empty_summary[0].details,
+            "/ETC/FSTAB.PACNEW • CONF_PACNEW_UNMERGED"
+        );
+
+        // check == "pacnew" with empty code
+        let snap_check_only = SystemSnapshot {
+            actionable_remediations: vec![ActionableRemediation {
+                check: Some("pacnew".into()),
+                severity: Some("WARN".into()),
+                code: None,
+                summary: Some("Merge configs".into()),
+                ..Default::default()
+            }],
+            pacnew_files: vec!["/etc/locale.gen.pacnew".into(), "/etc/hosts.pacnew".into()],
+            ..Default::default()
+        };
+        let rows_check_only = build_dashboard_anomalies(&snap_check_only);
+        assert_eq!(rows_check_only.len(), 1);
+        assert_eq!(
+            rows_check_only[0].details,
+            "MERGE CONFIGS (/ETC/LOCALE.GEN.PACNEW (+1))"
+        );
+    }
+
+    #[test]
+    fn pacnew_patch069_summary_is_not_duplicated() {
+        let rem = ActionableRemediation {
+            check: Some("pacnew".into()),
+            severity: Some("WARN".into()),
+            code: Some("CONF_PACNEW_UNMERGED".into()),
+            summary: Some("Unmerged: /etc/fstab.PACNEW".into()),
+            ..Default::default()
+        };
+        let snap = SystemSnapshot {
+            actionable_remediations: vec![rem],
+            pacnew_files: vec!["/etc/fstab.pacnew".into(), "/etc/pacman.conf.pacnew".into()],
+            ..Default::default()
+        };
+        let rows = build_dashboard_anomalies(&snap);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].details,
+            "UNMERGED: /ETC/FSTAB.PACNEW • CONF_PACNEW_UNMERGED"
+        );
+    }
+
+    #[test]
+    fn pacnew_fallback_without_remediation_handles_1_and_n() {
+        let snap_one = SystemSnapshot {
+            pacnew_files: vec!["/etc/fstab.pacnew".into()],
+            ..Default::default()
+        };
+        let rows_one = build_dashboard_anomalies(&snap_one);
+        assert_eq!(rows_one.len(), 1);
+        assert_eq!(rows_one[0].label, "PACNEW DRIFT");
+        assert_eq!(
+            rows_one[0].details,
+            "1 UNMERGED .PACNEW (/ETC/FSTAB.PACNEW) — RUN PACDIFF"
+        );
+
+        let snap_many = SystemSnapshot {
+            pacnew_files: vec!["/etc/fstab.pacnew".into(), "/etc/pacman.conf.pacnew".into()],
+            ..Default::default()
+        };
+        let rows_many = build_dashboard_anomalies(&snap_many);
+        assert_eq!(rows_many.len(), 1);
+        assert_eq!(rows_many[0].label, "PACNEW DRIFT");
+        assert_eq!(
+            rows_many[0].details,
+            "2 UNMERGED .PACNEW FILES (FIRST: /ETC/FSTAB.PACNEW) — RUN PACDIFF"
+        );
     }
 }

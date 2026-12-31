@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.26] - 2026-12-31
+
+### Fixed
+- **Backward-Compatible `.pacnew` Path Enrichment (`syspilot-core`):** In `build_dashboard_anomalies()`, enrich generic `pacnew` / `*PACNEW*` remediations (`CONF_PACNEW_UNMERGED`) whose `summary` does not yet include `.pacnew` (ASCII case-insensitive) with the first local path from `snapshot.pacnew_files` (plus `(+N)` when multiple exist), preserving `PATCH-069` summaries without duplication.
+
+### Changed
+- **OPSEC & Dev Tooling:** Sanitized maintainer metadata in `packaging/PKGBUILD`, anonymized the GPU UUID in `host_endeavouros_maxwell.json` and a test comment in `tests.rs`, and switched `dev-tools/verify-rust.sh --cov-diff` package resolution to `cargo metadata`.
+
 ## [2.1.25] - 2026-12-24
 
 ### Fixed

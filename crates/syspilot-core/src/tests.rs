@@ -384,7 +384,7 @@ fn test_copilot_info_parser() {
     use crate::copilot::{execute_copilot_query, get_copilot_info};
 
     let info = get_copilot_info();
-    // In Karol's rig or test rig, info returns structured data
+    // In a real rig or test rig, info returns structured data
     let badge = info.badge_label();
     assert!(badge.starts_with("🤖"));
 

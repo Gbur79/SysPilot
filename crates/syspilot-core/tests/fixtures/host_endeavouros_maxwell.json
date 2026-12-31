@@ -58,7 +58,7 @@
   "nvidia_proc": {
     "version": "NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.196.07  Wed Oct  7 19:57:28 UTC 2026\nGCC version:  gcc version 16.2.1 20260810 (GCC)",
     "gpus": {
-      "0000:01:00.0": "Model: \t\t NVIDIA GeForce GTX 970\nIRQ:   \t\t 37\nGPU UUID: \t GPU-356ec071-1dcc-9409-dff1-27e123e1bf54\nVideo BIOS: \t 84.04.36.00.f1\nBus Type: \t PCIe\nDMA Size: \t 40 bits\nDMA Mask: \t 0xffffffffff\nBus Location: \t 0000:01:00.0\nDevice Minor: \t 0\nGPU Excluded:\t No"
+      "0000:01:00.0": "Model: \t\t NVIDIA GeForce GTX 970\nIRQ:   \t\t 37\nGPU UUID: \t GPU-00000000-0000-0000-0000-000000000000\nVideo BIOS: \t 84.04.36.00.f1\nBus Type: \t PCIe\nDMA Size: \t 40 bits\nDMA Mask: \t 0xffffffffff\nBus Location: \t 0000:01:00.0\nDevice Minor: \t 0\nGPU Excluded:\t No"
     }
   }
 }

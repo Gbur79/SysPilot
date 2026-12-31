@@ -717,29 +717,36 @@ if (( run_cov )); then
         if (( ${#cov_changed_all[@]} == 0 )); then
             cov_fallback_ws=1
         else
+            cov_rs_changed=()
             for cp in "${cov_changed_all[@]}"; do
                 [[ -n "$cp" ]] || continue
                 case "$cp" in
-                    Cargo.toml|Cargo.lock|crates/*/Cargo.toml|.cargo/*|rust-toolchain|rust-toolchain.toml)
+                    Cargo.toml|Cargo.lock|*/Cargo.toml|.cargo/*|rust-toolchain|rust-toolchain.toml)
                         cov_fallback_ws=1
                         break
                         ;;
-                    crates/*/*)
-                        cpkg="${cp#crates/}"
-                        cpkg="${cpkg%%/*}"
-                        if [[ -d "$target_dir/crates/$cpkg" ]]; then
-                            seen_pkg=0
-                            for existing_pkg in ${cov_pkgs[@]+"${cov_pkgs[@]}"}; do
-                                if [[ "$existing_pkg" == "$cpkg" ]]; then
-                                    seen_pkg=1
-                                    break
-                                fi
-                            done
-                            (( seen_pkg )) || cov_pkgs+=("$cpkg")
-                        fi
+                    *.rs)
+                        cov_rs_changed+=("$cp")
                         ;;
                 esac
             done
+            if (( !cov_fallback_ws && ${#cov_rs_changed[@]} > 0 )); then
+                cov_pkgs_raw=$(
+                    PYTHONDONTWRITEBYTECODE=1 python3 -B - "$target_dir" "${cov_rs_changed[@]}" <<'PY'
+import json, pathlib, subprocess, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+changed = [(root / rel).resolve() for rel in sys.argv[2:]]
+meta = json.loads(subprocess.check_output(["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1"], cwd=root))
+pdirs = sorted(((p["name"], pathlib.Path(p["manifest_path"]).resolve().parent) for p in meta["packages"]), key=lambda x: len(x[1].parts), reverse=True)
+out = {n for f in changed if (n := next((n for n, d in pdirs if f == d or d in f.parents), None))}
+if out:
+    print("\n".join(sorted(out)))
+PY
+                )
+                if [[ -n "$cov_pkgs_raw" ]]; then
+                    mapfile -t cov_pkgs <<< "$cov_pkgs_raw"
+                fi
+            fi
         fi
         if (( !cov_fallback_ws && ${#cov_pkgs[@]} > 0 )); then
             cov_scope_args=()

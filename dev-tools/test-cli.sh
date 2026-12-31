@@ -465,6 +465,9 @@ if [[ "\$1" == "test" ]]; then
     echo "Running unittests (syspilot_gui)"
     echo "test result: ok. 1 passed; 0 failed;"
     exit 0
+elif [[ "\$1" == "metadata" ]]; then
+    printf '{"packages":[{"name":"syspilot-core","manifest_path":"%s/crates/syspilot-core/Cargo.toml"},{"name":"syspilot-tray","manifest_path":"%s/crates/syspilot-tray/Cargo.toml"},{"name":"syspilot-gui","manifest_path":"%s/crates/syspilot-gui/Cargo.toml"}]}\n' "\$PWD" "\$PWD" "\$PWD"
+    exit 0
 elif [[ "\$1" == "llvm-cov" ]]; then
     if [[ "\${STUB_COV_MISSING:-0}" == "1" ]]; then
         echo "error: no such command: \`llvm-cov\`" >&2
